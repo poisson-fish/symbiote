@@ -17,6 +17,16 @@ jobs:
           persist-credentials: false
       - name: Check published documentation
         run: python3 scripts/public_docs.py
+      # Keep the role builds and browser images on the same runner. Debug
+      # assertions stay enabled without symbols or incremental build caches.
+      - name: Limit Rust build disk usage
+        if: runner.os == 'Linux'
+        run: |
+          {
+            echo "CARGO_PROFILE_DEV_DEBUG=0"
+            echo "CARGO_PROFILE_TEST_DEBUG=0"
+            echo "CARGO_INCREMENTAL=0"
+          } >> "$GITHUB_ENV"
       - run: rustup component add clippy rustfmt
       - run: rustup target add wasm32-unknown-unknown
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
