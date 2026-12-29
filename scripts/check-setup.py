@@ -114,4 +114,3 @@ if __name__ == "__main__":
     os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         exercise(Path(tmp), stack)
-

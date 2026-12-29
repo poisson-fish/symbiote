@@ -15,6 +15,28 @@ def require(condition, message):
         raise SystemExit(message)
 
 
+def lock_hashes(target):
+    lock = (ROOT / "Cargo.lock").read_bytes().replace(b"\r\n", b"\n")
+    hashes = {hashlib.sha256(lock).hexdigest()}
+    if target.endswith("windows-msvc"):
+        # Older native Windows checkouts used core.autocrlf. Accept exactly
+        # the same lock with CRLF, never a change to the dependency content.
+        hashes.add(hashlib.sha256(lock.replace(b"\n", b"\r\n")).hexdigest())
+    return hashes
+
+
+def matches_cpu(data, target):
+    cpu = target.split("-")[0]
+    if "windows" in target:
+        pe = int.from_bytes(data[60:64], "little")
+        return data.startswith(b"MZ") and data[pe:pe+6] == b"PE\0\0\x64\x86"
+    if "darwin" in target:
+        expected = {"x86_64": 0x01000007, "aarch64": 0x0100000C}
+        return data.startswith(b"\xcf\xfa\xed\xfe") and int.from_bytes(data[4:8], "little") == expected[cpu]
+    expected = {"x86_64": 62, "aarch64": 183, "armv7": 40, "riscv64gc": 243}
+    return data.startswith(b"\x7fELF") and int.from_bytes(data[18:20], "little") == expected[cpu]
+
+
 def verify(target, directory):
     windows = "windows" in target
     worker = "musl" in target
@@ -35,7 +57,7 @@ def verify(target, directory):
 
         manifest = json.loads(read(stem + "/manifest.json"))
         require(manifest["version"] == VERSION and manifest["target"] == target
-                and manifest["worker_only"] == worker and manifest["cargo_lock"] == sha(ROOT / "Cargo.lock"),
+                and manifest["worker_only"] == worker and manifest["cargo_lock"] in lock_hashes(target),
                 f"Incorrect manifest for {target}")
         files = manifest["files"]
         expected = {"symbiote-worker.exe" if windows else "symbiote-worker"}
@@ -50,8 +72,7 @@ def verify(target, directory):
             data = read(stem + "/" + path)
             require(hashlib.sha256(data).hexdigest() == checksum, path)
             if path in expected:
-                magic = b"MZ" if windows else b"\xcf\xfa\xed\xfe" if "darwin" in target else b"\x7fELF"
-                require(data.startswith(magic), f"Invalid binary {path}")
+                require(matches_cpu(data, target), f"Unexpected binary architecture for {target}: {path}")
     return digest
 
 
@@ -74,4 +95,3 @@ if __name__ == "__main__":
         "Experimental builds. Verify your archive against SHA256SUMS before extracting. "
         "These binaries have no publisher signature or notarization. "
         "Cross-builds do not establish hardware support.\n")
-

@@ -1,0 +1,2 @@
+# All builders record the exact dependency lock file in the package manifest.
+Cargo.lock text eol=lf
