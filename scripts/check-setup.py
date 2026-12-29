@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""Disposable local setup, pairing and relay acceptance. No real devices or accounts."""
+from contextlib import ExitStack
+from http.client import HTTPConnection
+from pathlib import Path
+from urllib.parse import urlsplit
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+CLI = [sys.argv[1], "shared"]
+
+
+def run(*args):
+    return subprocess.check_output(CLI + list(args), text=True).strip()
+
+
+def start(stack, *args):
+    cli = [sys.argv[2], "shared"] if args[0] == "setup-worker" and len(sys.argv) > 2 else CLI
+    process = stack.enter_context(subprocess.Popen(cli + list(args), stdout=subprocess.PIPE, text=True))
+    stack.callback(process.terminate)
+    return process
+
+
+def setup(stack, role, path):
+    process = start(stack, "setup-" + role, path)
+    url = urlsplit(next(line.strip() for line in process.stdout if line.startswith("http://")))
+    assert url.hostname == "127.0.0.1"
+    secret = url.fragment
+
+    def post(op, status=200, request_origin=None, host=None, **data):
+        http = HTTPConnection(url.netloc, timeout=10)
+        headers = {"Host": host or url.netloc, "Content-Type": "application/json",
+                   "Origin": request_origin or "http://" + url.netloc, "X-Setup": secret}
+        http.request("POST", "/setup", json.dumps(dict(op=op, **data)), headers)
+        response = http.getresponse()
+        body = response.read()
+        http.close()
+        assert response.status == status, (op, response.status, body[:160] if response.status == 400 else "")
+        return json.loads(body) if status == 200 else None
+
+    post("claim", 403, request_origin="https://example.test")
+    post("claim", 403, host="example.test")
+    session = post("claim")
+    post("claim", 403)
+    post("info", 403)
+    secret = session["token"]
+    post("claim", 403)
+    return post
+
+
+def exercise(root, stack):
+    gateway, worker, relay, files = (root / name for name in ("gateway", "worker", "relay", "project"))
+    files.mkdir()
+    run("identity", gateway, "gateway.example.test")
+    for suffix in ("pem", "key"):
+        (gateway / ("identity." + suffix)).rename(gateway / ("https." + suffix))
+    g = setup(stack, "gateway", gateway)
+    w = setup(stack, "worker", worker)
+    g("initialize", 400, ip="127.0.0.1", owner="ari", origin="https://gateway.example.test")
+    g("initialize", ip="100.64.0.42", owner="ari", origin="https://gateway.example.test:8443")
+    profile = dict(endpoint="http://example.test/v1", model="test", destination="local",
+                   outbound="prompt_only", features=[], context_tokens=8192)
+    g("profile", 400, id="chat", owner="ari", daily_runs=5, profile=profile)
+    assert not (gateway / "profiles.json").exists()
+    profile["endpoint"] = "http://127.0.0.1:11434/v1"
+    g("profile", id="chat", owner="ari", daily_runs=5, profile=profile)
+    g("profile", 400, id="chat", owner="ari", daily_runs=5, profile=profile)
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        address = "127.0.0.1:" + str(probe.getsockname()[1])
+    pin = run("relay-init", relay)
+    pem = (relay / "identity.pem").read_text()
+    g("relay", 400, address=address, pin="0"*64, pem=pem)
+    g("relay", address=address, pin=pin, pem=pem)
+    request = w("request", worker="alpha")
+    assert g("preview", code=request["code"])["check"] == request["check"]
+    g("approve", 400, code=request["code"], check="wrong")
+    assert not g("info")["workers"]
+    first = g("approve", relay=True, **request)
+    reply = g("approve", relay=True, **request)
+    assert first != reply
+    assert w("preview", worker="alpha", code=reply["code"])["check"] == reply["check"]
+    w("preview", 400, worker="beta", code=reply["code"])
+    policy = dict(worker="alpha", sections=[], independent=False, patch=False, test=False)
+    w("accept", 400, workspace=str(root), **reply, **policy)
+    assert not (worker / "worker.json").exists()
+    w("accept", workspace=str(files), **reply, **policy)
+    w("policy", workspace=str(root), **policy)
+    assert w("info")["policy"]["workspace"] == str(files)
+    g("grant", actor="ari", segment="lab", model="chat", worker="alpha")
+
+    agent = g("info")["link"]["pin"]
+    run("relay-register", relay, gateway / "link/identity.pem", agent)
+    run("relay-register", relay, worker / "link/identity.pem", w("info")["link"]["pin"], agent)
+    start(stack, "relay-serve", relay, address)
+    start(stack, "serve", gateway, "--relay-only", gateway / "link")
+    w("start", relay=True)
+    for _ in range(200):
+        if not (worker / "invite").exists():
+            break
+        time.sleep(.1)
+    assert not (worker / "invite").exists(), "Gateway did not accept the worker"
+    g("approve", 400, relay=True, **request)
+    print("One-use setup, origins, profiles, immutable root, relay and mTLS pairing passed")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        exercise(Path(tmp), stack)
+

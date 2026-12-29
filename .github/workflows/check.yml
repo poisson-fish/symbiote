@@ -1,6 +1,9 @@
 name: Rust checks
 
-on: [push, pull_request]
+on:
+  push:
+    branches: ['**']
+  pull_request:
 
 permissions:
   contents: read
@@ -66,6 +69,7 @@ jobs:
       - name: Exercise model streaming, budgets and approvals
         run: |
           cargo build --locked --workspace --features symbioted/remote-provider
+          python3 scripts/check-setup.py target/debug/symbioted
           SYMBIOTE_TUI=target/debug/symbiote SYMBIOTE_PROVIDER=target/debug/symbioted \
             python3 scripts/check-provider.py target/debug/symbioted -v
       # These three fixtures need Bubblewrap mounts in a nested user namespace.

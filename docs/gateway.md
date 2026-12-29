@@ -8,6 +8,27 @@ For optional [web tools, attended desktop control and file transfers](operations
 
 For outbound-only connections, see the [private relay guide](relay.md). It covers separate customer approval, terminal pairing, mixed or relay-only gateway operation and revocation. The default commands below use direct Tailscale routes.
 
+## Guided setup
+
+Use the [same release](../README.md#download) on both machines. The commands below run from the extracted folders. Keep state, binaries, key files and service definitions outside the folder you share. Use dedicated non-root accounts. Co-hosted gateways and workers need different OS users for independent consent.
+
+1. **Prepare the gateway.** Check the [private network](#prepare-the-private-network). Use `tailscale ip -4` and a DNS name your browser can reach. Allow browsers to reach HTTPS and workers to reach TCP 9443 only over the private network. Run `./symbioted shared setup-gateway ~/.symbiote-gateway`.
+2. **Open the printed link on that computer.** It works once and setup closes after 15 minutes. Put a browser-trusted chain in `~/.symbiote-gateway/https.pem` and its private key in `https.key` with mode 0600. The form includes an example [Tailscale certificate command](https://tailscale.com/docs/reference/tailscale-cli#cert). File certificates need renewal. Enter the owner name, IP and exact chat address such as `https://gateway.example.test:8443`. Create the gateway. Keep the one-time invitation for passkey registration.
+3. **Choose a model.** Start with the offline `mock` or use **Model providers** to add an OpenAI-compatible endpoint, model ID, owner and daily limit. For authentication give the absolute path of an owner-only key file. Leave file access off for text-only use. Stop the gateway before adding profiles. [Advanced profile settings](../README.md#connect-a-model) remain available.
+4. **Prepare the worker.** Run `./symbiote-worker shared setup-worker ~/.symbiote-worker` or, in Windows PowerShell, `.\symbiote-worker.exe shared setup-worker "$HOME\.symbiote-worker"`. Open its own local link, name the worker and copy the request to **Pair a worker** on the gateway. Review it. Compare all SHA-256 groups directly with the other machine or over an independent trusted channel. Approve only an exact match.
+5. **Return the private approval.** Paste it on the worker. Enter the absolute project folder, leave optional tools off, and compare the approval check with the gateway. Pair and start within ten minutes. For an expired invitation, use **Renew expired approval** and submit the request again. Each new approval invalidates the previous invitation.
+6. **Grant access and start.** On the gateway, select **Account access**, the account, segment, worker and profile. Grant read access. Start the gateway and the worker. Keep both terminals running. Open the HTTPS chat address and enter the owner account and invitation to register a passkey. Start a new session with the chosen worker and model. Reload after the worker connects if it is missing.
+
+For later starts use `./symbioted shared serve ~/.symbiote-gateway` and `./symbiote-worker shared connect ~/.symbiote-worker`. Rerun setup to change worker permissions, refresh an unclaimed owner invitation or add another worker. A worker keeps a fixed root. For a second project repeat worker setup with a different name and fresh state directory. Access to edits, tests and inspection requires [additional grants](#give-each-client-a-scope).
+
+### Optional Nexus enrollment
+
+In **Nexus and private relay**, send the enrollment link to a signed-in team owner. It contains only the public link certificate and role. Register the gateway first, then assign workers to it. Verify each link fingerprint against its machine and review metering before submitting. Keep the local setup URL, owner invitation and private approval out of Nexus.
+
+For a private relay, save the operator's address, public relay PEM and independently verified pin on the gateway **before** approving a worker. Select the relay checkbox when approving. This authorizes the peer locally and includes the route in the worker approval. Select relay at startup on both machines. For later launches append `--relay ~/.symbiote-gateway/link` or `--relay ~/.symbiote-worker/link` to the corresponding command. The browser still needs its own private HTTPS route. For self-hosting or existing link directories use the [relay guide](relay.md).
+
+Never share the setup URL or expose its loopback port. A local session has administrator access to that state directory. On a headless host use a trusted SSH tunnel bound to the same loopback port on your computer, or use the manual instructions below. If you lose a link, stop the setup process and run it again. Existing keys are retained.
+
 ## Prepare the private network
 
 Install Tailscale on the hosts. Use the gateway's actual Tailscale IPv4 address from `tailscale ip -4`. The example address `100.64.0.42` and DNS name `gateway.example.test` are placeholders. Both listeners bind only that IPv4 address. An unavailable bind fails startup. The TUI pins the HTTPS hostname to this IP. The browser needs DNS that resolves the hostname to the gateway.

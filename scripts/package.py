@@ -14,7 +14,15 @@ import zipfile
 from public_docs import DOCUMENTS
 
 ROOT = Path(__file__).resolve().parents[1]
-VERSION = "0.1.0-dev"
+
+
+def workspace_version():
+    metadata = subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps",
+                                        "--format-version", "1"], cwd=ROOT)
+    return next(p["version"] for p in json.loads(metadata)["packages"] if p["name"] == "symbioted")
+
+
+VERSION = workspace_version()
 TARGETS = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu",
            "aarch64-unknown-linux-gnu", "x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc",
            "aarch64-unknown-linux-musl", "riscv64gc-unknown-linux-musl",
@@ -74,7 +82,10 @@ def package(target, worker_only, output):
                                                   "--print", "target-libdir"], text=True).strip()
                 if not Path(libdir).is_dir():
                     raise SystemExit("Install the wasm32-unknown-unknown target first.")
-            subprocess.run(build + ["-p", "symbiote"] + ([] if windows else ["-p", "symbioted"]), env=env, check=True)
+            if not windows and not Path("web/dist/app.js").is_file():
+                raise SystemExit("Build the chat UI with npm --prefix web ci && npm --prefix web run build first.")
+            roles = [] if windows else ["-p", "symbioted", "--features", "symbioted/remote-provider"]
+            subprocess.run(build + ["-p", "symbiote"] + roles, env=env, check=True)
             shutil.copy(build_dir / ("symbiote" + suffix), stage)
             if not windows:
                 shutil.copy(build_dir / "symbioted", stage)
@@ -119,7 +130,7 @@ def package(target, worker_only, output):
                 tar.add(stage, arcname=name, filter=public_metadata)
         os.replace(temp, archive)
         checksum = sha(archive)
-        (output / (archive.name + ".sha256")).write_text(checksum + "  " + archive.name + "\n")
+        (output / (archive.name + ".sha256")).write_text(checksum + "  " + archive.name + "\n", encoding="ascii")
         print(archive.name, checksum)
 
 

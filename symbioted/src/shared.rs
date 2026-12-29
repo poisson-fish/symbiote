@@ -27,6 +27,8 @@ mod provider;
 mod relay;
 #[cfg(feature = "gateway")]
 mod runs;
+#[cfg(any(feature = "gateway", feature = "remote-worker"))]
+mod setup;
 #[cfg(feature = "gateway")]
 mod state;
 #[cfg(any(feature = "gateway", feature = "remote-worker"))]
@@ -365,6 +367,10 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
     #[cfg(windows)]
     let _pinned = symbiote_windows::pin(&dir)?;
     match (*cmd, rest) {
+        #[cfg(feature = "gateway")]
+        ("setup-gateway", []) => setup::run(&dir, setup::Role::Gateway),
+        #[cfg(feature = "remote-worker")]
+        ("setup-worker", []) => setup::run(&dir, setup::Role::Worker),
         (cmd, rest) if cmd.starts_with("relay-") => relay::cli(&dir, cmd, rest),
         ("identity", [host]) => {
             ensure!(

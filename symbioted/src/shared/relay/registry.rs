@@ -77,7 +77,7 @@ pub(super) fn admin(dir: &Path, cmd: &str, rest: &[&str]) -> Result<()> {
             )
         }
         ("relay-allow", ["client", pem, pin]) => (Role::Client, pem, pin),
-        ("relay-allow", ["peer", pem, pin]) => (Role::Peer, pem, pin),
+        ("relay-allow" | "setup-peer", ["peer", pem, pin]) => (Role::Peer, pem, pin),
         ("relay-revoke", [pin]) => {
             ensure!(records.0.remove(*pin).is_some(), "unknown device");
             records
@@ -105,6 +105,10 @@ pub(super) fn admin(dir: &Path, cmd: &str, rest: &[&str]) -> Result<()> {
         digest(&der) == *pin && has_name(&der, DEVICE)?,
         "wrong device identity"
     );
+    // A still-pending setup invitation can be refreshed with the same link.
+    if cmd == "setup-peer" && records.0.get(*pin).is_some_and(|e| e.role == role) {
+        return Ok(());
+    }
     let public = webpki::EndEntityCert::try_from(&der)?.subject_public_key_info();
     ensure!(
         webpki::EndEntityCert::try_from(&local)?.subject_public_key_info() != public,

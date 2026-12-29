@@ -2994,7 +2994,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "symbiote"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3014,7 +3014,7 @@ dependencies = [
 
 [[package]]
 name = "symbiote-mobile"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -3026,7 +3026,7 @@ dependencies = [
 
 [[package]]
 name = "symbiote-web"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -3035,7 +3035,7 @@ dependencies = [
 
 [[package]]
 name = "symbiote-windows"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "tokio",
@@ -3044,7 +3044,7 @@ dependencies = [
 
 [[package]]
 name = "symbioted"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -3053,6 +3053,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "h2",
+ "http-body-util",
  "hyper",
  "hyper-util",
  "png",

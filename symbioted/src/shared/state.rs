@@ -60,14 +60,13 @@ fn registered_uid(db: &Connection, account: &str) -> Result<String> {
 
 // Run inside the same immediate transaction as enrollment or rotation. A new
 // certificate around an already approved key is not a separate role or key.
-fn checked_identity(
+pub(super) fn checked_identity(
     db: &Connection,
     dir: &Path,
-    pem: &str,
+    der: CertificateDer<'static>,
     pin: &str,
     is_provider: bool,
 ) -> Result<CertificateDer<'static>> {
-    let der = cert(Path::new(pem))?;
     ensure!(digest(&der) == pin, "fingerprint mismatch");
     ensure!(
         provider::is_provider_identity(&der)? == is_provider,
@@ -100,6 +99,13 @@ pub(super) fn check_peer_keys(db: &Connection, der: &CertificateDer<'_>) -> Resu
 }
 
 pub(super) fn admin(dir: &Path, cmd: &str, rest: &[&str]) -> Result<()> {
+    if let Some(secret) = administer(dir, cmd, rest)? {
+        println!("{secret}");
+    }
+    Ok(())
+}
+
+pub(super) fn administer(dir: &Path, cmd: &str, rest: &[&str]) -> Result<Option<String>> {
     let mut db = init(dir)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let secret = token();
@@ -213,7 +219,7 @@ pub(super) fn admin(dir: &Path, cmd: &str, rest: &[&str]) -> Result<()> {
         }
         ("enroll-provider" | "rotate-provider", [provider, pem, pin]) => {
             name(provider)?;
-            let der = checked_identity(&tx, dir, pem, pin, true)?;
+            let der = checked_identity(&tx, dir, cert(Path::new(pem))?, pin, true)?;
             if cmd == "rotate-provider" {
                 let changed = tx.execute(
                     "UPDATE providers SET fingerprint=?,cert=?,invite=?,expires=?,
@@ -238,7 +244,7 @@ pub(super) fn admin(dir: &Path, cmd: &str, rest: &[&str]) -> Result<()> {
         ("enroll" | "rotate", [worker, pem, pin]) => {
             name(worker)?;
             ensure!(!worker.starts_with("phone-"), "reserved phone identity");
-            let der = checked_identity(&tx, dir, pem, pin, false)?;
+            let der = checked_identity(&tx, dir, cert(Path::new(pem))?, pin, false)?;
             if cmd == "rotate" {
                 let changed = tx.execute(
                     "UPDATE workers SET fingerprint=?,cert=?,invite=?,expires=?
@@ -274,10 +280,7 @@ pub(super) fn admin(dir: &Path, cmd: &str, rest: &[&str]) -> Result<()> {
         _ => bail!("unknown shared command or arguments (see docs/gateway.md)"),
     }
     tx.commit()?;
-    if print_secret {
-        println!("{secret}");
-    }
-    Ok(())
+    Ok(print_secret.then_some(secret))
 }
 
 #[derive(Clone)]

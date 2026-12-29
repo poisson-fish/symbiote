@@ -154,6 +154,17 @@ async fn serve_https<S: AsyncRead + AsyncWrite + Unpin>(
     let _ = timeout(Duration::from_secs(90), conn).await;
 }
 
+pub(super) fn https(dir: &Path) -> Result<TlsAcceptor> {
+    let chain = CertificateDer::pem_slice_iter(&fs::read(dir.join("https.pem"))?)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_slice(&read(&dir.join("https.key"))?)?;
+    let tls = ServerConfig::builder_with_provider(crypto())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)?;
+    Ok(TlsAcceptor::from(Arc::new(tls)))
+}
+
 pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -> Result<()> {
     let _lock = lock(&dir)?;
     let mut cfg: Config = serde_json::from_slice(&read(&dir.join("gateway.json"))?)?;
@@ -170,14 +181,7 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
     for id in cfg.profiles.keys() {
         name(id)?;
     }
-    let chain = CertificateDer::pem_slice_iter(&fs::read(dir.join("https.pem"))?)
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    let key = PrivateKeyDer::from_pem_slice(&read(&dir.join("https.key"))?)?;
-    let tls = ServerConfig::builder_with_provider(crypto())
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(chain, key)?;
-    let accept = TlsAcceptor::from(Arc::new(tls));
+    let accept = https(&dir)?;
     let identity = cert(&dir.join("identity.pem"))?;
     ensure!(
         !super::provider::is_provider_identity(&identity)?,

@@ -8,14 +8,17 @@ rust-version.workspace = true
 default = ["gateway", "remote-worker"]
 client = ["dep:uuid"]
 image-client = ["dep:png"]
+setup = ["dep:http-body-util", "dep:hyper", "dep:hyper-util"]
 transport = ["dep:base64", "uuid/v4", "dep:tokio", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:futures-util", "dep:rcgen", "dep:rustix", "rustix/process", "dep:sha2", "dep:uuid"]
-remote-worker = ["symbiote-windows/tokio", "worker", "transport"]
+remote-worker = ["setup", "symbiote-windows/tokio", "worker", "transport"]
 remote-provider = ["provider", "dep:png", "dep:flate2", "transport", "dep:webpki"]
-gateway = ["transport", "dep:png", "dep:flate2", "dep:h2", "dep:bytes", "dep:tokio-util", "dep:webpki", "dep:similar", "dep:serde_urlencoded", "dep:axum", "dep:hyper", "dep:hyper-util", "dep:webauthn-rs", "dep:rusqlite", "dep:reqwest"]
+gateway = ["setup", "transport", "dep:png", "dep:flate2", "dep:h2", "dep:bytes", "dep:tokio-util", "dep:webpki", "dep:similar", "dep:serde_urlencoded", "dep:axum", "dep:webauthn-rs", "dep:rusqlite", "dep:reqwest"]
 provider = ["dep:reqwest", "dep:tokio", "dep:sha2", "dep:rustix", "rustix/process"]
 worker = ["dep:symbiote-windows", "uuid/v4", "dep:uuid", "dep:rustix", "dep:sysinfo", "dep:sha2", "dep:tempfile", "dep:similar", "rustix/process"]
 
 [dependencies]
+base64 = { version = "0.22", optional = true }
+http-body-util = { version = "0.1", optional = true }
 png = { version = "0.18.1", optional = true }
 flate2 = { version = "1.1", optional = true }
 tokio-util = { version = "0.7.20", features = ["io"], optional = true }
@@ -46,7 +49,6 @@ webauthn-rs = { version = "0.6.3", default-features = false, optional = true }
 tempfile = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
-base64 = { version = "0.22", optional = true }
 rustix = { version = "1", features = ["fs"], optional = true }
 similar = { version = "2", optional = true }
 

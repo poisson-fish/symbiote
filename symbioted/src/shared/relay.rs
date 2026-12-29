@@ -51,7 +51,7 @@ struct Route {
     presence_seconds: Cadence,
 }
 
-fn private_address(address: SocketAddrV4) -> Result<()> {
+pub(super) fn private_address(address: SocketAddrV4) -> Result<()> {
     let ip = *address.ip();
     ensure!(
         address.port() != 0 && (ip.is_loopback() || ip.is_private() || tailnet(ip).is_ok()),

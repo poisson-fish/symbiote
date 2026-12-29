@@ -51,6 +51,10 @@ struct Policy {
     #[serde(default)]
     independent: bool,
 }
+pub(super) fn validate_setup(dir: &Path, data: &[u8]) -> Result<()> {
+    Node::from_data(dir, None, data).map(drop)
+}
+
 struct Node {
     dir: PathBuf,
     policy: Policy,
@@ -63,7 +67,10 @@ struct Node {
 impl Node {
     fn load(dir: &Path, relay: Option<&relay::Link>) -> Result<Self> {
         let data = read(&dir.join("worker.json"))?;
-        let policy: Policy = serde_json::from_slice(&data).context("invalid worker.json")?;
+        Self::from_data(dir, relay, &data)
+    }
+    fn from_data(dir: &Path, relay: Option<&relay::Link>, data: &[u8]) -> Result<Self> {
+        let policy: Policy = serde_json::from_slice(data).context("invalid worker.json")?;
         tailnet(*policy.gateway.ip())?;
         name(&policy.worker)?;
         ensure!(

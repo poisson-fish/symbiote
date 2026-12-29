@@ -1,0 +1,329 @@
+//! Explicit, local administration session. No routes are installed on either
+//! the shared HTTPS service or the outbound worker connection.
+use super::*;
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as URL},
+};
+use http_body_util::{BodyExt, Full, Limited};
+use hyper::{
+    Request, Response,
+    body::{Bytes, Incoming},
+    server::conn::http1,
+    service::service_fn,
+};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use std::{convert::Infallible, net::SocketAddrV4, sync::Mutex};
+use tokio::time::{Instant, timeout_at};
+
+#[cfg(feature = "gateway")]
+mod gateway;
+#[cfg(feature = "remote-worker")]
+mod worker;
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(super) enum Role {
+    #[cfg(feature = "gateway")]
+    Gateway,
+    #[cfg(feature = "remote-worker")]
+    Worker,
+}
+
+pub(super) fn run(dir: &Path, role: Role) -> Result<()> {
+    let guard = lock(&private_dir(&dir.join("setup"))?)?;
+    let link = private_dir(&dir.join("link"))?;
+    if !link.join("identity.pem").try_exists()? {
+        relay::cli(&link, "relay-identity", &[])?;
+    }
+    let rt = runtime()?;
+    let Some(relayed) = rt.block_on(serve(dir, role))? else {
+        return Ok(());
+    };
+    drop(guard);
+    let path = relayed
+        .then(|| link.to_str().context("invalid link directory"))
+        .transpose()?;
+    match role {
+        #[cfg(feature = "gateway")]
+        Role::Gateway => rt.block_on(api::serve(dir.into(), path, true)),
+        #[cfg(feature = "remote-worker")]
+        Role::Worker => rt.block_on(node::connect(
+            dir,
+            path.map(|p| relay::Link::load(p, false)).transpose()?,
+        )),
+    }
+}
+
+struct Session<'a> {
+    role: Role,
+    dir: &'a Path,
+    host: String,
+    token: String,
+    claimed: bool,
+    start: Option<bool>,
+    deadline: Instant,
+}
+
+fn secret() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+async fn serve(dir: &Path, role: Role) -> Result<Option<bool>> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let host = listener.local_addr()?.to_string();
+    let token = secret();
+    println!(
+        "Open once on this computer. Keep the link private. Setup closes in 15 minutes.\nhttp://{host}/#{token}"
+    );
+    let deadline = Instant::now() + Duration::from_secs(900);
+    let state = Mutex::new(Session {
+        dir,
+        host,
+        role,
+        token,
+        claimed: false,
+        start: None,
+        deadline,
+    });
+    // Serialize mutations. Bound idle connections as well as complete requests.
+    while let Ok(accepted) = timeout_at(deadline, listener.accept()).await {
+        let (stream, _) = accepted?;
+        let connection = http1::Builder::new()
+            .keep_alive(false)
+            .max_buf_size(16384)
+            .serve_connection(TokioIo::new(stream), service_fn(|req| handle(&state, req)));
+        let _ = timeout_at(
+            deadline.min(Instant::now() + Duration::from_secs(4)),
+            connection,
+        )
+        .await;
+        if let Some(relay) = state.lock().unwrap().start {
+            return Ok(Some(relay));
+        }
+    }
+    Ok(None)
+}
+
+fn response(status: u16, mime: &str, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    Response::builder().status(status)
+        .header("Content-Type",mime).header("Cache-Control","no-store")
+        .header("X-Content-Type-Options","nosniff").header("Referrer-Policy","no-referrer")
+        .header("Content-Security-Policy","default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        .body(Full::new(body.into())).unwrap()
+}
+
+async fn handle(
+    state: &Mutex<Session<'_>>,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let denied = || response(403, "text/plain", "Setup unavailable");
+    let (head, body) = req.into_parts();
+    let header = |key: &str| {
+        head.headers
+            .get(key)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+    };
+    let host = header("host");
+    if host != state.lock().unwrap().host
+        || head.uri.query().is_some()
+        || head.uri.authority().is_some()
+    {
+        return Ok(denied());
+    }
+    let path = head.uri.path();
+    if head.method == "GET" {
+        return Ok(match path {
+            "/" => response(
+                200,
+                "text/html; charset=utf-8",
+                include_str!("setup/index.html"),
+            ),
+            "/setup.js" => response(
+                200,
+                "text/javascript; charset=utf-8",
+                include_str!("setup/setup.js"),
+            ),
+            "/setup.css" => response(200, "text/css", include_str!("setup/setup.css")),
+            _ => denied(),
+        });
+    }
+    if head.method != "POST"
+        || path != "/setup"
+        || header("origin") != format!("http://{host}")
+        || header("content-type") != "application/json"
+    {
+        return Ok(denied());
+    }
+    let Ok(body) = Limited::new(body, 24576).collect().await else {
+        return Ok(denied());
+    };
+    let Ok(input) = serde_json::from_slice::<Value>(&body.to_bytes()) else {
+        return Ok(denied());
+    };
+    let mut state = state.lock().unwrap();
+    if state.deadline <= Instant::now() || digest(header("x-setup")) != digest(&state.token) {
+        return Ok(denied());
+    }
+    let op = input["op"].as_str().unwrap_or("");
+    if state.claimed == (op == "claim") {
+        return Ok(denied());
+    }
+    let result = if !state.claimed {
+        state.claimed = true;
+        state.token = secret();
+        Ok(
+            json!({"token":state.token,"role":state.role,"dir":state.dir,"platform":std::env::consts::OS}),
+        )
+    } else {
+        state.command(op, &input)
+    };
+    let (status, value) = match result {
+        Ok(value) => (200, value),
+        Err(error) => (400, json!({"error":error.to_string()})),
+    };
+    Ok(response(status, "application/json", value.to_string()))
+}
+
+impl Session<'_> {
+    fn command(&mut self, op: &str, input: &Value) -> Result<Value> {
+        let link = self.dir.join("link");
+        if op == "start" {
+            let _guard = lock(self.dir)?;
+            let relayed = input["relay"] == true;
+            if relayed {
+                let hosting = match self.role {
+                    #[cfg(feature = "gateway")]
+                    Role::Gateway => true,
+                    #[cfg(feature = "remote-worker")]
+                    Role::Worker => false,
+                };
+                relay::Link::load(link.to_str().context("invalid link directory")?, hosting)?;
+            }
+            self.start = Some(relayed);
+            return Ok(json!({}));
+        }
+        if op == "info" {
+            let der = cert(&link.join("identity.pem"))?;
+            let mut value = match self.role {
+                #[cfg(feature = "gateway")]
+                Role::Gateway => gateway::info(self.dir)?,
+                #[cfg(feature = "remote-worker")]
+                Role::Worker => worker::info(self.dir)?,
+            };
+            value["link"] = json!({"pin":digest(&der),"certificate":URL.encode(der),"configured":link.join("link.json").try_exists()?});
+            return Ok(value);
+        }
+        match self.role {
+            #[cfg(feature = "gateway")]
+            Role::Gateway => gateway::command(self.dir, op, input),
+            #[cfg(feature = "remote-worker")]
+            Role::Worker => worker::command(self.dir, op, input),
+        }
+    }
+}
+
+fn field<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
+    input[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("Missing {key}"))
+}
+
+fn pem(encoded: &str) -> Result<String> {
+    let der = URL.decode(encoded).context("Invalid certificate")?;
+    ensure!(der.len() <= 4096, "Certificate too large");
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(der.clone()))?;
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in STANDARD.encode(der).as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(line)?);
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    Ok(pem)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerRequest {
+    worker: String,
+    certificate: String,
+    link: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Route {
+    address: SocketAddrV4,
+    relay: String,
+    agent: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Approval {
+    request: String,
+    gateway: SocketAddrV4,
+    certificate: String,
+    expires: u64,
+    invite: String,
+    route: Option<Route>,
+}
+
+fn encode(kind: &str, value: &impl Serialize) -> Result<Value> {
+    let code = format!("sym1-{kind}-{}", URL.encode(serde_json::to_vec(value)?));
+    Ok(json!({"code":code,"check":digest(&code)}))
+}
+
+fn decode_code<T: DeserializeOwned>(kind: &str, input: &Value) -> Result<(T, String)> {
+    let code = field(input, "code")?.trim();
+    let payload = code
+        .strip_prefix(&format!("sym1-{kind}-"))
+        .context("Check the pairing code type")?;
+    let value = URL
+        .decode(payload)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .context("Invalid pairing code")?;
+    Ok((value, digest(code)))
+}
+
+fn save_route(dir: &Path, route: &Route, hosting: bool) -> Result<()> {
+    relay::private_address(route.address)?;
+    let link = dir.join("link");
+    let agent = pem(&route.agent)?;
+    let relay = pem(&route.relay)?;
+    let route = json!({"address":route.address,"agent":digest(URL.decode(&route.agent)?),"relay":digest(URL.decode(&route.relay)?)});
+    ensure!(
+        route["agent"] != route["relay"],
+        "Use separate relay and gateway identities"
+    );
+    if hosting {
+        ensure!(
+            route["agent"] == digest(cert(&link.join("identity.pem"))?),
+            "Wrong gateway link"
+        );
+    } else {
+        create(&link.join("agent.pem"), agent.as_bytes())?;
+    }
+    create(&link.join("relay.pem"), relay.as_bytes())?;
+    create(&link.join("link.json"), &serde_json::to_vec_pretty(&route)?)?;
+    relay::Link::load(link.to_str().context("invalid link directory")?, hosting)?;
+    Ok(())
+}
+
+fn replace(dir: &Path, file: &str, value: &Value) -> Result<()> {
+    let path = dir.join(file);
+    if path.try_exists()? {
+        read(&path)?;
+    }
+    let temp = dir.join(Uuid::new_v4().to_string());
+    create(&temp, &serde_json::to_vec_pretty(value)?)?;
+    fs::rename(temp, path)?;
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}

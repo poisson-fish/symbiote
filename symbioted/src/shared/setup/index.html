@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Symbiote · Device setup</title>
+<link rel="stylesheet" href="/setup.css">
+<script type="module" src="/setup.js"></script>
+</head>
+<body>
+<header><strong><span>∞</span> Symbiote</strong><small>Local setup</small></header>
+<main>
+<h1 id="title">Connect this device</h1>
+<p id="sub">Opening your private setup session…</p>
+<div id="error" role="alert" hidden></div>
+<div id="notice" role="status" hidden></div>
+
+<form id="initialize" hidden>
+<h2>Gateway details</h2>
+<p>Use the gateway’s Tailscale address and a browser-trusted HTTPS name. Keep both ports private.</p>
+<div class="grid">
+<label>Owner account<input name="owner" placeholder="ari" required pattern="[a-zA-Z0-9_\-]{1,48}"></label>
+<label>Tailscale IPv4<input name="ip" placeholder="100.64.0.42" required></label>
+</div>
+<label>Chat address<input name="origin" type="url" placeholder="https://gateway.example.test:8443" required></label>
+<p>Run <code>tailscale ip -4</code> for the IP. Put <code>https.pem</code> and <code>https.key</code> in the private directory above. Only your account should have access.</p>
+<details><summary>Using Tailscale HTTPS?</summary>
+<p>With certificates enabled, run this inside the gateway directory. Replace HOST with your full tailnet DNS name. Certificate issuance makes this name public in certificate logs.</p>
+<code class="block">umask 077
+tailscale cert --cert-file=https.pem --key-file=https.key HOST</code>
+</details>
+<button class="primary">Create gateway</button>
+</form>
+
+<section hidden id="gateway">
+<div class="card">
+<h2 id="address"></h2>
+<p id="accounts"></p>
+<div id="ownerInvite" hidden>
+<p>After starting the gateway, open the chat address and enter your account and invitation to create a passkey. The invitation expires in 10 minutes.</p>
+<div id="invitation"></div>
+<button type="button" id="refresh">New owner invitation</button>
+</div>
+</div>
+<details id="pairWorker">
+<summary>Pair a worker</summary>
+<form id="approve">
+<p>Run worker setup on the other machine. Paste its request here, then compare the full SHA-256 check directly with that machine.</p>
+<label>Worker request<textarea name="code" required spellcheck="false" placeholder="sym1-worker-…" maxlength="12000"></textarea></label>
+<div id="workerCheck"></div>
+<label class="check" id="relayOption" hidden><input type="checkbox" name="relay">Also authorize this worker’s relay link and send routing settings</label>
+<button class="primary">Review request</button>
+</form>
+<div id="reply" hidden>
+<h3>Return this approval to the worker</h3>
+<p>Send privately. Compare the check on both machines before accepting. The approval expires in 10 minutes and works once.</p>
+<div id="approval"></div>
+<p>Grant an account access below, then start the gateway and worker.</p>
+</div>
+</details>
+<details id="profiles">
+<summary>Model providers</summary>
+<p id="models"></p>
+<form id="profile">
+<h3>Add an OpenAI-compatible profile</h3>
+<p>Stop the running gateway before adding a profile. Existing profiles keep their destinations and history.</p>
+<div class="grid">
+<label>Profile name<input name="id" required placeholder="chat" pattern="[A-Za-z0-9_\-]{1,48}"></label>
+<label>Owner<select name="owner" required></select></label>
+<label>Destination<select name="destination"><option value="local">Local</option><option value="hosted">Hosted · HTTPS</option><option value="tailnet">Tailnet</option></select></label>
+<label>Model ID<input name="model" required placeholder="Model on your server"></label>
+</div>
+<label>Endpoint<input type="url" name="endpoint" value="http://127.0.0.1:11434/v1" required></label>
+<label hidden id="peer">Pinned Tailscale IPv4<input name="tailnet_ip"></label>
+<label>API key file <small>Optional · absolute path on this machine</small><input name="secret_file" placeholder="/private/path/to/key" autocomplete="off"></label>
+<p>Use an owner-only file outside every workspace. Never enter a key here.</p>
+<div class="grid">
+<label>Context tokens<input name="context_tokens" type="number" min="1025" value="8192" required></label>
+<label>Runs per day<input name="daily_runs" type="number" min="1" value="100" required></label>
+</div>
+<label class="check"><input type="checkbox" name="read">Allow the model to read workspace files and receive results. Leave off for prompts and conversation only.</label>
+<button class="primary">Add provider</button>
+</form>
+</details>
+<details id="permissions">
+<summary>Account access</summary>
+<form id="grant">
+<p>Give one account access to a worker, its session history and the chosen model. The account can read files. Write and test grants require separate approval.</p>
+<div class="grid">
+<label>Account<select name="actor" required></select></label>
+<label>Segment<input name="segment" required value="lab" pattern="[A-Za-z0-9_\-]{1,48}"></label>
+<label>Worker<select name="worker" required></select></label>
+<label>Profile<select name="model" required></select></label>
+</div>
+<button class="primary">Grant read access</button>
+</form>
+</details>
+</section>
+
+<section id="worker" hidden>
+<form id="request">
+<h2>1. Identify this worker</h2>
+<p>Each worker exports one folder. Use a new name and private state directory for each additional folder.</p>
+<label>Worker name<input name="worker" placeholder="studio" required pattern="[A-Za-z0-9_\-]{1,48}"></label>
+<button class="primary">Create pairing request</button>
+</form>
+<div class="card" id="outgoing" hidden>
+<h2>2. Get gateway approval</h2>
+<p>In gateway setup, open Pair a worker and paste this request. Compare the full check on both machines.</p>
+<div id="workerRequest"></div>
+</div>
+<form id="accept" hidden>
+<h2 id="policyTitle">3. Connect a workspace</h2>
+<div id="incoming">
+<label>Private gateway approval<textarea name="code" required spellcheck="false" placeholder="sym1-approval-…" maxlength="18000"></textarea></label>
+<div id="gatewayCheck"></div>
+</div>
+<label>Workspace folder<input name="workspace" required placeholder="/absolute/path/to/project"></label>
+<p id="workspaceHint">The gateway can read this folder. Choose a project directory without secrets, separate from device state. A different folder requires a fresh identity.</p>
+<details>
+<summary>Tools and inspection</summary>
+<div id="writeTools">
+<label class="check"><input type="checkbox" name="patch">Allow reviewed edits</label>
+<label class="check" id="tests"><input type="checkbox" name="test">Allow isolated Python tests</label>
+</div>
+<label class="check"><input type="checkbox" name="independent">Require separate local consent for supported actions</label>
+<h3>Device information</h3>
+<div class="grid" id="sections"></div>
+<p>The gateway must grant each additional capability separately. Saving changes cancels active work.</p>
+</details>
+<button class="primary">Review gateway</button>
+</form>
+</section>
+
+<details hidden id="nexus">
+<summary>Nexus and private relay</summary>
+<p>Optional. Open the link on a signed-in team owner’s device. Only the public link certificate and role travel in the URL. Compare the fingerprint below before enrollment.</p>
+<div id="link"></div>
+<a id="register" target="_blank" rel="noreferrer">Register in Nexus ↗</a>
+<p>Enrollment records a route. Use a private relay address supplied by your operator for connectivity. Direct connections work without Nexus.</p>
+<form hidden id="relay">
+<h3>Configure private relay</h3>
+<label>Private IPv4 and port<input name="address" placeholder="10.20.0.5:7443" required></label>
+<label>Public relay certificate<textarea name="pem" placeholder="-----BEGIN CERTIFICATE-----" required spellcheck="false"></textarea></label>
+<label>Independently verified relay SHA-256<input name="pin" required maxlength="64"></label>
+<button>Save relay</button>
+</form>
+</details>
+<form hidden id="start">
+<label class="check" hidden id="useRelay"><input name="relay" type="checkbox">Connect through the configured relay</label>
+<p>Starting closes setup. Keep the terminal running. For later changes, rerun the setup command.</p>
+<button class="primary">Start</button>
+</form>
+</main>
+</body>
+</html>

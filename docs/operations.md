@@ -7,7 +7,7 @@ These packages are for evaluation. Test installation, service startup and backup
 | Target | Package contents | Available when configured and permitted | Runtime evidence |
 | --- | --- | --- | --- |
 | Linux x86-64 and ARM64 GNU | Gateway, terminal, separate outbound worker, user service | Reads, inspection, patches, transfers, Python tests with isolation. Gateway web tools with a browser probe on Debian-layout hosts | Linux automation only. Verify service installation separately |
-| Linux ARM64 musl | Static outbound worker and user service | Same worker checks as GNU Linux | No Pi measurements or reboot check |
+| Linux x86-64 and ARM64 musl | Static outbound worker and user service | Same worker checks as GNU Linux | No Pi measurements or reboot check |
 | Linux RISC-V 64 and ARMv7 hard float musl | Static outbound worker and user service | Reads, inspection, patches, transfers. No test runner on these architectures | Cross-build only, hardware unverified |
 | macOS Apple silicon and Intel | Gateway, terminal, separate outbound worker, LaunchAgent, attended helper | Reads, inspection, patches, transfers, gateway search and retrieval. Attended helper needs macOS 14+ | Shared gateway tested. Service installation unverified |
 | Windows x86-64 | Paired terminal, outbound worker, user logon task | Reads and granted inspection. Windows ACL checks, protected consent pipe | Cross-build only, runtime unverified |
@@ -83,7 +83,7 @@ Transfers and desktop actions use the paired terminal endpoint `POST /v1/device`
 
 ## Build and install
 
-Run from the repository root with the Rust targets installed and Python 3. The package builder uses locked dependencies. Build full bundles natively or configure the target compiler and linker. Use Swift on macOS and LLVM Clang with llvm-ar for musl. Windows needs the Rust MSVC or MinGW toolchain. The static builds use rust-lld and link the outbound TLS client and filesystem journal.
+For [prebuilt downloads](../README.md#download), skip to extraction. To build a full gateway bundle, first run `npm --prefix web ci && npm --prefix web run build`. Run from the repository root with the Rust targets installed and Python 3.10 or newer. The package builder uses locked dependencies. Build full bundles natively or configure the target compiler and linker. Use Swift on macOS and LLVM Clang with llvm-ar for musl. Windows needs the Rust MSVC or MinGW toolchain. The static builds use rust-lld and link the outbound TLS client and filesystem journal.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -98,7 +98,7 @@ for t in aarch64-unknown-linux-musl riscv64gc-unknown-linux-musl armv7-unknown-l
 done
 ```
 
-Use `--worker-only` for a standalone outbound worker package on any listed full target. Musl always packages only that worker. Archives in `target/packages` have a SHA-256 sidecar and an internal file manifest. Compare the digest with a trusted copy before extraction. Use `sha256sum -c ARCHIVE.sha256` on Linux, `shasum -a 256 -c ARCHIVE.sha256` on macOS or `Get-FileHash ARCHIVE -Algorithm SHA256` on Windows. These local candidates have no publisher signature or notarization.
+Use `--worker-only` for a standalone outbound worker package on any listed full target. Musl always packages only that worker. Archives in `target/packages` have a SHA-256 sidecar and an internal file manifest. Compare the digest with a trusted copy before extraction. Use `sha256sum -c ARCHIVE.sha256` on Linux, `shasum -a 256 -c ARCHIVE.sha256` on macOS or `Get-FileHash ARCHIVE -Algorithm SHA256` on Windows. For release downloads, use the matching line in SHA256SUMS. These builds have no publisher signature or notarization.
 
 Extract to a private, versioned installation directory. Run `symbiote` from there or put that directory on the PATH. Follow the [shared guide](gateway.md) to prepare state. For worker commands in the guide substitute the packaged `symbiote-worker` for `symbioted`. The worker package needs no model or search key. Keep the TUI credential under its owner's account. The Windows terminal supports shared mode only.
 

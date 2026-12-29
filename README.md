@@ -2,6 +2,37 @@
 
 # Symbiote
 
+Run an agent on your own machines. The gateway manages models and access. Each worker shares one project folder.
+
+## Download
+
+[Private alpha 0.1.0-alpha.1](https://github.com/poisson-fish/symbiote/releases/tag/v0.1.0-alpha.1) · [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/SHA256SUMS) · [All releases](https://github.com/poisson-fish/symbiote/releases)
+
+Sign in to GitHub with repository access. Choose the machine that will run the software. On Unix, `uname -m` prints the CPU. Extract the archive into a private folder outside your projects. Skip the GitHub “Source code” downloads unless you plan to build from source.
+
+| Machine | Download | Includes |
+| --- | --- | --- |
+| macOS | [Apple silicon](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/symbiote-0.1.0-alpha.1-aarch64-apple-darwin.tar.gz) · [Intel](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/symbiote-0.1.0-alpha.1-x86_64-apple-darwin.tar.gz) | Gateway, terminal and worker |
+| Linux with glibc or WSL 2 | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/symbiote-0.1.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/symbiote-0.1.0-alpha.1-aarch64-unknown-linux-gnu.tar.gz) | Gateway, terminal and worker |
+| Windows x64 | [Windows ZIP](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/symbiote-0.1.0-alpha.1-x86_64-pc-windows-msvc.zip) · [MinGW alternative](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/symbiote-0.1.0-alpha.1-x86_64-pc-windows-gnu.zip) | Paired terminal and read-only worker |
+| Linux static | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/worker-0.1.0-alpha.1-x86_64-unknown-linux-musl.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/worker-0.1.0-alpha.1-aarch64-unknown-linux-musl.tar.gz) · [ARMv7 hard float](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/worker-0.1.0-alpha.1-armv7-unknown-linux-musleabihf.tar.gz) · [RISC-V 64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/worker-0.1.0-alpha.1-riscv64gc-unknown-linux-musl.tar.gz) | Worker only |
+
+Before extraction, compare the digest for your filename in SHA256SUMS using `shasum -a 256 FILE` on macOS, `sha256sum FILE` on Linux or `Get-FileHash FILE -Algorithm SHA256` in PowerShell. These experimental builds have no publisher signature or notarization. See [platform limits](docs/operations.md#capability-matrix).
+
+## Add a gateway or worker
+
+From the extracted folder, run **one command on each machine**. Open the private link printed on that machine.
+
+| Role | Command |
+| --- | --- |
+| Gateway on macOS or Linux | `./symbioted shared setup-gateway ~/.symbiote-gateway` |
+| Worker on macOS or Linux | `./symbiote-worker shared setup-worker ~/.symbiote-worker` |
+| Worker on Windows | `.\symbiote-worker.exe shared setup-worker "$HOME\.symbiote-worker"` |
+
+The gateway needs a private Tailscale address and a trusted HTTPS certificate. Choose a model on the gateway and one folder on each worker. Exchange the request and approval in the two setup pages, compare their checks, then grant account access. [Follow the setup walkthrough](docs/gateway.md#guided-setup).
+
+## More ways to use Symbiote
+
 Symbiote runs a standalone agent on Linux and macOS. Try the offline build-log demo, [connect a model](#connect-a-model), [review a change](#review-an-action) or [inspect the worker](#inspect-a-worker). The default scripted model needs no credentials. Standalone mode opens no network listener.
 
 The [shared gateway](docs/gateway.md) adds passkey sign-in, paired terminals, scoped sessions and outbound workers. Start with the [isolated demo](docs/gateway.md#verify) or [set up a private network](docs/gateway.md#prepare-the-private-network).
