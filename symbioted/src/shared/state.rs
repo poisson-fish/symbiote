@@ -7,6 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Config {
+    #[serde(default)]
+    pub network: Network,
     pub ip: Ipv4Addr,
     pub origin: String,
     pub workers_port: u16,

@@ -7,7 +7,18 @@ fn config(dir: &Path) -> Result<Value> {
 
 pub(super) fn info(dir: &Path) -> Result<Value> {
     if !dir.join("gateway.json").try_exists()? {
-        return Ok(json!({}));
+        let interfaces = sysinfo::Networks::new_with_refreshed_list();
+        let mut lan = Vec::new();
+        for (name, data) in &interfaces {
+            for addr in data.ip_networks() {
+                if let std::net::IpAddr::V4(ip) = addr.addr
+                    && ip.is_private()
+                {
+                    lan.push(json!({"name":name,"ip":ip}));
+                }
+            }
+        }
+        return Ok(json!({"lan":lan}));
     }
     let cfg = config(dir)?;
     let db = state::init(dir)?;
@@ -33,42 +44,72 @@ pub(super) fn info(dir: &Path) -> Result<Value> {
     }
     let pending = names("SELECT name FROM accounts WHERE owner AND passkey IS NULL")?;
     Ok(
-        json!({"origin":cfg["origin"],"profiles":cfg["profiles"],"accounts":accounts,"workers":workers,"pending":pending,"commands":commands}),
+        json!({"network":cfg["network"],"origin":cfg["origin"],"profiles":cfg["profiles"],"accounts":accounts,"workers":workers,"pending":pending,"commands":commands}),
     )
 }
 
 fn initialize(dir: &Path, input: &Value) -> Result<Value> {
     let _guard = lock(dir)?;
-    let ip: Ipv4Addr = field(input, "ip")?.parse()?;
-    tailnet(ip)?;
-    let origin = field(input, "origin")?;
-    accounts::Accounts::new(origin)?;
-    let url = reqwest::Url::parse(origin)?;
-    ensure!(
-        !matches!(url.port(), Some(0 | 9443)),
-        "Choose a different HTTPS port"
-    );
+    let network: Network = match input.get("network") {
+        Some(value) => serde_json::from_value(value.clone()).context("Choose a networking mode")?,
+        None if input.get("ip").is_some() => Network::Tailscale,
+        None => Network::Nexus,
+    };
+    let ip = match network {
+        Network::Local | Network::Nexus => {
+            ensure!(
+                input.get("ip").is_none() && input.get("origin").is_none(),
+                "The local address is automatic"
+            );
+            Ipv4Addr::LOCALHOST
+        }
+        Network::Lan | Network::Tailscale => field(input, "ip")?.parse()?,
+    };
+    network.validate(ip)?;
+    let agent = digest(cert(&dir.join("link/identity.pem"))?);
+    let origin = if network == Network::Tailscale {
+        field(input, "origin")?.to_owned()
+    } else {
+        ensure!(
+            input.get("origin").is_none(),
+            "Chat uses an automatic localhost address"
+        );
+        let port = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?
+            .local_addr()?
+            .port();
+        network::browser_origin(&agent, port)?
+    };
+    let port = network::chat_port(&origin, network)?;
+    ensure!(port != 9443, "Choose a different chat port");
+    accounts::Accounts::new(&origin)?;
     let owner = field(input, "owner")?;
     name(owner)?;
     ensure!(
         !dir.join("gateway.json").try_exists()? && !dir.join("worker.json").try_exists()?,
         "Use a fresh directory"
     );
-    api::https(dir)
-        .context("Install a matching https.pem and private https.key in the gateway directory")?;
-    let leaf = cert(&dir.join("https.pem"))?;
-    let host = tokio_rustls::rustls::pki_types::ServerName::try_from(
-        url.domain().context("Expected DNS name")?,
-    )?;
-    webpki::EndEntityCert::try_from(&leaf)?
-        .verify_is_valid_for_subject_name(&host)
-        .context("The certificate does not match the chat address")?;
+    if network == Network::Tailscale {
+        let url = reqwest::Url::parse(&origin)?;
+        api::https(dir).context(
+            "Install a matching https.pem and private https.key in the gateway directory",
+        )?;
+        let leaf = cert(&dir.join("https.pem"))?;
+        let host = tokio_rustls::rustls::pki_types::ServerName::try_from(
+            url.domain().context("Expected DNS name")?,
+        )?;
+        webpki::EndEntityCert::try_from(&leaf)?
+            .verify_is_valid_for_subject_name(&host)
+            .context("The certificate does not match the chat address")?;
+    }
+    if network == Network::Nexus {
+        save_nexus(dir, &agent, true)?;
+    }
     identity(dir, &ip.to_string())?;
     let invite = state::administer(dir, "bootstrap", &[owner])?;
     create(
         &dir.join("gateway.json"),
         &serde_json::to_vec_pretty(&json!({
-            "ip":ip,"origin":origin,"workers_port":9443,"profiles":{"mock":{"owner":owner,"daily_runs":100}}
+            "network":network,"ip":ip,"origin":origin,"workers_port":9443,"profiles":{"mock":{"owner":owner,"daily_runs":100}}
         }))?,
     )?;
     Ok(json!({"invite":invite,"owner":owner}))
@@ -124,7 +165,22 @@ fn route(dir: &Path) -> Result<Route> {
     })
 }
 
+pub(super) fn allow_link(dir: &Path, role: &str, link: &str, pin: &str) -> Result<()> {
+    let tmp = dir.join(Uuid::new_v4().to_string());
+    create(&tmp, link.as_bytes())?;
+    let result = relay::cli(
+        &dir.join("link"),
+        "setup-peer",
+        &[role, tmp.to_str().context("Invalid path")?, pin],
+    );
+    fs::remove_file(tmp)?;
+    result
+}
+
 fn approve(dir: &Path, input: &Value, preview: bool) -> Result<Value> {
+    if field(input, "code")?.trim().starts_with("sym1-client-") {
+        return client::approve(dir, input, preview);
+    }
     let (request, check) = decode_code::<WorkerRequest>("worker", input)?;
     let worker = &request.worker;
     name(worker)?;
@@ -166,24 +222,27 @@ fn approve(dir: &Path, input: &Value, preview: bool) -> Result<Value> {
             params![worker, pin, der.as_ref(), digest(&invite), expires as i64],
         )?;
     }
-    let route = if input["relay"] == true {
-        let settings = route(dir)?;
-        let tmp = dir.join(Uuid::new_v4().to_string());
-        create(&tmp, link.as_bytes())?;
-        let result = relay::cli(
-            &dir.join("link"),
-            "setup-peer",
-            &["peer", tmp.to_str().context("Invalid path")?, &link_pin],
+    cfg.network.validate(cfg.ip)?;
+    let mut nexus_agent = None;
+    let mut route = None;
+    if cfg.network == Network::Nexus {
+        relay::Link::managed(dir, true)?;
+        nexus_agent = Some(URL.encode(cert(&dir.join("link/identity.pem"))?));
+    } else if input["relay"] == true {
+        ensure!(
+            cfg.network == Network::Tailscale,
+            "This mode requires a direct connection"
         );
-        fs::remove_file(tmp)?;
-        result?;
-        Some(settings)
-    } else {
-        None
-    };
+        route = Some(self::route(dir)?);
+    }
+    if nexus_agent.is_some() || route.is_some() {
+        allow_link(dir, "peer", &link, &link_pin)?;
+    }
     let value = encode(
         "approval",
         &Approval {
+            network: cfg.network,
+            nexus_agent,
             request: check,
             certificate: URL.encode(cert(&dir.join("identity.pem"))?),
             gateway: SocketAddrV4::new(cfg.ip, cfg.workers_port),
@@ -257,6 +316,11 @@ pub(super) fn command(dir: &Path, op: &str, input: &Value) -> Result<Value> {
         "approve" | "preview" => approve(dir, input, op == "preview"),
         "grant" => access(dir, input),
         "relay" => {
+            let cfg: state::Config = serde_json::from_value(config(dir)?)?;
+            ensure!(
+                cfg.network == Network::Tailscale,
+                "This network mode manages its own route"
+            );
             let der = CertificateDer::from_pem_slice(field(input, "pem")?.as_bytes())?;
             ensure!(
                 digest(&der) == field(input, "pin")?.to_ascii_lowercase(),

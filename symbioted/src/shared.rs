@@ -15,10 +15,16 @@ mod egress;
 mod hub;
 #[cfg(feature = "gateway")]
 mod models;
+mod network;
 #[cfg(feature = "remote-worker")]
 mod node;
 #[cfg(feature = "gateway")]
 mod phones;
+#[cfg(any(feature = "gateway", feature = "remote-worker"))]
+use network::Network;
+#[cfg(feature = "gateway")]
+pub use network::local_origin;
+pub use network::private_ip;
 mod presence;
 #[cfg(feature = "gateway")]
 mod prompts;
@@ -421,6 +427,10 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
     let _pinned = symbiote_windows::pin(&dir)?;
     match (*cmd, rest) {
         #[cfg(feature = "gateway")]
+        ("setup-client", []) => setup::run(&dir, setup::Role::Client),
+        #[cfg(feature = "gateway")]
+        ("browse", []) => runtime()?.block_on(relay::Browser::load(&dir)?.serve(&dir)),
+        #[cfg(feature = "gateway")]
         ("setup-gateway", []) => setup::run(&dir, setup::Role::Gateway),
         #[cfg(feature = "remote-worker")]
         ("setup-worker", []) => setup::run(&dir, setup::Role::Worker),
@@ -456,6 +466,8 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
         }
         #[cfg(feature = "gateway")]
         ("serve", []) => runtime()?.block_on(api::serve(dir, None, true)),
+        #[cfg(feature = "gateway")]
+        ("serve", ["--headless"]) => runtime()?.block_on(api::serve(dir, None, false)),
         #[cfg(feature = "gateway")]
         ("serve", [mode @ ("--relay" | "--relay-only"), path]) => {
             runtime()?.block_on(api::serve(dir, Some(path), *mode == "--relay"))

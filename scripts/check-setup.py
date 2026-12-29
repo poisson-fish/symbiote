@@ -142,8 +142,72 @@ def exercise(root, stack):
     print("One-use setup, origins, profiles, immutable root, relay and mTLS pairing passed")
 
 
+def direct(root, stack, network):
+    gateway, worker, files = (root / name for name in ("gateway", "worker", "files"))
+    files.mkdir()
+    g = setup(stack, "gateway", gateway)
+    w = setup(stack, "worker", worker)
+    for mode, ip in [("lan", "0.0.0.0"), ("lan", "8.8.8.8"), ("lan", "100.64.1.1"),
+                     ("local", "10.1.2.3"), ("nexus", "127.0.0.1"), ("bad", "127.0.0.1")]:
+        g("initialize", 400, network=mode, owner="ari", ip=ip)
+    extra = {}
+    if network == "lan":
+        extra["ip"] = os.environ["SYMBIOTE_TEST_LAN"]
+        assert extra["ip"] in [entry["ip"] for entry in g("info")["lan"]]
+    invite = g("initialize", network=network, owner="ari", **extra)["invite"]
+    assert not (gateway / "https.key").exists()
+    cfg = g("info")
+    assert cfg["network"] == network
+    url = urlsplit(cfg["origin"])
+    assert url.scheme == "http" and url.hostname.endswith(".localhost")
+    request = w("request", worker="studio")
+    g("approve", 400, relay=True, **request)
+    reply = g("approve", **request)
+    assert w("preview", worker="studio", code=reply["code"])["network"] == network
+    w("accept", worker="studio", workspace=str(files), sections=[], patch=False, test=False,
+      independent=False, **reply)
+    assert w("info")["policy"]["network"] == network
+    g("grant", worker="studio", actor="ari", segment="lab", model="mock")
+    g("start", 400, relay=True)
+    w("start", 400, relay=True)
+    if network == "lan":
+        client = root / "chat"
+        c = setup(stack, "client", client)
+        request = c("info")
+        answer = g("approve", code=request["code"], check=request["check"])
+        c("accept", **answer)
+        start(stack, "serve", gateway, "--headless")
+        c("start")
+    else:
+        g("start")
+    w("start")
+    for _ in range(100):
+        if not (worker / "invite").exists():
+            break
+        time.sleep(.1)
+    assert not (worker / "invite").exists(), "worker not enrolled"
+
+    def chat(host, origin):
+        conn = HTTPConnection("127.0.0.1", url.port, timeout=8)
+        conn.request("POST", "/auth", json.dumps(dict(op="begin", user="ari", invite=invite)),
+                     {"Host":host, "Origin":origin, "Content-Type":"application/json"})
+        response = conn.getresponse()
+        result = response.status, response.read()
+        conn.close()
+        return result
+
+    assert chat("other.example", cfg["origin"])[0] == 403
+    assert chat(url.netloc, "http://other.localhost")[0] == 403
+    status, body = chat(url.netloc, cfg["origin"])
+    assert status == 200 and json.loads(body)["options"]["publicKey"]["rp"]["id"] == url.hostname
+    print(network, "setup, mTLS worker, chat origin protection and registration challenge passed")
+
+
 if __name__ == "__main__":
     if os.name != "nt":
         os.umask(0o077)
+    for mode in ["local"] + (["lan"] if os.environ.get("SYMBIOTE_TEST_LAN") else []):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            direct(Path(tmp), stack, mode)
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         exercise(Path(tmp), stack)

@@ -111,7 +111,17 @@ async fn protect(State(app): State<Arc<App>>, req: Request, next: Next) -> Respo
     let h = req.headers();
     let origin = h.get(header::ORIGIN);
     let cookie_post = h.contains_key(header::COOKIE) && req.method() == axum::http::Method::POST;
-    let mut res = if origin.is_some_and(|v| v != app.cfg.origin.as_str())
+    // Cleartext is restricted to the exact localhost authority, including
+    // port, even on authenticated client tunnels. Reject DNS rebinding.
+    let wrong_host = app
+        .cfg
+        .origin
+        .strip_prefix("http://")
+        .is_some_and(|expected| {
+            h.get(header::HOST).is_none_or(|v| v != expected) || req.uri().authority().is_some()
+        });
+    let mut res = if wrong_host
+        || origin.is_some_and(|v| v != app.cfg.origin.as_str())
         || (cookie_post && origin.is_none())
         || (h.contains_key(header::COOKIE)
             && h.get("sec-fetch-site")
@@ -137,20 +147,27 @@ async fn protect(State(app): State<Arc<App>>, req: Request, next: Next) -> Respo
     h.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
     res
 }
-async fn serve_https<S: AsyncRead + AsyncWrite + Unpin>(
+async fn serve_chat<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
-    accept: TlsAcceptor,
+    accept: Option<TlsAcceptor>,
     router: axum::Router,
 ) {
-    let Ok(Ok(tls)) = timeout(Duration::from_secs(5), accept.accept(stream)).await else {
-        return;
-    };
+    if let Some(accept) = accept {
+        if let Ok(Ok(tls)) = timeout(Duration::from_secs(5), accept.accept(stream)).await {
+            serve_http(tls, router).await;
+        }
+    } else {
+        serve_http(stream, router).await;
+    }
+}
+
+pub(super) async fn serve_http<S: AsyncRead + AsyncWrite + Unpin>(stream: S, router: axum::Router) {
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .timer(TokioTimer::new())
         .header_read_timeout(Duration::from_secs(5))
         .max_buf_size(MAX_FRAME);
-    let conn = builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(router));
+    let conn = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(router));
     let _ = timeout(Duration::from_secs(90), conn).await;
 }
 
@@ -168,12 +185,31 @@ pub(super) fn https(dir: &Path) -> Result<TlsAcceptor> {
 pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -> Result<()> {
     let _lock = lock(&dir)?;
     let mut cfg: Config = serde_json::from_slice(&read(&dir.join("gateway.json"))?)?;
-    tailnet(cfg.ip)?;
+    let network = cfg.network;
+    network.validate(cfg.ip)?;
+    ensure!(
+        direct || relay_dir.is_some() || matches!(network, Network::Lan | Network::Nexus),
+        "headless service requires LAN or Nexus"
+    );
+    let link = match network {
+        Network::Tailscale => relay_dir
+            .map(|path| relay::Link::load(path, true))
+            .transpose()?,
+        _ => {
+            ensure!(
+                relay_dir.is_none(),
+                "this network mode manages its own route"
+            );
+            if network == Network::Nexus {
+                Some(relay::Link::managed(&dir, true)?)
+            } else {
+                None
+            }
+        }
+    };
     cfg.web.prepare()?;
+    let port = network::chat_port(&cfg.origin, network)?;
     let auth = Accounts::new(&cfg.origin)?;
-    let port = reqwest::Url::parse(&cfg.origin)?
-        .port_or_known_default()
-        .context("port")?;
     ensure!(
         port != 0 && cfg.workers_port != 0 && port != cfg.workers_port,
         "invalid ports"
@@ -181,7 +217,9 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
     for id in cfg.profiles.keys() {
         name(id)?;
     }
-    let accept = https(&dir)?;
+    let accept = (network == Network::Tailscale)
+        .then(|| https(&dir))
+        .transpose()?;
     let identity = cert(&dir.join("identity.pem"))?;
     ensure!(
         !super::provider::is_provider_identity(&identity)?,
@@ -203,16 +241,32 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
         live: Mutex::default(),
     });
     app.recover(&db)?;
-    let listeners = if direct {
-        let clients = TcpListener::bind((app.cfg.ip, port)).await?;
-        let workers = TcpListener::bind((app.cfg.ip, app.cfg.workers_port)).await?;
-        Some((clients, workers))
+    let clients = if direct {
+        let bind = if accept.is_some() {
+            app.cfg.ip
+        } else {
+            Ipv4Addr::LOCALHOST
+        };
+        Some(TcpListener::bind((bind, port)).await?)
     } else {
         None
     };
-    let incoming = relay_dir
-        .map(|path| relay::listen(path, app.hub.relay_leases.clone()))
+    let workers = if network == Network::Lan || (direct && network != Network::Nexus) {
+        Some(TcpListener::bind((app.cfg.ip, app.cfg.workers_port)).await?)
+    } else {
+        None
+    };
+    let lan = if network == Network::Lan {
+        Some(TcpListener::bind((app.cfg.ip, port)).await?)
+    } else {
+        None
+    };
+    let incoming = link
+        .map(|route| relay::listen(route, app.hub.relay_leases.clone()))
         .transpose()?;
+    if clients.is_some() {
+        println!("Open chat: {}", app.cfg.origin);
+    }
     let router = super::web::routes()
         .route("/v1/sessions", get(sessions))
         .route("/v1/organize", post(super::chat::change))
@@ -252,33 +306,49 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
             }
         }
     };
+    let peers = async {
+        match workers {
+            Some(listener) => {
+                app.hub
+                    .clone()
+                    .listen(app.dir.clone(), listener, network)
+                    .await
+            }
+            None => std::future::pending().await,
+        }
+    };
+    let lan_chat = async {
+        match lan {
+            Some(listener) => relay::lan(listener, app.dir.join("link"), router.clone()).await,
+            None => std::future::pending().await,
+        }
+    };
     let private = async {
-        let Some((clients, workers)) = listeners else {
+        let Some(clients) = clients else {
             return std::future::pending().await;
         };
-        let https = async {
-            loop {
-                let (tcp, addr) = clients.accept().await?;
-                let Ok(slot) = slots.clone().try_acquire_owned() else {
-                    continue;
-                };
-                let std::net::IpAddr::V4(ip) = addr.ip() else {
-                    continue;
-                };
-                if tailnet(ip).is_err() {
-                    continue;
-                }
-                let accept = accept.clone();
-                let router = router.clone();
-                tokio::spawn(async move {
-                    let _slot = slot;
-                    serve_https(tcp, accept, router).await;
-                });
-            }
+        let source = if accept.is_some() {
+            Network::Tailscale
+        } else {
+            Network::Local
         };
-        tokio::select! {
-            r=app.hub.clone().listen(app.dir.clone(),workers)=>r,
-            r=https=>r,
+        loop {
+            let (tcp, addr) = clients.accept().await?;
+            let Ok(slot) = slots.clone().try_acquire_owned() else {
+                continue;
+            };
+            let std::net::IpAddr::V4(ip) = addr.ip() else {
+                continue;
+            };
+            if source.validate(ip).is_err() {
+                continue;
+            }
+            let accept = accept.clone();
+            let router = router.clone();
+            tokio::spawn(async move {
+                let _slot = slot;
+                serve_chat(tcp, accept, router).await;
+            });
         }
     };
     let relayed = async {
@@ -288,7 +358,7 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
         while let Some(socket) = incoming.recv().await {
             match socket {
                 relay::Incoming::Client(io) => {
-                    tokio::spawn(serve_https(io, accept.clone(), router.clone()));
+                    tokio::spawn(serve_chat(io, accept.clone(), router.clone()));
                 }
                 relay::Incoming::Peer(io) => {
                     let app = app.clone();
@@ -301,6 +371,8 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
         bail!("relay listener stopped")
     };
     tokio::select! {
+        r=peers=>r,
+        r=lan_chat=>r,
         r=private=>r,
         r=relayed=>r,
         _=monitor=>bail!("monitor stopped")

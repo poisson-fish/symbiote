@@ -6,32 +6,54 @@ For a disposable rehearsal with no account setup, see [Verify](#verify). The ins
 
 For optional [web tools, attended desktop control and file transfers](operations.md), enable only the corresponding grants and settings. [Installation and recovery](operations.md#build-and-install) cover the user services and the packaged worker binary.
 
-For outbound-only connections, see the [private relay guide](relay.md). It covers separate customer approval, terminal pairing, mixed or relay-only gateway operation and revocation. The default commands below use direct Tailscale routes.
+## Choose a connection
+
+These options require matching builds from this checkout. The published alpha.2 binaries use the [older Tailscale path](#prepare-the-private-network). For Nexus relay, the operator must also enable the HTTPS relay endpoint on Nexus.
+
+| Mode | Where to use it | What to provide |
+| --- | --- | --- |
+| Local only | Gateway and workers on this computer | Owner name. No network account. |
+| Local network | Multiple computers on a trusted LAN | Owner name and a private interface from the list. No network account. |
+| Nexus relay (default) | Remote access | Owner name and Nexus team registration. All devices connect out over HTTPS. |
+| Tailscale | Existing tailnet | Owner name, Tailscale IPv4, trusted HTTPS name and certificate files. |
+
+Local only limits shared connections to loopback. Local network listens for mutually authenticated connections on the selected private IPv4 interface. Limit firewall access to trusted peers on the worker port (9443) and the generated chat port in `gateway.json`. Keep the interface address stable. Neither mode contacts Nexus. Network selection does not change a model's endpoint, worker permissions or optional web tools.
 
 ## Guided setup
 
-Use the [same release](../README.md#download) or source revision on both machines. For the Windows preview, see [Host a native gateway](windows-and-wsl.md#host-a-native-gateway). The commands below run from the extracted folders. Keep state, binaries, key files and service definitions outside the folder you share. Use an ordinary account. The gateway and worker can share it with separate state directories. Independent local consent and Linux interactive terminals require separate accounts when co-hosted.
+Use matching builds on every computer. With a combined source build, substitute `./symbioted` for `./symbiote-worker`. For Windows see [Host a native gateway](windows-and-wsl.md#host-a-native-gateway). Keep state, binaries, key files and service definitions outside every shared folder. Use an ordinary account and separate state directories. Independent local consent and Linux interactive terminals require separate accounts when co-hosted.
 
-1. **Prepare the gateway.** Check the [private network](#prepare-the-private-network). Use `tailscale ip -4` and a DNS name your browser can reach. Allow browsers to reach HTTPS and workers to reach TCP 9443 only over the private network. Run `./symbioted shared setup-gateway ~/.symbiote-gateway` or, in PowerShell, `.\symbioted.exe shared setup-gateway "$HOME\.symbiote-gateway"`.
-2. **Open the printed link on that computer.** It works once and setup closes after 15 minutes. Put a browser-trusted chain in `~/.symbiote-gateway/https.pem` and its private key in `https.key` with mode 0600 on Unix or an owner-only ACL on Windows. The form includes an example [Tailscale certificate command](https://tailscale.com/docs/reference/tailscale-cli#cert). File certificates need renewal. Enter the owner name, IP and exact chat address such as `https://gateway.example.test:8443`. Create the gateway. Keep the one-time invitation for passkey registration.
+1. **Start gateway setup.** Run `./symbioted shared setup-gateway ~/.symbiote-gateway` or, in PowerShell, `.\symbioted.exe shared setup-gateway "$HOME\.symbiote-gateway"`. Open the printed link once on that computer. Setup closes after 15 minutes. Enter the owner, choose a connection and select **Create gateway**. Keep the owner invitation for passkey registration. For Tailscale only, [prepare the private network](#prepare-the-private-network) and install the matching HTTPS files before creating the gateway.
+2. **For Nexus relay, select Register in Nexus.** Sign in as a team owner, or send that public enrollment link to one. Register the gateway first. Compare the fingerprint with setup and confirm metering. Leave the optional direct chat address blank. Return to local setup. Keep your setup link, private approvals and owner invitation off Nexus.
 3. **Choose a model.** Start with the offline `mock` or use **Model providers** to add an OpenAI-compatible endpoint, model ID, owner and daily limit. For authentication give the absolute path of an owner-only key file. Leave file access off for text-only use. Stop the gateway before adding profiles. [Advanced profile settings](../README.md#connect-a-model) remain available.
 4. **Prepare the worker.** Run `./symbiote-worker shared setup-worker ~/.symbiote-worker` or, in Windows PowerShell, `.\symbiote-worker.exe shared setup-worker "$HOME\.symbiote-worker"`. Open its own local link, name the worker and copy the request to **Pair a worker** on the gateway. Review it. Compare all SHA-256 groups directly with the other machine or over an independent trusted channel. Approve only an exact match.
-5. **Return the private approval.** Paste it on the worker. Enter the absolute project folder, leave optional tools off, and compare the approval check with the gateway. Pair and start within ten minutes. For an expired invitation, use **Renew expired approval** and submit the request again. Each new approval invalidates the previous invitation.
-6. **Grant access and start.** On the gateway, select **Account access**, the account, segment, worker and profile. Leave agent commands off for read access, or [configure commands](#agent-commands). Select **Save account access**. Start the gateway and the worker. Keep both terminals running. Open the HTTPS chat address and enter the owner account and invitation to register a passkey. Start a new session with the chosen worker and model. Reload after the worker connects if it is missing.
+5. **Return the private approval.** Paste it on the worker. Enter the absolute project folder, leave optional tools off, and compare the approval check with the gateway. For Nexus relay, also select **Register in Nexus** on the worker and assign it to this gateway. Pair and start within ten minutes. For an expired invitation, use **Renew expired approval** and submit the request again. Each new approval invalidates the previous invitation.
+6. **Grant access and start.** On the gateway, select **Account access**, the account, segment, worker and profile. Leave agent commands off for read access, or [configure commands](#agent-commands). Select **Save account access**. Start the gateway and the worker. Keep both terminals running. Select **Open chat** on the gateway computer. Enter the owner name and invitation to register a passkey. Use **New owner invitation** if it expired. Start a new session with the chosen worker and model. Reload after the worker connects if it is missing.
 
 For later starts use `./symbioted shared serve ~/.symbiote-gateway` and `./symbiote-worker shared connect ~/.symbiote-worker`. Rerun setup to change worker permissions, refresh an unclaimed owner invitation or add another worker. A worker keeps a fixed root. For a second project repeat worker setup with a different name and fresh state directory. Access to edits, tests and inspection requires [additional grants](#give-each-client-a-scope).
 
-### Optional Nexus enrollment
+### Chat from another computer
 
-In **Nexus and private relay**, send the enrollment link to a signed-in team owner. It contains only the public link certificate and role. Register the gateway first, then assign workers to it. Verify each link fingerprint against its machine and review metering before submitting. Keep the local setup URL, owner invitation and private approval out of Nexus.
+For **Nexus relay** or **Local network**, use the full Symbiote build on the computer running the browser.
 
-For a private relay, save the operator's address, public relay PEM and independently verified pin on the gateway **before** approving a worker. Select the relay checkbox when approving. This authorizes the peer locally and includes the route in the worker approval. Select relay at startup on both machines. For later launches append `--relay ~/.symbiote-gateway/link` or `--relay ~/.symbiote-worker/link` to the corresponding command. The browser still needs its own private HTTPS route. For self-hosting or existing link directories use the [relay guide](relay.md).
+1. Run `./symbioted shared setup-client ~/.symbiote-client` or `.\symbioted.exe shared setup-client "$HOME\.symbiote-client"` in PowerShell. Open its private setup link.
+2. In gateway setup, open **Pair a worker or chat client**. Compare the request check with the client and approve. Return the approval to the client and compare the check again. A chat client shares no project folder.
+3. For Nexus, register this client with the same gateway in Nexus. Start the client and choose **Open chat**. Use a gateway passkey or an unclaimed gateway invitation. A Nexus sign-in never grants account access by itself.
+4. Later, run `./symbioted shared browse ~/.symbiote-client`. Keep the helper running. For a paired terminal, use the printed chat link as `--origin` and omit `--ip`. Native phone clients still require direct HTTPS.
+
+The browser opens a unique `http://sym-….localhost` origin on loopback. Use a browser with localhost passkey support, such as Chrome. Keep the generated hostname and port unchanged. A remote client carries that HTTP connection inside mutually authenticated TLS pinned to the approved gateway. The LAN socket requires client authentication before processing HTTP. Nexus sees public link identities, presence, timing and traffic volume. Customer devices terminate the inner encryption and retain their keys. No port forwarding or system trust-store change is needed.
+
+With Nexus, normal startup opens only the local chat listener. Use `shared serve DIR --headless` to run without any inbound gateway listener. On LAN this flag suppresses only the local browser listener. If the gateway is offline, verify enrollment and connectivity to the same Nexus service on both machines. The relay never falls back to a direct connection. To revoke a client, remove it from Nexus if applicable and run `shared relay-revoke DIR/link CLIENT_LINK_PIN` on the gateway. Revoke its gateway account sessions separately.
+
+### Existing installations
+
+A missing `network` field in gateway and worker state keeps the original Tailscale restrictions. Guided setup saves `local`, `lan`, `nexus` or `tailscale` in new state. The gateway pins its origin. Use fresh state and pair again to change origins. Preserve the old directory and history. The Tailscale setup still supports an optional [self-hosted private relay](relay.md) with operator-supplied pins and the original `--relay` and `--relay-only` options.
 
 Never share the setup URL or expose its loopback port. A local session has administrator access to that state directory. On a headless host use a trusted SSH tunnel bound to the same loopback port on your computer, or use the manual instructions below. If you lose a link, stop the setup process and run it again. Existing keys are retained.
 
 ## Prepare the private network
 
-Install Tailscale on the hosts. Use the gateway's actual Tailscale IPv4 address from `tailscale ip -4`. The example address `100.64.0.42` and DNS name `gateway.example.test` are placeholders. Both listeners bind only that IPv4 address. An unavailable bind fails startup. The TUI pins the HTTPS hostname to this IP. The browser needs DNS that resolves the hostname to the gateway.
+The remaining manual networking examples use Tailscale. Install it on the participating hosts only for this mode. Use the gateway's actual Tailscale IPv4 address from `tailscale ip -4`. The example address `100.64.0.42` and DNS name `gateway.example.test` are placeholders. Both listeners bind only that IPv4 address. An unavailable bind fails startup. The TUI pins the HTTPS hostname to this IP. The browser needs DNS that resolves the hostname to the gateway.
 
 Review the complete tailnet policy, including any existing allow-all rules. Adapt these [Tailscale grants](https://tailscale.com/docs/features/access-control/grants/grants-explained) to your groups and tags. Check both allowed and denied paths using [policy examples](https://tailscale.com/docs/reference/examples/grants). Clients need only the HTTPS port. Workers and [providers](#enroll-a-provider) use only the mutual TLS port. Grant each provider host access to that port separately.
 
@@ -44,7 +66,7 @@ Review the complete tailnet policy, including any existing allow-all rules. Adap
 }
 ```
 
-This build terminates TLS directly. Keep public forwarding, Funnel and LAN listeners off. The IPv4 range check cannot establish which interface owns a route. Verify the route and policy yourself. Forwarded user headers convey no Symbiote authority.
+In Tailscale mode the gateway terminates TLS directly. Keep public forwarding, Funnel and LAN listeners off. The IPv4 range check cannot establish which interface owns a route. Verify the route and policy yourself. Forwarded user headers convey no Symbiote authority.
 
 For [browser chat](chat.md#build-the-gateway), run `npm --prefix web ci`, `npm --prefix web run build` and `rustup target add wasm32-unknown-unknown` before `cargo build --locked --release --workspace`. Without the frontend build, the browser retains the review-only interface. The gateway embeds the Rust web client when that target is present. Without it the build warns and the browser supports sign-in and pairing only. Examples assume the binaries are on your PATH. For a small outbound worker use `cargo build --locked --release -p symbioted --no-default-features --features remote-worker`. The `worker` feature alone retains offline stdio operation.
 

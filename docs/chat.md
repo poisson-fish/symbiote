@@ -1,6 +1,6 @@
 # Symbiote chat
 
-The SolidJS and Tailwind chat runs on the private gateway’s existing HTTPS origin. The browser never needs a model key or a direct connection to a provider or worker. The gateway authenticates users, pins the worker root and model destination, orchestrates inference and records the event stream. The selected worker enforces its local policy and executes workspace tools.
+The SolidJS and Tailwind chat runs on the gateway’s local chat origin or its configured Tailscale HTTPS origin. The browser never needs a model key or a direct connection to a provider or worker. The gateway authenticates users, pins the worker root and model destination, orchestrates inference and records the event stream. The selected worker enforces its local policy and executes workspace tools.
 
 ## Try the interface
 
@@ -25,7 +25,7 @@ cargo build --locked --release --workspace
 
 Build the frontend before Cargo and rebuild both after changes. The gateway embeds the assets in `web/dist`, the passkey sign-in shell and the Rust WebAssembly client. A Rust-only build without the frontend bundle retains the review-only interface. Without the WebAssembly target, only sign-in and pairing are available.
 
-Use the [shared gateway guide](gateway.md) for certificates, enrollment and permissions. Open the gateway’s trusted HTTPS origin. Sign in with a passkey and choose a segment from the account menu. **Pair a terminal** is available there too.
+Use the [shared gateway guide](gateway.md) for certificates, enrollment and permissions. Open the chat link from gateway or paired desktop client setup. For direct Tailscale access use the gateway’s trusted HTTPS origin. Sign in with a passkey and choose a segment from the account menu. **Pair a terminal** is available there too.
 
 ## Run a session
 

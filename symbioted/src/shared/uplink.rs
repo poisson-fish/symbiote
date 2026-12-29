@@ -20,8 +20,7 @@ pub(super) fn client(dir: &Path, pin: &str) -> Result<ClientConfig> {
         .with_client_auth_cert(vec![cert(&dir.join("identity.pem"))?], key(dir)?)?)
 }
 
-pub(super) trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
+use relay::Transport;
 
 pub(super) async fn dial(
     addr: SocketAddrV4,
@@ -30,7 +29,10 @@ pub(super) async fn dial(
     role: &str,
     relay: Option<&relay::Link>,
 ) -> Result<WebSocketStream<TlsStream<Box<dyn Transport>>>> {
-    tailnet(*addr.ip())?;
+    ensure!(
+        private_ip(*addr.ip()) && addr.port() != 0,
+        "expected private gateway address and port"
+    );
     tokio::time::timeout(Duration::from_secs(5), async {
         let tcp: Box<dyn Transport> = match relay {
             Some(link) => Box::new(link.dial().await.context("relay unavailable")?),

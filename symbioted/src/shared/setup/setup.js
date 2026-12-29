@@ -123,25 +123,67 @@ function models() {
   loadGrant()
 }
 
+const modes = {
+  nexus:"Nexus relay", local:"Local only", lan:"Local network", tailscale:"Tailscale"
+}
+function chooseNetwork() {
+  const mode = field("initialize","network").value
+  show("tailnet",mode === "tailscale")
+  el("tailnet").disabled = mode !== "tailscale"
+  show("lanAddress",mode === "lan")
+  field("initialize","lan").disabled = mode !== "lan"
+  text("networkHint",{
+    nexus:"Sign in and register each device with Nexus after setup. Connections are outbound and encrypted end to end. No router changes are needed.",
+    local:"Chat and paired workers stay on this computer. No Nexus account is needed.",
+    lan:info?.lan?.length ? "Choose a trusted network. Only paired devices can connect. No Nexus account is needed." : "No private IPv4 interface found. Connect to your LAN and reopen setup.",
+    tailscale:"Use the gateway’s Tailscale address and a browser-trusted HTTPS name. Keep both ports private."
+  }[mode])
+}
+el("modes").onchange = chooseNetwork
+
 async function refresh() {
   info = await call("info")
   const gateway = session.role === "gateway"
-  const link = "https://symbiote.nexus/#enroll=" + session.role + "." + info.link.certificate
+  const client = session.role === "client"
+  const mode = info.network || info.policy?.network || "tailscale"
+  const managed = mode === "nexus"
+  const manual = mode === "tailscale" && !!(info.origin || info.policy)
+  const link = info.link.nexus + "/#enroll=" + session.role + "." + info.link.certificate
   el("register").href = link
   copy("link","enrollment link",link,info.link.pin)
-  show("nexus")
-  show("relay",gateway && !info.link.configured)
-  show("relayOption",info.link.configured)
-  show("useRelay",info.link.configured)
-  field("start","relay").checked = info.link.configured
+  show("nexus",managed || manual)
+  if (managed && !el("nexus").dataset.shown) {
+    el("nexus").open = true
+    el("nexus").dataset.shown = "true"
+    if (gateway) el("gateway").before(el("nexus"))
+  }
+  text("registerHint",managed
+    ? "Sign in as the Nexus team owner or send the enrollment link to them. " + (gateway ? "Register this gateway first. " : "Assign this device to your registered gateway. ") + "Compare the check below, confirm metering and return here to start."
+    : "Optional. Direct connections work without a relay. For private relay access, configure the gateway before pairing and register both devices.")
+  show("relay",manual && gateway && !info.link.configured)
+  show("relayOption",manual && info.link.configured)
+  show("useRelay",manual && info.link.configured)
+  field("start","relay").checked = manual && info.link.configured
   show("start",!!(info.origin || info.policy))
-  button("start").textContent = "Start " + session.role
+  button("start").textContent = "Start " + (client ? "chat client" : session.role)
   show("initialize",gateway && !info.origin)
-  show("gateway",!!info.origin)
-  show("worker",!gateway)
-  if (info.origin) {
-    text("address",info.origin)
+  if (gateway && !info.origin) {
+    field("initialize","lan").replaceChildren(...info.lan.map(n => new Option(n.name + " · " + n.ip,n.ip)))
+    chooseNetwork()
+  }
+  show("gateway",gateway && !!info.origin)
+  show("worker",session.role === "worker")
+  show("client",client && !info.origin)
+  if (client && !info.origin) copy("clientRequest","chat request",info.code,info.check)
+  if (client && info.origin) text("sub","Paired · " + modes[mode] + " · " + info.origin)
+  if (gateway && info.origin) {
+    const chat = managed || mode === "lan"
+    text("address",mode === "tailscale" ? info.origin : modes[mode])
     text("accounts",info.accounts.length + " account(s) · " + info.workers.length + " worker(s)")
+    text("pairTitle",chat ? "Pair a worker or chat client" : "Pair a worker")
+    text("pairHint","Run setup-worker " + (mode === "local" ? "on this computer" : "where your project lives") + ". Paste the request here and compare all groups directly with that device.")
+    show("clientHint",chat)
+    text("clientCommand",session.platform === "windows" ? '.\\symbioted.exe shared setup-client "$HOME\\.symbiote-client"' : "./symbioted shared setup-client ~/.symbiote-client")
     show("ownerInvite",info.pending.length>0)
     show("permissions",info.workers.length>0)
     text("models",Object.entries(info.profiles || {}).map(([id,p]) =>
@@ -186,6 +228,7 @@ async function refresh() {
 }
 
 on("initialize",async data => {
+  if (data.network === "lan") data.ip = data.lan
   const result = await call("initialize",data)
   await refresh()
   ownerInvite(result)
@@ -243,9 +286,10 @@ async function request(data) {
 }
 on("request",request)
 
-for (const id of ["approve","accept"]) {
+for (const id of ["approve","accept","chatPair"]) {
+  const client = id === "chatPair"
   const gateway = id === "approve"
-  const box = el(gateway ? "workerCheck" : "gatewayCheck")
+  const box = el(gateway ? "workerCheck" : client ? "chatCheck" : "gatewayCheck")
   const source = field(id,"code")
   let reviewed
   function reset() {
@@ -253,14 +297,20 @@ for (const id of ["approve","accept"]) {
     box.replaceChildren()
     button(id).textContent = gateway ? "Review request" : "Review gateway"
   }
-  source.oninput = reset
+  source.oninput = () => {
+    reset()
+    if (gateway) {
+      el("approval").replaceChildren()
+      show("reply",false)
+    }
+  }
   on(id, async data => {
     const policy = {
       sections:new FormData(el("accept")).getAll("sections"),
       execution:data.execution,approval:data.approval,
       independent:!!data.independent,patch:!!data.patch,test:!!data.test
     }
-    if (!gateway && el("incoming").hidden) {
+    if (!gateway && !client && el("incoming").hidden) {
       await call("policy",policy)
       message("Worker permissions saved.")
       return
@@ -275,29 +325,44 @@ for (const id of ["approve","accept"]) {
       agree.type = "checkbox"
       agree.required = true
       fingerprint(box,preview.check)
-      const name = gateway ? "worker " + preview.worker : "gateway " + preview.gateway + (preview.relay ? " with relay" : "")
+      const name = gateway ? (preview.client ? "the chat client" : "worker " + preview.worker)
+        : "the gateway (" + modes[preview.network] + (preview.network === "tailscale" && preview.relay ? " with private relay" : "") + ")"
       label.append(agree,"I compared every group directly with " + name + " and they all match.")
       box.append(label)
-      button(id).textContent = gateway ? "Approve worker" : "Pair worker"
+      button(id).textContent = gateway ? (preview.client ? "Approve chat client" : "Approve worker") : (client ? "Pair chat client" : "Pair worker")
       return
     }
     if (gateway) {
       const result = await call("approve",{code:data.code,check:reviewed.check,relay:!!data.relay})
       const name = reviewed.worker
+      text("returnTitle", "Return this approval to the " + (name ? "worker" : "chat client"))
+      text("replyHint","Send privately and compare the check on both machines." + (name ? " The invitation expires in 10 minutes and works once." : " Sign in with a gateway passkey after connecting."))
+      show("grantHint",!!name)
       source.value = ""
       reset()
       copy("approval","approval",result.code,result.check)
       show("reply")
       await refresh()
-      field("grant","worker").value = name
-      loadGrant()
-      el("permissions").open = true
+      if (name) {
+        field("grant","worker").value = name
+        loadGrant()
+        el("permissions").open = true
+      }
       el("reply").scrollIntoView({block:"nearest"})
+    } else if (client) {
+      await call("accept",{code:data.code,check:reviewed.check})
+      reset()
+      await refresh()
+      message(info.network === "nexus"
+        ? "Chat client paired. Register this client in Nexus, then start it to open chat."
+        : "Chat client paired. Start the client to open chat on this computer.")
     } else {
       await call("accept",{...policy,workspace:data.workspace,worker:workerName,code:data.code,check:reviewed.check})
       reset()
       await refresh()
-      message("Approval saved. Start the worker within 10 minutes of approval.")
+      message(info.policy.network === "nexus"
+        ? "Approval saved. Register the worker in Nexus and start it within 10 minutes."
+        : "Approval saved. Start the worker within 10 minutes of approval.")
     }
   })
 }
@@ -305,7 +370,7 @@ for (const id of ["approve","accept"]) {
 on("start",async data => {
   await call("start",{relay:!!data.relay})
   token = ""
-  for (const id of ["start","gateway","worker","nexus"]) show(id,false)
+  for (const id of ["start","gateway","worker","nexus","client"]) show(id,false)
   text("title","Starting " + session.role)
   text("sub","Setup has closed. Check the terminal for connection status.")
   if (info.origin) {
@@ -313,7 +378,7 @@ on("start",async data => {
     link.href = info.origin
     link.rel = "noreferrer"
     link.target = "_blank"
-    link.textContent = "Open " + info.origin + " ↗"
+    link.textContent = "Open chat ↗"
     el("sub").after(el("ownerInvite"),link)
     show("refresh",false)
   }
@@ -322,7 +387,7 @@ on("start",async data => {
 try {
   session = await call("claim")
   token = session.token
-  text("title",session.role === "gateway" ? "Gateway setup" : "Worker setup")
+  text("title",session.role === "gateway" ? "Gateway setup" : session.role === "client" ? "Chat client setup" : "Worker setup")
   const windows = session.platform === "windows"
   const dir = windows && session.dir.startsWith("\\\\?\\") ? session.dir.slice(4) : session.dir
   text("sub","Private state · " + dir)

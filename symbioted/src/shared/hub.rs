@@ -148,7 +148,7 @@ impl Hub {
             .cloned()
             .context("offline")
     }
-    pub async fn listen(self, dir: PathBuf, listener: TcpListener) -> Result<()> {
+    pub async fn listen(self, dir: PathBuf, listener: TcpListener, network: Network) -> Result<()> {
         let slots = Arc::new(Semaphore::new(64));
         loop {
             let (tcp, addr) = listener.accept().await?;
@@ -158,7 +158,7 @@ impl Hub {
             let std::net::IpAddr::V4(ip) = addr.ip() else {
                 continue;
             };
-            if tailnet(ip).is_err() {
+            if network.validate(ip).is_err() {
                 continue;
             }
             let local = tcp.local_addr()?.ip() == addr.ip();

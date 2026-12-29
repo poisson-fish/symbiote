@@ -1,5 +1,7 @@
 # Self-hosted relay
 
+For managed remote access, use [Nexus relay in guided setup](gateway.md#guided-setup). It handles the public HTTPS connection and coordinator certificate automatically. The steps below cover the separate, manually configured private relay.
+
 You can run one coordinator and relay for several gateways. Every device, including the gateway, opens an **outbound** connection. The terminal, provider and worker can choose their routes independently. Direct [Tailscale](gateway.md#prepare-the-private-network) and [standalone](../README.md#try-it) commands keep their defaults.
 
 The relay supports a Unix terminal, a Linux, macOS or [Windows x64 gateway](windows-and-wsl.md#host-a-native-gateway) and the existing outbound roles. Keep it on a private network. There is no hosted account, public listener, arbitrary TCP forwarding, automatic route selection or push notification service. The browser and native phone apps still need their usual private routes.

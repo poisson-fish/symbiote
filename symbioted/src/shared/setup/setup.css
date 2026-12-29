@@ -38,3 +38,12 @@ button:hover,a:hover { filter:brightness(1.13) }
 #error { background:#351e26; color:#ffb9c4 }
 [hidden] { display:none !important }
 @media(max-width:520px) { .grid { grid-template-columns:1fr } main { padding-top:24px } }
+fieldset { padding:0; margin:0; border:0; min-width:0 }
+#modes { margin-top:20px; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px }
+#modes legend { margin-bottom:10px; font-size:14px; font-weight:500 }
+#modes label { display:flex; align-items:flex-start; gap:8px; margin:0; padding:12px; background:#101016; border:1px solid #393945; border-radius:10px; cursor:pointer }
+#modes label:has(:checked) { background:#242032; border-color:#ae94ff }
+#modes small { display:block; line-height:1.35; margin-top:3px }
+#modes input { width:16px; height:16px; flex:none; margin:3px 0 }
+#register { margin-top:0 }
+@media(max-width:520px) { #modes { grid-template-columns:1fr } }

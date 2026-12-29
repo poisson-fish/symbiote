@@ -42,7 +42,8 @@ fn private_output(path: &Path) -> Result<std::fs::File> {
 pub struct Pair {
     #[arg(long)]
     origin: String,
-    #[arg(long)]
+    /// Defaults to loopback for the local chat address.
+    #[arg(long, default_value = "127.0.0.1")]
     ip: Ipv4Addr,
     #[arg(long)]
     segment: String,
@@ -208,13 +209,13 @@ fn http(
     relay_socket: Option<&Path>,
 ) -> Result<Client> {
     let url = Url::parse(origin)?;
-    let [a, b, ..] = ip.octets();
     ensure!(
-        a == 100
-            && (64..128).contains(&b)
-            && url.scheme() == "https"
-            && url.origin().ascii_serialization() == origin,
-        "expected HTTPS origin and Tailscale address"
+        symbioted::shared::private_ip(ip)
+            && url.port() != Some(0)
+            && url.origin().ascii_serialization() == origin
+            && (url.scheme() == "https"
+                || (symbioted::shared::local_origin(&url) && ip.is_loopback() && ca.is_none())),
+        "expected HTTPS on a private network or HTTP on localhost"
     );
     let mut builder = Client::builder()
         .no_proxy()
@@ -964,4 +965,23 @@ pub fn terminal(opts: Terminal) -> Result<()> {
     let _ = stop();
     println!("\nTerminal closed.");
     exchanges.context("Terminal unavailable, expired or disconnected")
+}
+
+#[cfg(test)]
+mod network_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_http_stays_on_loopback_and_https_requires_private_routes() {
+        let build = |origin: &str, ip: &str| http(origin, ip.parse().unwrap(), None, None);
+        for ip in ["10.3.2.1", "100.64.0.42", "127.0.0.1"] {
+            assert!(build("https://gateway.example:8443", ip).is_ok());
+            assert!(build("http://gateway.example:8443", ip).is_err());
+        }
+        assert!(build("http://sym-chat.localhost:8765", "127.0.0.1").is_ok());
+        assert!(build("http://sym-chat.localhost:8765", "192.168.1.1").is_err());
+        assert!(build("http://localhost:8080/path", "127.0.0.1").is_err());
+        assert!(build("https://gateway.example", "8.8.8.8").is_err());
+        assert!(build("https://gateway.example", "0.0.0.0").is_err());
+    }
 }

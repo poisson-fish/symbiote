@@ -14,13 +14,13 @@ cargo build --locked --release -p symbioted --no-default-features --features gat
 Set-Location .\target\release
 ```
 
-Check the [private network](gateway.md#prepare-the-private-network). Use an ordinary Windows account, a fixed local NTFS drive and an existing trusted parent outside all worker projects. Let setup create the state directory with its owner-only access control list.
+Choose a [connection mode](gateway.md#choose-a-connection). Use an ordinary Windows account, a fixed local NTFS drive and an existing trusted parent outside all worker projects. Let setup create the state directory with its owner-only access control list.
 
 ```powershell
 .\symbioted.exe shared setup-gateway "$HOME\.symbiote-gateway"
 ```
 
-Open the one-use link on this machine. Create the trusted HTTPS chain `https.pem` and private key `https.key` inside the new directory. If using Tailscale certificates, run the command shown in setup from that directory in a second PowerShell window. New files should inherit access for your account alone. Moving a file from another directory can preserve its old permissions. Keep API key files private too.
+Open the one-use link on this machine. Current source builds offer local, LAN, Nexus relay and Tailscale modes. For Nexus, register each device from setup. For Tailscale and the signed alpha.2 release only, create the trusted HTTPS chain `https.pem` and private key `https.key` inside the new directory. If using Tailscale certificates, run the command shown in setup from that directory in a second PowerShell window. New files should inherit access for your account alone. Moving a file from another directory can preserve its old permissions. Keep API key files private too.
 
 Continue with [guided setup](gateway.md#guided-setup) to choose the model, pair a worker, grant access and register the owner passkey. For later starts run the command below or [install a logon task](operations.md#build-and-install).
 
@@ -28,7 +28,7 @@ Continue with [guided setup](gateway.md#guided-setup) to choose the model, pair 
 .\symbioted.exe shared serve "$HOME\.symbiote-gateway"
 ```
 
-For a configured private relay append `--relay "$HOME\.symbiote-gateway\link"`. Windows supports the gateway side of relay connections. The terminal's local `relay-client` socket and the separate outbound provider role require Unix. The preview worker supports both PowerShell and a disposable sandbox.
+Nexus relay starts automatically with its saved settings. For an older self-hosted private relay append `--relay "$HOME\.symbiote-gateway\link"`. Windows supports the gateway side of relay connections. The terminal's local `relay-client` socket and the separate outbound provider role require Unix. The preview worker supports both PowerShell and a disposable sandbox.
 
 ## Use the terminal locally
 

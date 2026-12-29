@@ -13,11 +13,10 @@ pub(crate) enum Incoming {
 }
 
 pub(crate) fn listen(
-    path: &str,
+    route: Link,
     leases: Arc<hub::LeaseMetrics>,
 ) -> Result<mpsc::Receiver<Incoming>> {
-    let dir = private_dir(Path::new(path))?;
-    let route = Link::load(path, true)?;
+    let dir = route.dir.clone();
     let guard = lock(&dir)?;
     let changes = registry::monitor(&dir)?;
     let (tx, rx) = mpsc::channel(8);
@@ -39,6 +38,7 @@ pub(crate) fn listen(
             let mut retry = presence::Backoff::default();
             loop {
                 let _ = host(&route, &dir, &tx, &changes, &leases, &mut retry).await;
+                eprintln!("Relay disconnected. Check enrollment and connectivity. Retrying.");
                 sleep(retry.next()).await;
             }
         };
@@ -67,6 +67,7 @@ async fn host(
         Ok::<_, anyhow::Error>((activity, conn))
     })
     .await??;
+    eprintln!("Gateway relay connected.");
     let ping = conn.ping_pong().context("missing ping handle")?;
     let probes = probe(&activity, interval, ping, leases);
     tokio::pin!(probes);

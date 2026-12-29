@@ -46,7 +46,9 @@ Extract the verified archive into a private folder outside your projects. From t
 | Worker on macOS or Linux | `./symbiote-worker shared setup-worker ~/.symbiote-worker` |
 | Worker on Windows | `.\symbiote-worker.exe shared setup-worker "$HOME\.symbiote-worker"` |
 
-The gateway needs a private Tailscale address and a trusted HTTPS certificate. Choose a model on the gateway and one folder on each worker. Exchange the request and approval in the two setup pages, compare their checks, then grant account access. [Follow the setup walkthrough](docs/gateway.md#guided-setup).
+**Networking in this checkout.** Choose **Local only** for one computer, **Local network** for a trusted LAN, **Nexus relay** for remote access (the default), or **Tailscale** for an existing tailnet. The first three handle certificates automatically. Only Nexus relay needs a Nexus account. It requires a compatible Nexus service. The published alpha.2 download still uses the older Tailscale setup.
+
+Choose a model on the gateway and one folder on each worker. Exchange the request and approval in the two setup pages, compare their checks, then grant account access. [Follow the setup walkthrough](docs/gateway.md#guided-setup).
 
 Preview builds support [agent commands](docs/gateway.md#agent-commands) on shared workers. Choose a disposable Docker sandbox or full host access through Windows PowerShell or `/bin/sh`. Commands start disabled. You can ask every time, approve a task, or authorize unattended commands for a specific account, worker and model. Full host commands can access everything the worker account can, including Symbiote state.
 

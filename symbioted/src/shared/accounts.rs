@@ -132,8 +132,9 @@ impl Accounts {
     pub fn new(origin: &str) -> Result<Self> {
         let url = Url::parse(origin)?;
         ensure!(
-            url.scheme() == "https" && url.origin().ascii_serialization() == origin,
-            "expected canonical HTTPS origin"
+            (url.scheme() == "https" || local_origin(&url))
+                && url.origin().ascii_serialization() == origin,
+            "expected canonical HTTPS or localhost origin"
         );
         let site = WebauthnBuilder::new(url.domain().context("expected DNS origin")?, &url)?
             .rp_name("Symbiote")

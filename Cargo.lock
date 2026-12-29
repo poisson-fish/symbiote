@@ -3087,6 +3087,7 @@ dependencies = [
  "tokio-util",
  "uuid",
  "webauthn-rs",
+ "webpki-roots",
 ]
 
 [[package]]

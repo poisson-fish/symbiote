@@ -17,9 +17,16 @@ use tokio_rustls::{
 #[cfg(feature = "gateway")]
 mod agent;
 #[cfg(feature = "gateway")]
+mod browser;
+#[cfg(feature = "gateway")]
+pub(super) use browser::{Browser, lan};
+#[cfg(feature = "gateway")]
 mod coordinator;
 #[cfg(feature = "gateway")]
 mod mux;
+mod nexus;
+#[cfg(any(feature = "gateway", feature = "remote-worker"))]
+pub(super) use nexus::origin as nexus_origin;
 #[cfg(feature = "gateway")]
 mod registry;
 #[cfg(all(test, feature = "gateway"))]
@@ -34,7 +41,6 @@ const DISCOVER: u8 = 1;
 // Operations 2, 3 and 6 used one gateway socket per device. Never fall
 // back silently to an earlier transport on a failed assignment.
 const DIAL: u8 = 7;
-#[cfg(any(unix, feature = "remote-worker", feature = "remote-provider"))]
 const MEMBER_DIAL: u8 = 9;
 #[cfg(feature = "gateway")]
 const HOST: u8 = 8;
@@ -43,8 +49,10 @@ const READY: u8 = 5;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Route {
-    address: SocketAddrV4,
-    relay: String,
+    address: Option<SocketAddrV4>,
+    relay: Option<String>,
+    #[serde(default)]
+    nexus: bool,
     agent: String,
     #[serde(default)]
     member_grant: bool,
@@ -53,16 +61,16 @@ struct Route {
 }
 
 pub(super) fn private_address(address: SocketAddrV4) -> Result<()> {
-    let ip = *address.ip();
     ensure!(
-        address.port() != 0 && (ip.is_loopback() || ip.is_private() || tailnet(ip).is_ok()),
+        address.port() != 0 && private_ip(*address.ip()),
         "expected private relay IPv4 address and port"
     );
     Ok(())
 }
 
-type Outer = TlsStream<TcpStream>;
-#[cfg(any(unix, feature = "remote-worker", feature = "remote-provider"))]
+pub(super) trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
+type Outer = TlsStream<Box<dyn Transport>>;
 type Tunnel = TlsStream<Outer>;
 
 struct Destination {
@@ -75,6 +83,11 @@ impl Destination {
     fn load(dir: &Path, file: &str, pin: String, name: &'static str) -> Result<Self> {
         let server = cert(&dir.join(file))?;
         ensure!(digest(&server) == pin, "relay route fingerprint mismatch");
+        Self::new(dir, server, name)
+    }
+
+    fn new(dir: &Path, server: CertificateDer<'static>, name: &'static str) -> Result<Self> {
+        let pin = digest(&server);
         let mut roots = RootCertStore::empty();
         roots.add(server)?;
         let mut cfg = ClientConfig::builder_with_provider(crypto())
@@ -117,54 +130,83 @@ pub(super) fn options<'a>(args: &'a [&'a str]) -> Result<(&'a [&'a str], Option<
     }
 }
 
+enum Via {
+    Nexus,
+    Private(SocketAddrV4, Destination),
+}
+
 pub(super) struct Link {
     pub(super) presence_seconds: Cadence,
-    #[cfg(feature = "remote-worker")]
     pub(super) dir: PathBuf,
-    address: SocketAddrV4,
-    #[cfg(any(unix, feature = "remote-worker", feature = "remote-provider"))]
     grant_file: Option<PathBuf>,
-    relay: Destination,
+    via: Via,
     agent: Option<Destination>,
 }
 
 impl Link {
+    #[cfg(any(feature = "gateway", feature = "remote-worker"))]
+    pub(super) fn managed(dir: &Path, hosting: bool) -> Result<Self> {
+        let link = Self::load(
+            dir.join("link")
+                .to_str()
+                .context("invalid link directory")?,
+            hosting,
+        )?;
+        ensure!(matches!(link.via, Via::Nexus), "expected a Nexus link");
+        Ok(link)
+    }
+
     pub(super) fn load(dir: &str, hosting: bool) -> Result<Self> {
         let dir = private_dir(Path::new(dir))?;
         let route: Route =
             serde_json::from_slice(&read(&dir.join("link.json"))?).context("invalid link.json")?;
-        private_address(route.address)?;
+
         ensure!(
             !hosting || !route.member_grant,
             "grants require an initiating link"
         );
         let own = digest(cert(&dir.join("identity.pem"))?);
-        ensure!(
-            route.relay != own && route.relay != route.agent && hosting == (route.agent == own),
-            "wrong relay route or identity"
-        );
-        let relay = Destination::load(&dir, "relay.pem", route.relay, COORDINATOR)?;
+        ensure!(hosting == (route.agent == own), "wrong link identity");
+        let via = match (route.nexus, route.address, route.relay) {
+            (true, None, None) => {
+                nexus::origin()?;
+                key(&dir)?;
+                Via::Nexus
+            }
+            (false, Some(addr), Some(pin)) => {
+                private_address(addr)?;
+                ensure!(pin != own && pin != route.agent, "wrong relay identity");
+                Via::Private(
+                    addr,
+                    Destination::load(&dir, "relay.pem", pin, COORDINATOR)?,
+                )
+            }
+            _ => bail!("choose either Nexus or a pinned private relay"),
+        };
         let agent = if hosting {
             None
         } else {
             Some(Destination::load(&dir, "agent.pem", route.agent, DEVICE)?)
         };
         Ok(Self {
-            #[cfg(any(unix, feature = "remote-worker", feature = "remote-provider"))]
             grant_file: route.member_grant.then(|| dir.join("member.grant")),
             presence_seconds: route.presence_seconds,
-            #[cfg(feature = "remote-worker")]
             dir,
-            address: route.address,
-            relay,
+            via,
             agent,
         })
     }
 
     async fn open(&self, operation: &[u8]) -> Result<Outer> {
-        let stream = TcpStream::connect(self.address).await?;
-        stream.set_nodelay(true)?;
-        let mut outer = self.relay.connect(stream).await?;
+        let mut outer = match &self.via {
+            Via::Nexus => nexus::open(&self.dir).await?,
+            Via::Private(address, relay) => {
+                let stream = TcpStream::connect(address).await?;
+                stream.set_nodelay(true)?;
+                let stream: Box<dyn Transport> = Box::new(stream);
+                relay.connect(stream).await?
+            }
+        };
         outer.write_all(operation).await?;
         outer.flush().await?;
         Ok(outer)
@@ -185,7 +227,6 @@ impl Link {
         Ok(())
     }
 
-    #[cfg(any(unix, feature = "remote-worker", feature = "remote-provider"))]
     pub(super) async fn dial(&self) -> Result<Tunnel> {
         let agent = self.agent.as_ref().context("expected a device link")?;
         // Read a fresh one-use credential for each initiated stream. Never

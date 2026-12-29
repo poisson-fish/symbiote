@@ -17,11 +17,18 @@
 
 <form id="initialize" hidden>
 <h2>Gateway details</h2>
-<p>Use the gateway’s Tailscale address and a browser-trusted HTTPS name. Keep both ports private.</p>
-<div class="grid">
 <label>Owner account<input name="owner" placeholder="ari" required pattern="[a-zA-Z0-9_\-]{1,48}"></label>
+<fieldset id="modes">
+<legend>Where will you connect from?</legend>
+<label><input type="radio" name="network" value="nexus" checked><span>Nexus relay <small>Recommended for remote access</small></span></label>
+<label><input type="radio" name="network" value="local"><span>Local only <small>Only on this computer</small></span></label>
+<label><input type="radio" name="network" value="lan"><span>Local network <small>Computers on your LAN</small></span></label>
+<label><input type="radio" name="network" value="tailscale"><span>Tailscale <small>Use an existing tailnet</small></span></label>
+</fieldset>
+<p id="networkHint"></p>
+<label hidden id="lanAddress">Private network interface<select name="lan" disabled required></select></label>
+<fieldset disabled hidden id="tailnet">
 <label>Tailscale IPv4<input name="ip" placeholder="100.64.0.42" required></label>
-</div>
 <label>Chat address<input name="origin" type="url" placeholder="https://gateway.example.test:8443" required></label>
 <p>Run <code>tailscale ip -4</code> for the IP. Put <code>https.pem</code> and <code>https.key</code> in the private directory above. Only your account should have access.</p>
 <details><summary>Using Tailscale HTTPS?</summary>
@@ -29,6 +36,7 @@
 <code class="block"><span id="umask">umask 077
 </span>tailscale cert --cert-file=https.pem --key-file=https.key HOST</code>
 </details>
+</fieldset>
 <button class="primary">Create gateway</button>
 </form>
 
@@ -43,19 +51,20 @@
 </div>
 </div>
 <details id="pairWorker">
-<summary>Pair a worker</summary>
+<summary id="pairTitle">Pair a worker</summary>
 <form id="approve">
-<p>Run worker setup on the other machine. Paste its request here, then compare the full SHA-256 check directly with that machine.</p>
-<label>Worker request<textarea name="code" required spellcheck="false" placeholder="sym1-worker-…" maxlength="12000"></textarea></label>
+<p id="pairHint">Run worker setup on the other machine. Compare the full SHA-256 check directly with that machine.</p>
+<p id="clientHint" hidden>For chat on another computer, run <code id="clientCommand"></code> there. A chat client still needs a gateway passkey. It shares no files.</p>
+<label>Pairing request<textarea name="code" required spellcheck="false" placeholder="sym1-worker-…" maxlength="12000"></textarea></label>
 <div id="workerCheck"></div>
 <label class="check" id="relayOption" hidden><input type="checkbox" name="relay">Also authorize this worker’s relay link and send routing settings</label>
 <button class="primary">Review request</button>
 </form>
 <div id="reply" hidden>
-<h3>Return this approval to the worker</h3>
-<p>Send privately. Compare the check on both machines before accepting. The approval expires in 10 minutes and works once.</p>
+<h3 id="returnTitle">Return this approval to the worker</h3>
+<p id="replyHint"></p>
 <div id="approval"></div>
-<p>Grant an account access below, then start the gateway and worker.</p>
+<p id="grantHint">Grant an account access below, then start the gateway and worker.</p>
 </div>
 </details>
 <details id="profiles">
@@ -115,6 +124,17 @@
 </details>
 </section>
 
+<section id="client" hidden>
+<form id="chatPair">
+<h2>Connect to a gateway</h2>
+<p>Copy this request to Pair a worker or chat client in gateway setup. Compare the check before approving.</p>
+<div id="clientRequest"></div>
+<label>Gateway approval<textarea name="code" required spellcheck="false" placeholder="sym1-chat-…" maxlength="12000"></textarea></label>
+<div id="chatCheck"></div>
+<button class="primary">Review gateway</button>
+</form>
+</section>
+
 <section id="worker" hidden>
 <form id="request">
 <h2>1. Identify this worker</h2>
@@ -167,10 +187,10 @@
 
 <details hidden id="nexus">
 <summary>Nexus and private relay</summary>
-<p>Optional. Open the link on a signed-in team owner’s device. Only the public link certificate and role travel in the URL. Compare the fingerprint below before enrollment.</p>
-<div id="link"></div>
+<p id="registerHint"></p>
 <a id="register" target="_blank" rel="noreferrer">Register in Nexus ↗</a>
-<p>Enrollment records a route. Use a private relay address supplied by your operator for connectivity. Direct connections work without Nexus.</p>
+<div id="link"></div>
+<p>Only the public link identity and role travel in this link. Keep private approvals and invitations out of Nexus.</p>
 <form hidden id="relay">
 <h3>Configure private relay</h3>
 <label>Private IPv4 and port<input name="address" placeholder="10.20.0.5:7443" required></label>

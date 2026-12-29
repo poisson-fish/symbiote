@@ -18,6 +18,8 @@ use std::{convert::Infallible, net::SocketAddrV4, sync::Mutex};
 use tokio::time::{Instant, timeout_at};
 
 #[cfg(feature = "gateway")]
+mod client;
+#[cfg(feature = "gateway")]
 mod gateway;
 #[cfg(feature = "remote-worker")]
 mod worker;
@@ -27,11 +29,23 @@ mod worker;
 pub(super) enum Role {
     #[cfg(feature = "gateway")]
     Gateway,
+    #[cfg(feature = "gateway")]
+    Client,
     #[cfg(feature = "remote-worker")]
     Worker,
 }
 
 pub(super) fn run(dir: &Path, role: Role) -> Result<()> {
+    for (file, kind) in [
+        ("gateway.json", "gateway"),
+        ("worker.json", "worker"),
+        ("browser.json", "client"),
+    ] {
+        ensure!(
+            !dir.join(file).try_exists()? || json!(role) == kind,
+            "Use separate state directories for each role"
+        );
+    }
     let guard = lock(&private_dir(&dir.join("setup"))?)?;
     let link = private_dir(&dir.join("link"))?;
     if !link.join("identity.pem").try_exists()? {
@@ -46,6 +60,8 @@ pub(super) fn run(dir: &Path, role: Role) -> Result<()> {
         .then(|| link.to_str().context("invalid link directory"))
         .transpose()?;
     match role {
+        #[cfg(feature = "gateway")]
+        Role::Client => rt.block_on(relay::Browser::load(dir)?.serve(dir)),
         #[cfg(feature = "gateway")]
         Role::Gateway => rt.block_on(api::serve(dir.into(), path, true)),
         #[cfg(feature = "remote-worker")]
@@ -192,11 +208,29 @@ impl Session<'_> {
         let link = self.dir.join("link");
         if op == "start" {
             let _guard = lock(self.dir)?;
+            let file = match self.role {
+                #[cfg(feature = "gateway")]
+                Role::Gateway => "gateway.json",
+                #[cfg(feature = "gateway")]
+                Role::Client => "browser.json",
+                #[cfg(feature = "remote-worker")]
+                Role::Worker => "worker.json",
+            };
+            let config: Value = serde_json::from_slice(&read(&self.dir.join(file))?)?;
             let relayed = input["relay"] == true;
+            ensure!(
+                !relayed || config.get("network").is_none_or(|v| v == "tailscale"),
+                "This network mode manages its own route"
+            );
+            if config["network"] == "nexus" {
+                relay::Link::managed(self.dir, file == "gateway.json")?;
+            }
             if relayed {
                 let hosting = match self.role {
                     #[cfg(feature = "gateway")]
                     Role::Gateway => true,
+                    #[cfg(feature = "gateway")]
+                    Role::Client => bail!("Use the paired client route"),
                     #[cfg(feature = "remote-worker")]
                     Role::Worker => false,
                 };
@@ -210,15 +244,19 @@ impl Session<'_> {
             let mut value = match self.role {
                 #[cfg(feature = "gateway")]
                 Role::Gateway => gateway::info(self.dir)?,
+                #[cfg(feature = "gateway")]
+                Role::Client => client::info(self.dir)?,
                 #[cfg(feature = "remote-worker")]
                 Role::Worker => worker::info(self.dir)?,
             };
-            value["link"] = json!({"pin":digest(&der),"certificate":URL.encode(der),"configured":link.join("link.json").try_exists()?});
+            value["link"] = json!({"nexus":relay::nexus_origin()?,"pin":digest(&der),"certificate":URL.encode(der),"configured":link.join("link.json").try_exists()?});
             return Ok(value);
         }
         match self.role {
             #[cfg(feature = "gateway")]
             Role::Gateway => gateway::command(self.dir, op, input),
+            #[cfg(feature = "gateway")]
+            Role::Client => client::command(self.dir, op, input),
             #[cfg(feature = "remote-worker")]
             Role::Worker => worker::command(self.dir, op, input),
         }
@@ -265,6 +303,10 @@ struct Route {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Approval {
+    #[serde(default)]
+    network: Network,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nexus_agent: Option<String>,
     request: String,
     gateway: SocketAddrV4,
     certificate: String,
@@ -289,6 +331,16 @@ fn decode_code<T: DeserializeOwned>(kind: &str, input: &Value) -> Result<(T, Str
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .context("Invalid pairing code")?;
     Ok((value, digest(code)))
+}
+
+fn save_nexus(dir: &Path, agent: &str, hosting: bool) -> Result<()> {
+    let route = json!({"nexus":true,"agent":agent});
+    create(
+        &dir.join("link/link.json"),
+        &serde_json::to_vec_pretty(&route)?,
+    )?;
+    relay::Link::managed(dir, hosting)?;
+    Ok(())
 }
 
 fn save_route(dir: &Path, route: &Route, hosting: bool) -> Result<()> {

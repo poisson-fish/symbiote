@@ -51,6 +51,8 @@ struct Policy {
     desktop: bool,
     #[serde(default)]
     terminal: bool,
+    #[serde(default)]
+    network: Network,
     gateway: SocketAddrV4,
     fingerprint: String,
     worker: String,
@@ -84,7 +86,8 @@ impl Node {
     }
     fn from_data(dir: &Path, relay: Option<&relay::Link>, data: &[u8]) -> Result<Self> {
         let policy: Policy = serde_json::from_slice(data).context("invalid worker.json")?;
-        tailnet(*policy.gateway.ip())?;
+        policy.network.validate(*policy.gateway.ip())?;
+        ensure!(policy.gateway.port() != 0, "invalid gateway port");
         name(&policy.worker)?;
         ensure!(
             policy.workspace.is_absolute(),
@@ -540,11 +543,21 @@ pub(super) async fn connect(dir: &Path, relay: Option<relay::Link>) -> Result<()
     let mut retry = presence::Backoff::default();
     loop {
         let node = Arc::new(Node::load(dir, relay.as_ref())?);
+        let managed;
+        let relay = match node.policy.network {
+            Network::Nexus => {
+                ensure!(relay.is_none(), "Nexus workers use their paired link");
+                managed = relay::Link::managed(dir, false)?;
+                Some(&managed)
+            }
+            Network::Local | Network::Lan => {
+                ensure!(relay.is_none(), "direct worker cannot use a relay");
+                None
+            }
+            Network::Tailscale => relay.as_ref(),
+        };
         let cfg = uplink::client(dir, &node.policy.fingerprint)?;
-        if session(node, cfg, relay.as_ref(), &mut retry)
-            .await
-            .is_err()
-        {
+        if session(node, cfg, relay, &mut retry).await.is_err() {
             eprintln!("Worker disconnected. Retrying.");
         }
         sleep(retry.next()).await;

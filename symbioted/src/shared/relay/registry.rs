@@ -77,7 +77,7 @@ pub(super) fn admin(dir: &Path, cmd: &str, rest: &[&str]) -> Result<()> {
                 pin,
             )
         }
-        ("relay-allow", ["client", pem, pin]) => (Role::Client, pem, pin),
+        ("relay-allow" | "setup-peer", ["client", pem, pin]) => (Role::Client, pem, pin),
         ("relay-allow" | "setup-peer", ["peer", pem, pin]) => (Role::Peer, pem, pin),
         ("relay-revoke", [pin]) => {
             ensure!(records.0.remove(*pin).is_some(), "unknown device");

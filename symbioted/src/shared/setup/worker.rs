@@ -82,11 +82,21 @@ pub(super) fn command(dir: &Path, op: &str, input: &Value) -> Result<Value> {
         "Expired or invalid invitation"
     );
     ensure!(reply.gateway.port() != 0, "Missing gateway port");
-    tailnet(*reply.gateway.ip())?;
+    reply.network.validate(*reply.gateway.ip())?;
+    ensure!(
+        (reply.network == Network::Nexus) == reply.nexus_agent.is_some()
+            && (reply.route.is_none() || reply.network == Network::Tailscale),
+        "Invalid gateway route"
+    );
+    if let Some(agent) = &reply.nexus_agent {
+        pem(agent)?;
+    }
     let certificate = pem(&reply.certificate)?;
     let pin = digest(URL.decode(&reply.certificate)?);
     if op == "preview" {
-        return Ok(json!({"check":check,"gateway":reply.gateway,"relay":reply.route.is_some()}));
+        return Ok(
+            json!({"check":check,"gateway":reply.gateway,"network":reply.network,"relay":reply.route.is_some() || reply.nexus_agent.is_some()}),
+        );
     }
     ensure!(
         op == "accept" && input["check"] == check,
@@ -98,9 +108,17 @@ pub(super) fn command(dir: &Path, op: &str, input: &Value) -> Result<Value> {
             dir.join("invite").try_exists()?
                 && saved["fingerprint"] == pin
                 && saved["worker"] == worker
-                && saved["gateway"] == json!(reply.gateway),
+                && saved["gateway"] == json!(reply.gateway)
+                && saved.get("network").cloned().unwrap_or(json!("tailscale"))
+                    == json!(reply.network),
             "Already paired. Use a fresh directory for a different gateway or workspace"
         );
+        if let Some(agent) = &reply.nexus_agent {
+            ensure!(
+                URL.encode(cert(&dir.join("link/agent.pem"))?) == *agent,
+                "Gateway link changed"
+            );
+        }
         replace_invite(dir, &reply.invite)?;
         return Ok(json!({}));
     }
@@ -108,9 +126,13 @@ pub(super) fn command(dir: &Path, op: &str, input: &Value) -> Result<Value> {
         dir,
         input,
         json!({
-            "worker":worker,"gateway":reply.gateway,"fingerprint":pin,"workspace":field(input,"workspace")?
+            "network":reply.network,"worker":worker,"gateway":reply.gateway,"fingerprint":pin,"workspace":field(input,"workspace")?
         }),
     )?;
+    if let Some(agent) = reply.nexus_agent {
+        create(&dir.join("link/agent.pem"), pem(&agent)?.as_bytes())?;
+        save_nexus(dir, &digest(URL.decode(agent)?), false)?;
+    }
     if let Some(route) = reply.route {
         save_route(dir, &route, false)?;
     }
