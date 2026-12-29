@@ -134,9 +134,9 @@ impl Providers {
         // Recheck A's grants and enrollment on every lookup, even before the
         // next heartbeat. A replacement with the same name has a new binding.
         let mut q = db.prepare(
-            "SELECT p.name,p.binding,a.uid FROM accounts a
+            "SELECT p.name,p.binding,a.uid FROM registered_accounts a
              JOIN provider_grants g ON a.uid=g.uid JOIN providers p ON p.name=g.provider
-             WHERE a.name=? AND a.passkey IS NOT NULL AND p.invite IS NULL",
+             WHERE a.name=? AND p.invite IS NULL",
         )?;
         let mut rows = q.query([&c.actor])?;
         let mut models = vec![];
@@ -313,8 +313,8 @@ impl Providers {
 fn account(db: &Connection, actor: &str, device: &str, binding: &str) -> Result<Uuid> {
     Ok(db
         .query_row(
-            "SELECT a.uid FROM accounts a JOIN provider_grants g ON a.uid=g.uid
-         JOIN providers p ON p.name=g.provider WHERE a.name=? AND a.passkey IS NOT NULL
+            "SELECT a.uid FROM registered_accounts a JOIN provider_grants g ON a.uid=g.uid
+         JOIN providers p ON p.name=g.provider WHERE a.name=?
          AND p.name=? AND p.binding=? AND p.invite IS NULL",
             params![actor, device, binding],
             |r| r.get::<_, String>(0),

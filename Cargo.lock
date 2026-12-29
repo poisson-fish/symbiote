@@ -3004,7 +3004,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "symbiote"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3024,7 +3024,7 @@ dependencies = [
 
 [[package]]
 name = "symbiote-mobile"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -3036,16 +3036,20 @@ dependencies = [
 
 [[package]]
 name = "symbiote-web"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "anyhow",
+ "ring",
+ "rustls",
+ "rustls-pki-types",
  "serde_json",
  "symbioted",
+ "wasm-bindgen",
 ]
 
 [[package]]
 name = "symbiote-windows"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "anyhow",
  "tokio",
@@ -3054,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "symbioted"
-version = "0.1.0-alpha.3"
+version = "0.1.0-alpha.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -3069,6 +3073,7 @@ dependencies = [
  "png",
  "rcgen",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustix 1.1.6",
  "rustls-webpki",
@@ -3085,6 +3090,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
+ "tower",
  "uuid",
  "webauthn-rs",
  "webpki-roots",
@@ -3344,6 +3350,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

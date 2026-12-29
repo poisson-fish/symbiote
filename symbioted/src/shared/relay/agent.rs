@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use tokio::{io::DuplexStream, sync::mpsc, task::JoinSet, time::sleep};
 
 pub(crate) enum Incoming {
+    Browser(DuplexStream),
     Client(DuplexStream),
     Peer(DuplexStream),
 }
@@ -86,7 +87,16 @@ async fn host(
                 }
                 if let Ok((stream, pin)) = mux::Stream::accept(request, reply) {
                     let (dir, changes, tx) = (dir.to_owned(), changes.clone(), tx.clone());
+                    let browser = pin == mux::BROWSER && matches!(route.via, Via::Nexus);
                     streams.spawn(async move {
+                        if browser {
+                            let (mut pipe, socket) = tokio::io::duplex(MAX_FRAME);
+                            if tx.try_send(Incoming::Browser(socket)).is_ok() {
+                                let mut stream = stream;
+                                let _ = tokio::io::copy_bidirectional(&mut stream, &mut pipe).await;
+                            }
+                            return;
+                        }
                         let _ = serve_stream(&dir, changes, tx, stream, pin).await;
                     });
                 }

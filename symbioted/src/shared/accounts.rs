@@ -128,6 +128,18 @@ pub(super) fn verified(db: &Connection, headers: &HeaderMap) -> Result<(String, 
     Ok((id, actor))
 }
 
+pub(super) fn segments(db: &Connection, actor: &str) -> Result<Vec<String>> {
+    let mut q = db.prepare(
+                    "SELECT DISTINCT g.segment FROM grants g JOIN workers w ON g.worker=w.name
+                     WHERE g.actor=? AND g.permission='member' AND w.invite IS NULL
+                     AND EXISTS(SELECT 1 FROM grants d WHERE d.actor=g.actor AND d.segment=g.segment
+                     AND d.worker=g.worker AND d.permission='discover') ORDER BY g.segment LIMIT 256")?;
+    let segments = q
+        .query_map([actor], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(segments)
+}
+
 impl Accounts {
     pub fn new(origin: &str) -> Result<Self> {
         let url = Url::parse(origin)?;
@@ -153,14 +165,7 @@ impl Accounts {
         let data = match req {
             Request::Session => {
                 let (_, actor, csrf) = browser(&db, headers)?;
-                let mut q = db.prepare(
-                    "SELECT DISTINCT g.segment FROM grants g JOIN workers w ON g.worker=w.name
-                     WHERE g.actor=? AND g.permission='member' AND w.invite IS NULL
-                     AND EXISTS(SELECT 1 FROM grants d WHERE d.actor=g.actor AND d.segment=g.segment
-                     AND d.worker=g.worker AND d.permission='discover') ORDER BY g.segment LIMIT 256")?;
-                let segments = q
-                    .query_map([&actor], |r| r.get::<_, String>(0))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let segments = segments(&db, &actor)?;
                 json!({"actor":actor,"segments":segments,"csrf":csrf})
             }
             Request::SignOut => {

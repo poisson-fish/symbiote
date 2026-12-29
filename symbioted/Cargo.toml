@@ -12,7 +12,7 @@ setup = ["dep:http-body-util", "dep:hyper", "dep:hyper-util"]
 transport = ["dep:webpki-roots", "dep:http-body-util", "dep:hyper", "hyper/client", "dep:hyper-util", "dep:base64", "uuid/v4", "dep:tokio", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:futures-util", "dep:rcgen", "dep:rustix", "rustix/process", "dep:sha2", "dep:uuid"]
 remote-worker = ["dep:tar", "setup", "symbiote-windows/tokio", "worker", "transport"]
 remote-provider = ["provider", "dep:png", "dep:flate2", "transport", "dep:webpki"]
-gateway = ["dep:sysinfo", "setup", "transport", "dep:symbiote-windows", "dep:png", "dep:flate2", "dep:h2", "dep:bytes", "dep:tokio-util", "dep:webpki", "dep:similar", "dep:serde_urlencoded", "dep:axum", "dep:webauthn-rs", "dep:rusqlite", "dep:reqwest"]
+gateway = ["dep:ring", "dep:tower", "dep:sysinfo", "setup", "transport", "dep:symbiote-windows", "dep:png", "dep:flate2", "dep:h2", "dep:bytes", "dep:tokio-util", "dep:webpki", "dep:similar", "dep:serde_urlencoded", "dep:axum", "dep:webauthn-rs", "dep:rusqlite", "dep:reqwest"]
 provider = ["dep:reqwest", "dep:tokio", "dep:sha2", "dep:symbiote-windows", "dep:rustix", "rustix/process"]
 worker = ["dep:symbiote-windows", "uuid/v4", "dep:uuid", "dep:rustix", "dep:sysinfo", "dep:sha2", "dep:tempfile", "dep:similar", "rustix/process"]
 
@@ -22,7 +22,7 @@ base64 = { version = "0.22", optional = true }
 http-body-util = { version = "0.1", optional = true }
 png = { version = "0.18.1", optional = true }
 flate2 = { version = "1.1", optional = true }
-tokio-util = { version = "0.7.20", features = ["io"], optional = true }
+tokio-util = { version = "0.7.20", features = ["io", "codec", "rt"], optional = true }
 h2 = { version = "0.4.21", optional = true }
 bytes = { version = "1", optional = true }
 serde_urlencoded = { version = "0.7", optional = true }
@@ -49,6 +49,8 @@ webauthn-rs = { version = "0.6.3", default-features = false, optional = true }
 tar = { version = "0.4", default-features = false, optional = true }
 
 tempfile = { workspace = true, optional = true }
+ring = { version = "0.17", optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"], optional = true }

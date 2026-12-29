@@ -177,6 +177,10 @@ async function refresh() {
   if (client && !info.origin) copy("clientRequest","chat request",info.code,info.check)
   if (client && info.origin) text("sub","Paired · " + modes[mode] + " · " + info.origin)
   if (gateway && info.origin) {
+    show("browserChat",managed)
+    options(field("browserAccess","actor"),info.accounts)
+    show("startChat",managed)
+    text("startActor",field("browserAccess","actor").value)
     const chat = managed || mode === "lan"
     text("address",mode === "tailscale" ? info.origin : modes[mode])
     text("accounts",info.accounts.length + " account(s) · " + info.workers.length + " worker(s)")
@@ -227,11 +231,25 @@ async function refresh() {
   }
 }
 
+let offer
+field("browserAccess","actor").onchange = () => {
+  text("startActor",field("browserAccess","actor").value)
+  field("start","chat").checked = false
+}
+on("browserAccess",async ({actor})=>{
+  const result=await call("browser",{actor})
+  copy("browserCode","browser code",result.code)
+  show("otherBrowser")
+  el("otherBrowser").open = true
+  field("start","chat").checked = false
+  message("Start the gateway and enter this private code in Nexus on the other device.")
+})
 on("initialize",async data => {
   if (data.network === "lan") data.ip = data.lan
   const result = await call("initialize",data)
   await refresh()
   ownerInvite(result)
+  field("start","chat").checked = info.network === "nexus"
   el("pairWorker").open = true
 })
 on("refresh",async () => ownerInvite(await call("invite",{owner:info.pending[0]})))
@@ -368,6 +386,14 @@ for (const id of ["approve","accept","chatPair"]) {
 }
 
 on("start",async data => {
+  if (data.chat && session.role === "gateway" && info.network === "nexus") {
+    const actor = field("browserAccess","actor").value
+    const result = await call("browser",{actor})
+    offer = {code:result.code,actor}
+    copy("browserCode","browser code",offer.code)
+    show("otherBrowser")
+    el("otherBrowser").open = false
+  }
   await call("start",{relay:!!data.relay})
   token = ""
   for (const id of ["start","gateway","worker","nexus","client"]) show(id,false)
@@ -379,6 +405,41 @@ on("start",async data => {
     link.rel = "noreferrer"
     link.target = "_blank"
     link.textContent = "Open chat ↗"
+    if (session.role === "gateway" && info.network === "nexus") {
+      const hosted = document.createElement("a")
+      hosted.href = info.link.nexus
+      hosted.target = "_blank"
+      hosted.rel = "noreferrer"
+      hosted.textContent = "Open Nexus chat ↗"
+      const box = el("browserChat")
+      box.open = true
+      show("browserAccess",false)
+      el("otherBrowser").before(hosted)
+      if (offer) {
+        // No private material goes into the launch URL. Only reply to the
+        // window we opened, once, at the configured HTTPS Nexus origin.
+        hosted.textContent = "Pair this browser in Nexus ↗"
+        let child
+        hosted.onclick = event => {
+          event.preventDefault()
+          child = window.open(info.link.nexus + "/#pair-browser","_blank")
+          if (!child) el("otherBrowser").open = true
+        }
+        const deliver = event => {
+          if (!child || event.source !== child || event.origin !== info.link.nexus ||
+              event.data !== "symbiote-ready") return
+          child.postMessage({type:"symbiote-pair",...offer},info.link.nexus)
+          window.removeEventListener("message",deliver)
+          hosted.onclick = null
+          hosted.textContent = "Open Nexus chat ↗"
+          offer = undefined
+        }
+        window.addEventListener("message",deliver)
+        setTimeout(()=>window.removeEventListener("message",deliver),600000)
+      }
+      link.textContent = "Open local chat ↗"
+      el("title").after(box)
+    }
     el("sub").after(el("ownerInvite"),link)
     show("refresh",false)
   }

@@ -93,3 +93,16 @@ CREATE TABLE IF NOT EXISTS chat_views (
     pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(session,actor)
 );
+
+-- Single-use, local approvals. Recovery rotates the account UID.
+CREATE TABLE IF NOT EXISTS browser_invites (
+    uid TEXT PRIMARY KEY, digest TEXT UNIQUE NOT NULL, expires INTEGER NOT NULL
+);
+
+-- Locally approved, proof-of-possession browser keys are independent of
+-- localhost passkeys. An invitation by itself never registers an account.
+CREATE VIEW IF NOT EXISTS registered_accounts AS
+SELECT name,uid FROM accounts a WHERE passkey IS NOT NULL OR EXISTS (
+    SELECT 1 FROM clients c WHERE c.actor=a.name AND c.segment IS NULL
+      AND c.label='nexus-browser' AND c.expires>unixepoch('subsec')*1000
+);

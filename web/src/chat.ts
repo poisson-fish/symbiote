@@ -1,4 +1,4 @@
-import { batch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
+import { batch, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js"
 import {
   append,
   bytes,
@@ -23,7 +23,7 @@ import {
 const empty = (): Library => ({ sessions: [], workspaces: [] })
 const visible = () => !document.hidden && navigator.onLine
 export type Chat = ReturnType<typeof createChat>
-export function createChat(account: Account, connect: Connect) {
+export function createChat(account: Account, connect: Connect, disconnected: () => boolean = () => false) {
   const [segment, setSegment] = createSignal(account.segments[0] || "")
   const [library, setLibrary] = createSignal(empty())
   const [data, setData] = createSignal<Discovery>()
@@ -57,7 +57,11 @@ export function createChat(account: Account, connect: Connect) {
   const size = () => bytes(content())
   const blocked = () => !ready() || sending() || history() || !route() || (!!id() && !session()?.writable)
   const sendable = () =>
-    !blocked() && !active() && !!text().trim() && size() <= limit && (images() || files().every((f) => !f.image))
+    !blocked() &&
+    !active() &&
+    !!text().trim() &&
+    size() <= limit &&
+    (images() || files().every((f) => !f.image))
   let connection: Connection, controller: AbortController | undefined, retry: number | undefined
   let version = 0,
     reviewId = 0,
@@ -66,7 +70,7 @@ export function createChat(account: Account, connect: Connect) {
     disposed = false
   // A dashboard launch can request only a blank draft. Discovery, passkey
   // authentication and every target selection remain local to this gateway.
-  if (!initial) window.history.replaceState(null, "", location.pathname + location.search)
+  if (location.hash === "#new") window.history.replaceState(null, "", location.pathname + location.search)
   let draftChoice: string | undefined
   const clearReview = () => {
     reviewId++
@@ -159,7 +163,7 @@ export function createChat(account: Account, connect: Connect) {
   }
   async function reload(wanted = id(), latest = false) {
     pause()
-    if (!visible() || disposed) return
+    if (!visible() || disposed || disconnected()) return
     if (!segment()) {
       setStatus("No segments available. Ask the gateway owner for worker access.")
       return
@@ -330,6 +334,23 @@ export function createChat(account: Account, connect: Connect) {
       clearTimeout(timer)
     })
   })
+  // A new TLS connection has a new event parser. Replay the selected
+  // session once, keeping drafts in memory and never resending a command.
+  createEffect(
+    on(
+      disconnected,
+      (offline) => {
+        if (offline) {
+          pause()
+          clearChat()
+          setLibrary(empty())
+          setData(undefined)
+          setStatus("Gateway disconnected. Reconnecting…")
+        } else void reload()
+      },
+      { defer: true },
+    ),
+  )
   onMount(() => {
     const listener = new AbortController()
     const options = { signal: listener.signal }

@@ -8,7 +8,7 @@ For optional [web tools, attended desktop control and file transfers](operations
 
 ## Choose a connection
 
-Use matching alpha.3 builds for the gateway, workers and desktop chat clients. Existing [Tailscale installations](#prepare-the-private-network) can keep their settings. For Nexus relay, register each device with your team at [Symbiote Nexus](https://symbiote.nexus/).
+Use matching builds for the gateway, workers and desktop chat clients. Browser chat on the Nexus site requires a gateway running alpha.4 or later. Existing [Tailscale installations](#prepare-the-private-network) can keep their settings. For Nexus relay, register each device with your team at [Symbiote Nexus](https://symbiote.nexus/).
 
 | Mode | Where to use it | What to provide |
 | --- | --- | --- |
@@ -24,17 +24,27 @@ Local only limits shared connections to loopback. Local network listens for mutu
 Use matching builds on every computer. With a combined source build, substitute `./symbioted` for `./symbiote-worker`. For Windows see [Host a native gateway](windows-and-wsl.md#host-a-native-gateway). Keep state, binaries, key files and service definitions outside every shared folder. Use an ordinary account and separate state directories. Independent local consent and Linux interactive terminals require separate accounts when co-hosted.
 
 1. **Start gateway setup.** Run `./symbioted shared setup-gateway ~/.symbiote-gateway` or, in PowerShell, `.\symbioted.exe shared setup-gateway "$HOME\.symbiote-gateway"`. Open the printed link once on that computer. Setup closes after 15 minutes. Enter the owner, choose a connection and select **Create gateway**. Keep the owner invitation for passkey registration. For Tailscale only, [prepare the private network](#prepare-the-private-network) and install the matching HTTPS files before creating the gateway.
-2. **For Nexus relay, select Register in Nexus.** Sign in as a team owner, or send that public enrollment link to one. Register the gateway first. Compare the fingerprint with setup and confirm metering. Leave the optional direct chat address blank. Return to local setup. Keep your setup link, private approvals and owner invitation off Nexus.
+2. **For Nexus relay, select Register in Nexus.** Sign in as a team owner, or send that public enrollment link to one. Register the gateway first. Compare the fingerprint with setup and confirm metering. Return to local setup. Keep your setup link, private approvals and owner invitation off Nexus.
 3. **Choose a model.** Start with the offline `mock` or use **Model providers** to add an OpenAI-compatible endpoint, model ID, owner and daily limit. For authentication give the absolute path of an owner-only key file. Leave file access off for text-only use. Stop the gateway before adding profiles. [Advanced profile settings](../README.md#connect-a-model) remain available.
 4. **Prepare the worker.** Run `./symbiote-worker shared setup-worker ~/.symbiote-worker` or, in Windows PowerShell, `.\symbiote-worker.exe shared setup-worker "$HOME\.symbiote-worker"`. Open its own local link, name the worker and copy the request to **Pair a worker** on the gateway. Review it. Compare all SHA-256 groups directly with the other machine or over an independent trusted channel. Approve only an exact match.
 5. **Return the private approval.** Paste it on the worker. Enter the absolute project folder, leave optional tools off, and compare the approval check with the gateway. For Nexus relay, also select **Register in Nexus** on the worker and assign it to this gateway. Pair and start within ten minutes. For an expired invitation, use **Renew expired approval** and submit the request again. Each new approval invalidates the previous invitation.
-6. **Grant access and start.** On the gateway, select **Account access**, the account, segment, worker and profile. Leave agent commands off for read access, or [configure commands](#agent-commands). Select **Save account access**. Start the gateway and the worker. Keep both terminals running. Select **Open chat** on the gateway computer. Enter the owner name and invitation to register a passkey. Use **New owner invitation** if it expired. Start a new session with the chosen worker and model. Reload after the worker connects if it is missing.
+6. **Grant access and start.** On the gateway, select **Account access**, the account, segment, worker and profile. Leave agent commands off for read access, or [configure commands](#agent-commands). Select **Save account access**. Start the gateway and the worker. Keep both terminals running. For Nexus, follow [Chat in Nexus](#chat-in-nexus). For local chat, select **Open chat** or **Open local chat** on the gateway computer. Enter the owner name and invitation to register a passkey. Use **New owner invitation** if it expired. Start a new session with the chosen worker and model. Reload after the worker connects if it is missing.
 
 For later starts use `./symbioted shared serve ~/.symbiote-gateway` and `./symbiote-worker shared connect ~/.symbiote-worker`. Rerun setup to change worker permissions, refresh an unclaimed owner invitation or add another worker. A worker keeps a fixed root. For a second project repeat worker setup with a different name and fresh state directory. Access to edits, tests and inspection requires [additional grants](#give-each-client-a-scope).
 
+### Chat in Nexus
+
+Use a gateway and Nexus site with browser chat support. The gateway connects out to Nexus. No gateway address, inbound port or desktop chat client is required.
+
+- **On the gateway computer**, leave **Prepare this browser for Nexus chat** checked when starting the gateway for the first time. Select **Pair this browser in Nexus**. Sign in, check the gateway and account, then select **Pair and open chat**.
+- **On another device**, open **Browser chat** in gateway setup before starting the gateway. Select the intended account, create its browser code and start the gateway. In Nexus, select the gateway under **Machines** and paste that code. The code is private, single-use and valid for ten minutes. Creating a new code invalidates the previous unused code for that account.
+- **For teammates**, enable **Show this gateway in team chat** in Nexus. Grant each teammate their own gateway account and worker permissions. Deliver the right code privately. Anyone who redeems it gains that account’s permissions.
+
+Use a trusted browser and Nexus site. The site supplies the chat application. The browser checks the gateway fingerprint and encrypts chat traffic to the gateway inside the relay. Nexus sees routing, timing and traffic volume. The browser remembers a separate key for each Nexus account, team and gateway. Pairing lasts 30 days. To revoke access, find the `nexus-browser` ID using `./symbioted shared clients ~/.symbiote-gateway` and run `./symbioted shared revoke-client ~/.symbiote-gateway ID`.
+
 ### Chat from another computer
 
-For **Nexus relay** or **Local network**, use the full Symbiote build on the computer running the browser.
+For **Local network** or an optional **Nexus relay** desktop client, use the full Symbiote build on the computer running the browser.
 
 1. Run `./symbioted shared setup-client ~/.symbiote-client` or `.\symbioted.exe shared setup-client "$HOME\.symbiote-client"` in PowerShell. Open its private setup link.
 2. In gateway setup, open **Pair a worker or chat client**. Compare the request check with the client and approve. Return the approval to the client and compare the check again. A chat client shares no project folder.

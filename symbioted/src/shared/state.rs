@@ -50,7 +50,7 @@ pub(super) fn token() -> String {
 
 fn registered_uid(db: &Connection, account: &str) -> Result<String> {
     db.query_row(
-        "SELECT uid FROM accounts WHERE name=? AND passkey IS NOT NULL",
+        "SELECT uid FROM registered_accounts WHERE name=?",
         [account],
         |r| r.get(0),
     )

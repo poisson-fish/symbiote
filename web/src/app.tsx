@@ -1,4 +1,4 @@
-import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { type JSX, createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import { render } from "solid-js/web"
 import {
   Archive,
@@ -32,7 +32,7 @@ import { Transcript } from "./Transcript"
 import mark from "./mark.png"
 import "./style.css"
 
-function Details(props: { chat: Chat; close: () => void }) {
+function Details(props: { chat: Chat; gatewayName?: string; close: () => void }) {
   const c = props.chat
   const usage = () => [...c.lines()].reverse().find((l) => l.usage)?.usage
   const tokens = (reported: number | undefined, estimate: number) =>
@@ -52,7 +52,7 @@ function Details(props: { chat: Chat; close: () => void }) {
             <Server />
             Gateway
           </h3>
-          <p>{c.data()?.agent_host.origin}</p>
+          <p>{props.gatewayName || c.data()?.agent_host.origin}</p>
           <p>
             {c.account.actor} / {c.segment()}
           </p>
@@ -140,8 +140,17 @@ function Details(props: { chat: Chat; close: () => void }) {
   )
 }
 
-export function App(props: { account: Account; connect: Connect; demo?: boolean }) {
-  const c = createChat(props.account, props.connect)
+export function App(props: {
+  account: Account
+  connect: Connect
+  demo?: boolean
+  brand?: JSX.Element
+  machines?: (chat: Chat, close: () => void, pick: (name: string) => void) => JSX.Element
+  navigation?: (chat: Chat) => JSX.Element
+  gatewayName?: string
+  disconnected?: boolean
+}) {
+  const c = createChat(props.account, props.connect, () => !!props.disconnected)
   const [sidebar, setSidebar] = createSignal(!matchMedia("(max-width: 850px)").matches)
   const [details, setDetails] = createSignal(false)
   const [modal, setModal] = createSignal<{ panel: Panel; space?: Workspace; item?: Session }>()
@@ -177,6 +186,7 @@ export function App(props: { account: Account; connect: Connect; demo?: boolean 
     const query = matchMedia("(max-width: 850px)")
     const resize = () => setSidebar(!query.matches)
     function key(e: KeyboardEvent) {
+      if (document.querySelector("dialog[open]")) return
       if (e.key === "Escape" && !modal()) {
         if (details()) setDetails(false)
         else if (mobile()) setSidebar(false)
@@ -204,8 +214,17 @@ export function App(props: { account: Account; connect: Connect; demo?: boolean 
         <button class="shade" aria-label="Dismiss sidebar" onClick={() => setSidebar(false)} />
         <aside class="sidebar">
           <div class="flex h-17 shrink-0 items-center gap-2.5 px-5">
-            <img src={mark} class="w-10" alt="" />
-            <span class="text-xl font-semibold tracking-[-.045em]">Symbiote</span>
+            <Show
+              when={props.brand}
+              fallback={
+                <>
+                  <img src={mark} class="w-10" alt="" />
+                  <span class="text-xl font-semibold tracking-[-.045em]">Symbiote</span>
+                </>
+              }
+            >
+              {(brand) => brand()}
+            </Show>
             <button class="icon ml-auto" title="Collapse sidebar" onClick={() => setSidebar(false)}>
               <PanelLeft size={17} />
             </button>
@@ -225,6 +244,16 @@ export function App(props: { account: Account; connect: Connect; demo?: boolean 
             </button>
           </div>
           <div class="min-h-0 flex-1 overflow-y-auto px-3.5 pb-3">
+            {props.machines?.(
+              c,
+              () => {
+                if (mobile()) setSidebar(false)
+              },
+              (worker) => {
+                c.open(undefined, "", worker)
+                if (!c.group()) setFilter("")
+              },
+            )}
             <div class="eyebrow">
               Workspaces
               <button
@@ -276,7 +305,10 @@ export function App(props: { account: Account; connect: Connect; demo?: boolean 
                 </button>
               </Show>
             </div>
-            <For each={recent()} fallback={<p class="px-2 py-2 text-[13px] text-muted">No sessions here yet</p>}>
+            <For
+              each={recent()}
+              fallback={<p class="px-2 py-2 text-[13px] text-muted">No sessions here yet</p>}
+            >
               {(s) => (
                 <div class="entry group" classList={{ selected: c.id() === s.session }}>
                   <button
@@ -305,13 +337,12 @@ export function App(props: { account: Account; connect: Connect; demo?: boolean 
                 </div>
               )}
             </For>
-          </div>
-          <div class="px-3 pb-2">
-            <button class="menu" onClick={() => panel("archive")}>
+            <button class="menu mt-3" onClick={() => panel("archive")}>
               <Archive size={16} />
               Archived
             </button>
           </div>
+          {props.navigation?.(c)}
           <button class="account" onClick={() => panel("account")}>
             <span class="avatar">{c.account.actor.slice(0, 2).toUpperCase()}</span>
             <div class="min-w-0">
@@ -352,17 +383,25 @@ export function App(props: { account: Account; connect: Connect; demo?: boolean 
             {currentTitle()}
           </button>
           <div class="ml-auto flex shrink-0 items-center gap-1">
-            <span class="online hidden lg:flex">
+            <span class="online hidden max-w-52 truncate lg:flex">
               <i classList={{ connected: c.ready() }} />
-              {props.demo
-                ? "Local demo"
-                : c.ready()
-                  ? "Gateway online"
-                  : navigator.onLine
-                    ? "Connecting"
-                    : "Offline"}
+              {props.disconnected
+                ? "Reconnecting…"
+                : props.demo
+                  ? "Local demo"
+                  : c.ready()
+                    ? props.gatewayName || "Gateway online"
+                    : navigator.onLine
+                      ? "Connecting"
+                      : "Offline"}
             </span>
-            <button id="reload" class="icon" title="Refresh sessions" disabled={c.sending()} onClick={c.refresh}>
+            <button
+              id="reload"
+              class="icon"
+              title="Refresh sessions"
+              disabled={c.sending()}
+              onClick={c.refresh}
+            >
               <RefreshCw size={16} />
             </button>
             <Show when={c.session()?.manage}>
@@ -391,16 +430,36 @@ export function App(props: { account: Account; connect: Connect; demo?: boolean 
           </div>
         </header>
         <section id="session" data-id={c.session()?.session || ""} class="flex min-h-0 flex-1 flex-col">
-          <Transcript chat={c} draft={draft} />
+          <Show
+            when={!props.disconnected}
+            fallback={
+              <div class="m-auto px-6 text-center" role="status">
+                <Server class="mx-auto mb-4 text-lilac" size={25} />
+                <h2>Waiting for the gateway</h2>
+                <p class="mt-2 text-muted">We’ll reopen this session when the gateway reconnects.</p>
+              </div>
+            }
+          >
+            <Transcript chat={c} draft={draft} />
+          </Show>
           <Composer chat={c} pick={panel} />
         </section>
       </main>
       <Show when={details()}>
         <button class="shade details-shade" aria-label="Dismiss details" onClick={() => setDetails(false)} />
-        <Details chat={c} close={() => setDetails(false)} />
+        <Details chat={c} gatewayName={props.gatewayName} close={() => setDetails(false)} />
       </Show>
       <Show when={modal()} keyed>
-        {(m) => <Dialog {...m} chat={c} close={close} select={select} />}
+        {(m) => (
+          <Dialog
+            gatewayName={props.gatewayName}
+            hosted={!!props.machines && !props.demo}
+            {...m}
+            chat={c}
+            close={close}
+            select={select}
+          />
+        )}
       </Show>
     </div>
   )

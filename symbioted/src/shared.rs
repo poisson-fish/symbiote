@@ -12,6 +12,8 @@ mod devices;
 #[cfg(feature = "gateway")]
 mod egress;
 #[cfg(feature = "gateway")]
+mod hosted;
+#[cfg(feature = "gateway")]
 mod hub;
 #[cfg(feature = "gateway")]
 mod models;

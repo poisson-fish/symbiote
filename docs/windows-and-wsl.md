@@ -22,7 +22,7 @@ Choose a [connection mode](gateway.md#choose-a-connection). Use an ordinary Wind
 
 Open the one-use link on this machine. Choose from local, LAN, Nexus relay and Tailscale modes. For Nexus, register each device from setup. For Tailscale only, create the trusted HTTPS chain `https.pem` and private key `https.key` inside the new directory. If using Tailscale certificates, run the command shown in setup from that directory in a second PowerShell window. New files should inherit access for your account alone. Moving a file from another directory can preserve its old permissions. Keep API key files private too.
 
-Continue with [guided setup](gateway.md#guided-setup) to choose the model, pair a worker, grant access and register the owner passkey. For later starts run the command below or [install a logon task](operations.md#build-and-install).
+Continue with [guided setup](gateway.md#guided-setup) to choose the model, pair a worker, grant access and [pair your browser in Nexus](gateway.md#chat-in-nexus) or register a local passkey. For later starts run the command below or [install a logon task](operations.md#build-and-install).
 
 ```powershell
 .\symbioted.exe shared serve "$HOME\.symbiote-gateway"

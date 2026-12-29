@@ -23,6 +23,8 @@ export type Panel = "worker" | "model" | "search" | "account" | "share" | "archi
 export function Dialog(props: {
   chat: Chat
   panel: Panel
+  hosted?: boolean
+  gatewayName?: string
   space?: Workspace
   item?: Session
   close: () => void
@@ -110,10 +112,12 @@ export function Dialog(props: {
           <Switch>
             <Match when={props.panel === "model" || props.panel === "worker"}>
               <p class="hint">
-                {c.data()?.agent_host.origin} · {c.segment()}
+                {props.gatewayName || c.data()?.agent_host.origin} · {c.segment()}
               </p>
               <Show when={c.id()}>
-                <p class="hint">Changing the destination starts a new session. The current history stays here.</p>
+                <p class="hint">
+                  Changing the destination starts a new session. The current history stays here.
+                </p>
               </Show>
               <Show when={c.text() || c.files().length}>
                 <p class="text-amber-200">
@@ -137,8 +141,8 @@ export function Dialog(props: {
                             {model.selector} via {model.provider} · {model.destination} · {model.origin}
                           </p>
                           <p>
-                            {model.context_tokens.toLocaleString()} tokens · {model.outbound.replace("_", " ")} ·
-                            Billing {model.billing_owner}
+                            {model.context_tokens.toLocaleString()} tokens ·{" "}
+                            {model.outbound.replace("_", " ")} · Billing {model.billing_owner}
                           </p>
                           <p>
                             {model.features
@@ -349,7 +353,7 @@ export function Dialog(props: {
             </Match>
             <Match when={props.panel === "account"}>
               <p>
-                {c.account.actor} · {c.data()?.agent_host.origin || "Local preview"}
+                {c.account.actor} · {props.gatewayName || c.data()?.agent_host.origin || "Local preview"}
               </p>
               <label>
                 Segment
@@ -359,7 +363,9 @@ export function Dialog(props: {
                     props.close()
                   }}
                 >
-                  <For each={c.account.segments}>{(s) => <option selected={s === c.segment()}>{s}</option>}</For>
+                  <For each={c.account.segments}>
+                    {(s) => <option selected={s === c.segment()}>{s}</option>}
+                  </For>
                 </select>
               </label>
               <button class="menu" onClick={() => props.select()}>
@@ -368,7 +374,13 @@ export function Dialog(props: {
               </button>
               <Show
                 when={document.getElementById("pairing")}
-                fallback={<p class="hint">This demo runs locally with sample replies. Reload to reset it.</p>}
+                fallback={
+                  <p class="hint">
+                    {props.hosted
+                      ? "This browser is paired with your gateway. Use the workspace menu for Nexus account settings."
+                      : "This demo runs locally with sample replies. Reload to reset it."}
+                  </p>
+                }
               >
                 <button
                   class="menu"

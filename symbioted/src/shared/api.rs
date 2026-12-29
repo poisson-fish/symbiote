@@ -357,6 +357,13 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
         };
         while let Some(socket) = incoming.recv().await {
             match socket {
+                relay::Incoming::Browser(io) if network == Network::Nexus => {
+                    let (app, router) = (app.clone(), router.clone());
+                    tokio::spawn(async move {
+                        let _ = super::hosted::serve(io, app, router).await;
+                    });
+                }
+                relay::Incoming::Browser(_) => (),
                 relay::Incoming::Client(io) => {
                     tokio::spawn(serve_chat(io, accept.clone(), router.clone()));
                 }

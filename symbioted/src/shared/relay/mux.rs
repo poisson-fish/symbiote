@@ -18,6 +18,7 @@ pub(super) const LIMIT: usize = 64;
 const WINDOW: u32 = 64 * 1024;
 const FRAME: usize = 16 * 1024;
 const PATH: &str = "/link";
+pub(super) const BROWSER: &str = "browser-v1";
 const PIN: &str = "symbiote-device";
 
 pub(super) type Sender = h2::client::SendRequest<Bytes>;
@@ -116,7 +117,7 @@ impl Stream {
             .context("missing pin")?
             .to_str()?;
         ensure!(
-            pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()),
+            pin == BROWSER || (pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit())),
             "invalid pin"
         );
         let pin = pin.to_owned();

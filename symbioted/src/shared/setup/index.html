@@ -45,16 +45,27 @@
 <h2 id="address"></h2>
 <p id="accounts"></p>
 <div id="ownerInvite" hidden>
-<p>After starting the gateway, open the chat address and enter your account and invitation to create a passkey. The invitation expires in 10 minutes.</p>
+<p>For local chat, start the gateway, open the local chat address and enter your account and invitation to create a passkey. The invitation expires in 10 minutes.</p>
 <div id="invitation"></div>
 <button type="button" id="refresh">New owner invitation</button>
 </div>
 </div>
+<details id="browserChat" hidden open>
+<summary>Browser chat</summary>
+<p>Use Nexus on this computer or pair another browser for 30 days. Only pair browsers you trust.</p>
+<form id="browserAccess">
+<label>Gateway account<select name="actor" required></select></label>
+<button class="primary">Create browser code</button>
+</form>
+<details hidden id="otherBrowser"><summary>Pair another browser</summary>
+<p>Send this private code only to the selected account holder. It works once and expires in 10 minutes.</p>
+<div id="browserCode"></div></details>
+</details>
 <details id="pairWorker">
 <summary id="pairTitle">Pair a worker</summary>
 <form id="approve">
 <p id="pairHint">Run worker setup on the other machine. Compare the full SHA-256 check directly with that machine.</p>
-<p id="clientHint" hidden>For chat on another computer, run <code id="clientCommand"></code> there. A chat client still needs a gateway passkey. It shares no files.</p>
+<p id="clientHint" hidden>For an optional desktop client, run <code id="clientCommand"></code> there. A chat client still needs a gateway passkey. It shares no files.</p>
 <label>Pairing request<textarea name="code" required spellcheck="false" placeholder="sym1-worker-…" maxlength="12000"></textarea></label>
 <div id="workerCheck"></div>
 <label class="check" id="relayOption" hidden><input type="checkbox" name="relay">Also authorize this worker’s relay link and send routing settings</label>
@@ -201,6 +212,7 @@
 </details>
 <form hidden id="start">
 <label class="check" hidden id="useRelay"><input name="relay" type="checkbox">Connect through the configured relay</label>
+<label class="check" hidden id="startChat"><input name="chat" type="checkbox">Prepare this browser for Nexus chat as <strong id="startActor"></strong></label>
 <p>Starting closes setup. Keep the terminal running. For later changes, rerun the setup command.</p>
 <button class="primary">Start</button>
 </form>

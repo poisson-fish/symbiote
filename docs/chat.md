@@ -1,6 +1,10 @@
 # Symbiote chat
 
-The SolidJS and Tailwind chat runs on the gateway’s local chat origin or its configured Tailscale HTTPS origin. The browser never needs a model key or a direct connection to a provider or worker. The gateway authenticates users, pins the worker root and model destination, orchestrates inference and records the event stream. The selected worker enforces its local policy and executes workspace tools.
+Chat runs in Nexus, on the gateway’s local chat origin or at its configured Tailscale HTTPS origin. The browser never needs a model key or a direct connection to a provider or worker. The gateway authenticates users, pins the worker root and model destination, orchestrates inference and records the event stream. The selected worker enforces its local policy and executes workspace tools.
+
+## Chat in Nexus
+
+With a [matching gateway and Nexus build](gateway.md#chat-in-nexus), sign in and select a gateway under **Machines**. Pair the browser once from gateway setup. Click an online worker to start a new session there or reopen a session from the sidebar. Nexus streams the same session events and uses the same gateway permissions as local chat. The gateway can run headless after setup.
 
 ## Try the interface
 
@@ -39,6 +43,6 @@ The gateway root opens the most recent accessible, unarchived conversation. A li
 - **Search sessions** searches the current segment’s recent titles, worker names, model selectors and IDs. Use session options to rename, pin, archive, move within a worker or download the visible history. Sharing requires owner and manage access. Titles and workspaces stay private.
 - Assistant messages support Markdown, fenced code, tables and LaTeX with dollar or backslash delimiters. Marked supplies tokens to Solid components. KaTeX emits MathML in untrusted mode. Raw HTML, remote images, unsafe links and tool output stay inert.
 
-The gateway returns up to 256 recent sessions. The browser keeps the latest 200 activity entries after merging adjacent text fragments. Browser storage caches public assets only. No action is queued or automatically resubmitted after a disconnect. If sending was interrupted, verify the session before trying again.
+The gateway returns up to 256 recent sessions. The browser keeps the latest 200 activity entries after merging adjacent text fragments. Chat history stays on the gateway. Nexus keeps a non-exportable browser key and the approved gateway fingerprint in site storage. It also remembers the selected gateway in the tab. No action is queued or automatically resubmitted after a disconnect. If sending was interrupted, verify the session before trying again.
 
 See the [isolated browser rehearsal](windows-and-wsl.md#browser-checks) for Chromium and WebKit checks and [licenses](../web/licenses.txt) for the bundled assets.

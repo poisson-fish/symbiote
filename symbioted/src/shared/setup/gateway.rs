@@ -312,6 +312,7 @@ pub(super) fn command(dir: &Path, op: &str, input: &Value) -> Result<Value> {
             ensure!(state::init(dir)?.execute("UPDATE accounts SET invite=?,expiry=? WHERE name=? AND owner AND passkey IS NULL",params![digest(&invite),now() as i64+600_000,actor])?==1,"Owner already registered");
             Ok(json!({"invite":invite,"owner":actor}))
         }
+        "browser" => super::super::hosted::invite(dir, field(input, "actor")?),
         "profile" => add_profile(dir, input),
         "approve" | "preview" => approve(dir, input, op == "preview"),
         "grant" => access(dir, input),

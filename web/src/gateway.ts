@@ -27,7 +27,17 @@ export const wire = (body: object) => JSON.stringify({ version: 1, body }) + "\n
 export const query = (route: Route) => new URLSearchParams({ ...route }).toString()
 
 export async function gateway(account: Account, expired: () => void): Promise<Connect> {
-  const client = await loadClient()
+  return chatConnection(account, expired, await loadClient(), fetch)
+}
+
+// Both the local browser and Nexus use the same session/event validation.
+// A hosted request is delivered over a pinned encrypted connection.
+export function chatConnection(
+  account: Account,
+  expired: () => void,
+  client: <T>(input: object) => T,
+  request: (url: string, options: RequestInit) => Promise<Response>,
+): Connect {
   let currentId = ""
   return (segment, signal) => {
     const check = () => {
@@ -37,9 +47,13 @@ export async function gateway(account: Account, expired: () => void): Promise<Co
     const after = client<{ after: number }>({ op: "disconnect" }).after
     async function api(path: string, body?: BodyInit, extra?: Record<string, string>) {
       check()
-      const headers = new Headers({ "X-Symbiote-CSRF": account.csrf, "X-Symbiote-Segment": segment, ...extra })
+      const headers = new Headers({
+        "X-Symbiote-CSRF": account.csrf,
+        "X-Symbiote-Segment": segment,
+        ...extra,
+      })
       if (body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json")
-      const response = await fetch("/v1/" + path, {
+      const response = await request("/v1/" + path, {
         headers,
         method: body ? "POST" : "GET",
         body,

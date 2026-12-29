@@ -2,7 +2,10 @@ pub use symbioted::client::Session;
 
 // Single-threaded WebAssembly bridge. JS copies a bounded JSON request into
 // Rust-owned memory and copies the response out before the next operation.
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "nexus"))]
+mod nexus;
+
+#[cfg(all(target_arch = "wasm32", not(feature = "nexus")))]
 mod wasm {
     use super::*;
     use serde_json::json;

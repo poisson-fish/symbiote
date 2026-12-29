@@ -98,6 +98,12 @@ if __name__ == "__main__":
     (ROOT / "target").mkdir(exist_ok=True)
     (ROOT / "target/release-notes.txt").write_text(
         f"[Choose your download and set up a device](https://github.com/poisson-fish/symbiote/tree/{tag}#download)\n\n"
+        "Chat now opens directly in [Nexus](https://symbiote.nexus/). "
+        "Expand a gateway under Machines to start a session on a worker, or reopen a recent conversation. "
+        "The gateway controls model access, tools and history.\n\n"
+        f"[Pair your browser](https://github.com/poisson-fish/symbiote/blob/{tag}/docs/gateway.md#chat-in-nexus) "
+        "from gateway setup. On another device, enter a one-time browser code. Pairing lasts 30 days. "
+        "Upgrade the gateway to this build to use browser chat.\n\n"
         "Choose Local only, Local network, Nexus relay or Tailscale during "
         f"[guided setup](https://github.com/poisson-fish/symbiote/blob/{tag}/docs/gateway.md#guided-setup). "
         "Nexus relay connects over outbound HTTPS. Register the gateway, workers and desktop chat "
