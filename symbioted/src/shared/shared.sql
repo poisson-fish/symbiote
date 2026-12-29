@@ -1,0 +1,95 @@
+CREATE TABLE IF NOT EXISTS accounts (
+    name TEXT PRIMARY KEY, uid TEXT UNIQUE NOT NULL, owner INTEGER NOT NULL,
+    invite TEXT UNIQUE, expiry INTEGER, credential BLOB UNIQUE, passkey TEXT
+);
+CREATE TABLE IF NOT EXISTS clients (
+    id TEXT PRIMARY KEY, digest TEXT UNIQUE NOT NULL, actor TEXT NOT NULL REFERENCES accounts(name),
+    label TEXT NOT NULL, segment TEXT, expires INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS grants (
+    actor TEXT NOT NULL REFERENCES accounts(name), segment TEXT NOT NULL,
+    worker TEXT NOT NULL, permission TEXT NOT NULL, PRIMARY KEY(actor,segment,worker,permission)
+);
+CREATE TABLE IF NOT EXISTS workers (
+    name TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, cert BLOB NOT NULL,
+    invite TEXT, expires INTEGER, workspace TEXT,
+    -- Preserve the root through key rotation. A later re-enrollment of
+    -- the same name and filesystem must never restore the old history.
+    binding TEXT UNIQUE NOT NULL DEFAULT (lower(hex(randomblob(16))))
+);
+-- An independent identity namespace. Worker permissions never join these rows.
+CREATE TABLE IF NOT EXISTS providers (
+    name TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, cert BLOB NOT NULL,
+    invite TEXT, expires INTEGER,
+    binding TEXT UNIQUE NOT NULL DEFAULT (lower(hex(randomblob(16))))
+);
+CREATE TABLE IF NOT EXISTS provider_grants (
+    provider TEXT NOT NULL REFERENCES providers(name) ON DELETE CASCADE,
+    uid TEXT NOT NULL REFERENCES accounts(uid) ON DELETE CASCADE,
+    PRIMARY KEY(provider,uid)
+);
+-- Each worker exports one fixed root. The source of every event, extracted
+-- checkpoint and output is the immutable scope joined via session.
+CREATE TABLE IF NOT EXISTS scopes (
+    session TEXT PRIMARY KEY REFERENCES sessions(id), owner TEXT NOT NULL,
+    segment TEXT NOT NULL, worker TEXT NOT NULL, root TEXT NOT NULL,
+    profile TEXT NOT NULL, destination TEXT NOT NULL, outputs INTEGER NOT NULL DEFAULT 0,
+    -- NULL for direct profiles. Keep this immutable enrollment identity even
+    -- after unpairing. destination is the revision pinned at session creation.
+    provider_binding TEXT
+);
+CREATE TABLE IF NOT EXISTS shares (
+    session TEXT NOT NULL REFERENCES scopes(session), actor TEXT NOT NULL REFERENCES accounts(name),
+    role TEXT NOT NULL CHECK(role IN ('view','contribute')), PRIMARY KEY(session,actor)
+);
+CREATE TABLE IF NOT EXISTS turns (
+    run TEXT PRIMARY KEY REFERENCES runs(id), actor TEXT NOT NULL, client TEXT NOT NULL,
+    profile TEXT NOT NULL, day INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS calls (
+    call TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES turns(run), worker TEXT NOT NULL, root TEXT NOT NULL,
+    status TEXT NOT NULL, time_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS turn_quota ON turns(actor,profile,day);
+CREATE INDEX IF NOT EXISTS pending_calls ON calls(worker,root,status);
+CREATE INDEX IF NOT EXISTS session_runs ON runs(session);
+CREATE INDEX IF NOT EXISTS scoped_sessions ON scopes(segment,owner);
+
+-- Explicit operations outside chat. Never retain file bytes or screen data.
+CREATE TABLE IF NOT EXISTS operations (
+    call TEXT PRIMARY KEY, actor TEXT NOT NULL, client TEXT NOT NULL,
+    segment TEXT NOT NULL, source TEXT NOT NULL, destination TEXT NOT NULL,
+    tool TEXT NOT NULL, revision TEXT NOT NULL, expires INTEGER NOT NULL,
+    status TEXT NOT NULL
+);
+
+-- The scope includes the initiating person, segment, workspace binding and model destination.
+CREATE TABLE IF NOT EXISTS prompt_versions (
+    scope TEXT NOT NULL, revision INTEGER NOT NULL, mode TEXT NOT NULL,
+    profile TEXT NOT NULL, addendum TEXT NOT NULL, reason TEXT NOT NULL,
+    time_ms INTEGER NOT NULL, PRIMARY KEY(scope,revision)
+);
+CREATE TABLE IF NOT EXISTS prompt_pins (
+    run TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL, revision INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS prompt_reviews (
+    id TEXT PRIMARY KEY, scope TEXT NOT NULL, base INTEGER NOT NULL,
+    addendum TEXT NOT NULL, reason TEXT NOT NULL, decision TEXT NOT NULL, time_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS prompt_inbox ON prompt_reviews(scope,decision);
+
+-- Personal organization never changes a session's immutable target or grants.
+CREATE TABLE IF NOT EXISTS chat_workspaces (
+    id TEXT PRIMARY KEY, actor TEXT NOT NULL REFERENCES accounts(name), segment TEXT NOT NULL,
+    worker TEXT NOT NULL REFERENCES workers(name) ON DELETE CASCADE, root TEXT NOT NULL, label TEXT NOT NULL,
+    UNIQUE(actor,segment,label)
+);
+CREATE TABLE IF NOT EXISTS chat_views (
+    session TEXT NOT NULL REFERENCES scopes(session) ON DELETE CASCADE,
+    actor TEXT NOT NULL REFERENCES accounts(name), title TEXT,
+    workspace TEXT REFERENCES chat_workspaces(id) ON DELETE SET NULL,
+    pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(session,actor)
+);

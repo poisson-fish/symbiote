@@ -1,0 +1,416 @@
+import { batch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
+import {
+  append,
+  bytes,
+  canSeeImages,
+  limit,
+  prompt,
+  routeFor,
+  updateView,
+  type Account,
+  type Attachment,
+  type Change,
+  type Connect,
+  type Connection,
+  type Discovery,
+  type Frame,
+  type Library,
+  type Line,
+  type Review,
+  type Session,
+} from "./model"
+
+const empty = (): Library => ({ sessions: [], workspaces: [] })
+const visible = () => !document.hidden && navigator.onLine
+export type Chat = ReturnType<typeof createChat>
+export function createChat(account: Account, connect: Connect) {
+  const [segment, setSegment] = createSignal(account.segments[0] || "")
+  const [library, setLibrary] = createSignal(empty())
+  const [data, setData] = createSignal<Discovery>()
+  const [id, setId] = createSignal("")
+  const [group, setGroup] = createSignal("")
+  const [workerId, setWorkerId] = createSignal("")
+  const [profile, setProfile] = createSignal("")
+  const [target, setTarget] = createSignal("")
+  const [history, setHistory] = createSignal(false)
+  const [lines, setLines] = createSignal<Line[]>([])
+  const [review, setReview] = createSignal<Review>()
+  const [active, setActive] = createSignal(false)
+  const [ready, setReady] = createSignal(false)
+  const [sending, setSending] = createSignal(false)
+  const [busy, setBusy] = createSignal(false)
+  const [status, setStatus] = createSignal("Connecting…")
+  const [error, setError] = createSignal("")
+  const [text, setText] = createSignal("")
+  const [files, setFiles] = createSignal<Attachment[]>([])
+  const [section, setSection] = createSignal("")
+  const [report, setReport] = createSignal("")
+  const sessions = () => library().sessions
+  const spaces = () => library().workspaces
+  const session = createMemo(() => sessions().find((s) => s.session === id()))
+  const workers = () => data()?.workers.filter((w) => !w.tools.includes("phone-file")) || []
+  const worker = createMemo(() => workers().find((w) => w.worker === workerId()))
+  const model = createMemo(() => worker()?.models.find((m) => m.selector === profile()))
+  const route = createMemo(() => routeFor(data(), worker(), model()))
+  const images = () => canSeeImages(worker(), model())
+  const content = createMemo(() => prompt(text(), files()))
+  const size = () => bytes(content())
+  const blocked = () => !ready() || sending() || history() || !route() || (!!id() && !session()?.writable)
+  const sendable = () =>
+    !blocked() && !active() && !!text().trim() && size() <= limit && (images() || files().every((f) => !f.image))
+  let connection: Connection, controller: AbortController | undefined, retry: number | undefined
+  let version = 0,
+    reviewId = 0,
+    initial = location.hash !== "#new",
+    reset = true,
+    disposed = false
+  // A dashboard launch can request only a blank draft. Discovery, passkey
+  // authentication and every target selection remain local to this gateway.
+  if (!initial) window.history.replaceState(null, "", location.pathname + location.search)
+  let draftChoice: string | undefined
+  const clearReview = () => {
+    reviewId++
+    setReview(undefined)
+  }
+  function clearChat() {
+    reset = true
+    clearReview()
+    setActive(false)
+    setHistory(false)
+    setLines([])
+    setTarget("")
+    setSection("")
+    setReport("")
+  }
+  function pause() {
+    version++
+    controller?.abort()
+    clearTimeout(retry)
+    setReady(false)
+    clearReview()
+    setBusy(false)
+    setSection("")
+    setReport("")
+    setStatus(navigator.onLine ? "Reconnecting…" : "Offline. Reconnect to continue.")
+    if (sending()) {
+      setSending(false)
+      setError("Connection interrupted. Check session history before sending again.")
+    }
+  }
+  function choose(worker: string, selector?: string) {
+    setWorkerId(worker)
+    setProfile(selector ?? workers().find((w) => w.worker === worker)?.models[0]?.selector ?? "")
+    draftChoice = route()?.choice
+  }
+  function select(item?: Session) {
+    if (id() !== (item?.session || "")) clearChat()
+    setId(item?.session || "")
+    if (item) {
+      setGroup(item.workspace || "")
+      choose(item.worker, item.profile)
+    } else if (!workerId()) {
+      choose((workers().find((w) => w.online && w.models.length) || workers()[0])?.worker || "")
+    }
+  }
+  async function refreshReview(epoch: number) {
+    clearReview()
+    const token = reviewId
+    try {
+      const result = await connection.review(id())
+      if (epoch === version && reviewId === token && ready()) setReview(result)
+    } catch {
+      if (epoch === version && reviewId === token)
+        setError("The action is unavailable or its inputs changed. Refresh to check again.")
+    }
+  }
+  function receive(event: Frame, epoch: number) {
+    if (epoch !== version) return
+    if (event.target) {
+      setTarget(event.target)
+      setHistory(!!event.history)
+    }
+    if (event.sequence && event.label && event.text !== undefined) {
+      setLines((prev) => append(prev, event as Line))
+      if (event.label === "Request") {
+        const preview = event.text.split("\n")[0].slice(0, 70)
+        setLibrary((prev) => ({
+          ...prev,
+          sessions: prev.sessions.map((s) => (s.session === id() && !s.preview ? { ...s, preview } : s)),
+        }))
+      }
+    }
+    if (event.ready) {
+      setReady(true)
+      setStatus("")
+    }
+    if (event.active !== undefined && event.active !== active()) {
+      setActive(event.active)
+      setLibrary((prev) => ({
+        ...prev,
+        sessions: prev.sessions.map((s) => (s.session === id() ? { ...s, active: !!event.active } : s)),
+      }))
+    }
+    if (event.clearReview) clearReview()
+    if (event.clearReport) {
+      setReport("")
+      setSection("")
+    }
+    if (event.refresh) void refreshReview(epoch)
+  }
+  async function reload(wanted = id(), latest = false) {
+    pause()
+    if (!visible() || disposed) return
+    if (!segment()) {
+      setStatus("No segments available. Ask the gateway owner for worker access.")
+      return
+    }
+    const epoch = version
+    controller = new AbortController()
+    connection = connect(segment(), controller.signal)
+    try {
+      const [list, discovery] = await Promise.all([connection.list(), connection.discover()])
+      if (epoch !== version) return
+      setLibrary(list)
+      setData(discovery)
+      const item =
+        initial || latest
+          ? list.sessions.find((s) => !s.archived)
+          : list.sessions.find((s) => s.session === wanted)
+      initial = false
+      if (wanted && !item) {
+        clearChat()
+        setText("")
+        setFiles([])
+        setGroup("")
+        setWorkerId("")
+        setError("This session is no longer available.")
+      }
+      select(item)
+      if (!item) {
+        if (route()?.choice !== draftChoice) {
+          setProfile("")
+          setError("The provider changed. Select a provider to confirm the destination.")
+        }
+        setReady(true)
+        setStatus("")
+        return
+      }
+      const stream = connection.stream(item, reset, (e) => receive(e, epoch))
+      reset = false
+      await stream
+    } catch {
+      if (epoch !== version) return
+      clearChat()
+      setLibrary(empty())
+      setData(undefined)
+    }
+    if (epoch === version) {
+      pause()
+      retry = window.setTimeout(() => void reload(wanted), 1000)
+    }
+  }
+  function open(item?: Session, workspace = "", worker = "", selector?: string) {
+    if (sending() || !discardDraft()) return
+    initial = false
+    batch(() => {
+      setError("")
+      setText("")
+      setFiles([])
+      clearChat()
+      setGroup(workspace)
+      setId(item?.session || "")
+      if (!item) {
+        const source = spaces().find((w) => w.id === workspace)?.worker || worker || workerId()
+        choose(source, selector ?? (source === workerId() && model() ? profile() : undefined))
+      }
+      void reload(item?.session || "")
+    })
+  }
+  function discardDraft() {
+    return !(files().length || text()) || confirm("Discard your unsent message and attachments?")
+  }
+  function switchSegment(next: string) {
+    if (sending() || !discardDraft()) return
+    setText("")
+    setFiles([])
+    setSegment(next)
+    setLibrary(empty())
+    setData(undefined)
+    setWorkerId("")
+    setProfile("")
+    open()
+  }
+  async function change(change: Change) {
+    if (!ready()) throw Error("Reconnect first.")
+    const epoch = version
+    const result = await connection.change(change)
+    if (epoch !== version) return
+    const list = await connection.list()
+    if (epoch !== version) return
+    setLibrary(list)
+    if (id()) setGroup(session()?.workspace || "")
+    else if (!spaces().some((w) => w.id === group())) setGroup("")
+    return result.id
+  }
+  async function edit(item: Session, changes: Partial<Session>) {
+    await change(updateView(item, changes))
+  }
+  async function send() {
+    const routeValue = route()
+    if (!sendable() || !routeValue) return
+    const epoch = version
+    const message = content(),
+      image = files().find((f) => f.image)?.image
+    let selected = id()
+    setError("")
+    setSending(true)
+    try {
+      if (!selected) {
+        selected = await connection.open(routeValue)
+        if (epoch !== version) return
+        setId(selected)
+        if (group())
+          await connection.change({
+            op: "edit",
+            session: selected,
+            pinned: false,
+            archived: false,
+            workspace: group(),
+          })
+      }
+      if (epoch !== version) return
+      await connection.send(selected, message, routeValue.choice, image)
+      if (epoch !== version) return
+      setText("")
+      setFiles([])
+    } catch (e) {
+      if (epoch === version) setError((e as Error).message + " Check session history before resending.")
+    } finally {
+      if (epoch === version) {
+        setSending(false)
+        void reload(selected)
+      }
+    }
+  }
+  async function action(approve?: boolean) {
+    if (!ready() || busy() || (approve !== undefined && !review())) return
+    const epoch = version
+    setBusy(true)
+    clearReview()
+    setError("")
+    try {
+      await connection.action(id(), approve)
+    } catch {
+      if (epoch === version) setError("Action unavailable or changed. Refresh to check its outcome.")
+    } finally {
+      if (epoch === version) setBusy(false)
+    }
+  }
+  createEffect(() => {
+    const key = section(),
+      source = workerId()
+    setReport("")
+    if (!ready() || !key || !id()) return
+    let stopped = false,
+      timer: number
+    async function poll() {
+      try {
+        const result = await connection.inspect(source, key)
+        if (!stopped) {
+          setReport(result)
+          timer = window.setTimeout(poll, 4000)
+        }
+      } catch {
+        if (!stopped) setReport("Section unavailable.")
+      }
+    }
+    void poll()
+    onCleanup(() => {
+      stopped = true
+      clearTimeout(timer)
+    })
+  })
+  onMount(() => {
+    const listener = new AbortController()
+    const options = { signal: listener.signal }
+    const resume = () => void reload()
+    window.addEventListener("offline", pause, options)
+    window.addEventListener("online", resume, options)
+    window.addEventListener(
+      "pagehide",
+      () => {
+        pause()
+        clearChat()
+        setLibrary(empty())
+        setData(undefined)
+        setFiles([])
+        setText("")
+      },
+      options,
+    )
+    window.addEventListener(
+      "pageshow",
+      (e) => {
+        if (e.persisted) resume()
+      },
+      options,
+    )
+    document.addEventListener("visibilitychange", () => (visible() ? resume() : pause()), options)
+    onCleanup(() => {
+      disposed = true
+      listener.abort()
+      pause()
+    })
+    resume()
+  })
+  return {
+    account,
+    segment,
+    switchSegment,
+    spaces,
+    sessions,
+    session,
+    workers,
+    worker,
+    model,
+    route,
+    data,
+    group,
+    id,
+    profile,
+    target,
+    history,
+    active,
+    ready,
+    sending,
+    busy,
+    status,
+    error,
+    setError,
+    review,
+    clearReview,
+    lines,
+    section,
+    setSection,
+    report,
+    text,
+    setText,
+    files,
+    setFiles,
+    size,
+    images,
+    blocked,
+    sendable,
+    change,
+    edit,
+    send,
+    action,
+    open,
+    choose,
+    refresh: () => {
+      setError("")
+      void reload(id(), !id() && !text() && !files().length)
+    },
+    share: (actor: string, role: string) => connection.share(id(), actor, role),
+  }
+}

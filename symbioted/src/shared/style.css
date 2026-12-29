@@ -1,0 +1,62 @@
+:root { color-scheme: light; --ink: #11363c; --muted: #516669; --accent: #006b59; --line: #cedbd8 }
+* { box-sizing: border-box }
+[hidden] { display: none !important }
+body { margin: 0; background: #f3f6f5; color: var(--ink); font: 1rem/1.5 system-ui, sans-serif; overflow-wrap: anywhere }
+main, nav { margin: auto; width: min(94%, 48rem) }
+header { color: white; background: var(--ink) }
+nav, .row, .brand { display:flex; align-items:center; gap: .75rem }
+nav { padding: .75rem 0 }
+.brand { margin-right: auto; letter-spacing: -.04em; font-size: 1.3rem; gap: .25rem }
+nav button { color: white; border-color: #73918e; background: transparent }
+main { padding: 1.8rem 0 5rem }
+h1,h2 { margin: .5rem 0; line-height: 1.2; letter-spacing: -.035em }
+h1 { font-size: clamp(1.55rem, 4vw, 2rem) }
+h2 { font-size: 1.35rem }
+p { color: var(--muted); margin: .6rem 0 }
+p:empty, pre:empty { display:none }
+.card, article { padding: clamp(1rem, 3vw, 1.5rem); margin: 1rem 0; background: white; border: 1px solid #dae4e2; border-radius: 1rem }
+#signin { max-width: 26rem; margin: 6vh auto; padding: clamp(1.25rem,4vw,2.25rem); box-shadow: 0 14px 40px #1534340c }
+#signin p { margin: .8rem 0 1.7rem }
+small { font-weight: 720; text-transform: uppercase; font-size: .75rem; letter-spacing: .105em; color: var(--accent) }
+label { display:block; font-size: .9rem; font-weight:620; margin: 1rem 0; min-width:0 }
+label span, #count, #sample { font-size:.84rem; font-weight: 450; color:var(--muted) }
+label span { display:block }
+input, button, select { font: inherit; font-size:1rem; padding: .65rem .85rem; min-height: 44px; border:1px solid #b6c9c5; border-radius:.6rem; color: inherit; background:white }
+input, select { font-weight:450; margin-top:.32rem; width:100% }
+button, summary { font-weight:650; cursor:pointer }
+form button, #approve { width:100% }
+button:hover { border-color:#168b73; box-shadow:0 2px 5px #11363c16 }
+.primary { background: var(--accent); color:white; border-color: transparent }
+:disabled { opacity:.55; cursor:default }
+:focus-visible { outline: 3px solid #248caa; outline-offset:3px }
+.spread { justify-content: space-between }
+#filters { display: grid; grid-template-columns: 1fr 2fr; gap: .8rem }
+#filters label { margin-bottom:.15rem }
+#session { margin-top:1rem }
+.target { border-top:4px solid #238571 }
+dl { display:grid; grid-template-columns: auto 1fr; gap:.32rem 1rem; margin: .9rem 0 0; font-size:.94rem }
+dt { color:var(--muted) }
+dd { margin:0 }
+#review { background:#fffbf0; border-color:#d4a451 }
+#review small, #expiry { color:#895110 }
+#review details { margin:1rem 0 }
+#cancel { color:#9c3b31 }
+.choices button { flex:1 }
+#allow { flex:2 }
+summary { padding:.6rem 0; min-height:44px }
+details.card { padding-block:.6rem }
+article { margin:.48rem 0; padding:1rem 1.25rem; border-radius:.75rem }
+article[data-kind="Request"] { background:#e1f1ec; border-color:#c8e2da }
+pre { overflow-wrap:anywhere; white-space:pre-wrap; unicode-bidi:isolate; font: .86rem/1.55 ui-monospace, monospace; margin: .5rem 0 0 }
+#detail, #report, #args { background:#16353a; color:#f3f8f7; border-radius:.6rem; padding:1rem; margin:.8rem 0 }
+article[data-kind="Assistant"] pre, article[data-kind="Request"] pre { font:inherit }
+#pairing { margin-top:2rem }
+@media (max-width: 32rem) {
+  main, nav { width:92% }
+  main { padding-top:1rem }
+  #filters { display:block }
+  .brand { font-size:1.1rem }
+  nav { font-size:.87rem; gap:.45rem }
+  nav button { font-size:.9rem; padding-inline:.6rem; flex-shrink:0 }
+  #signin { margin: 3vh auto }
+}

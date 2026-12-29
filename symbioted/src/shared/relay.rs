@@ -1,0 +1,264 @@
+//! Private pilot. The coordinator authenticates the outer links and assigns
+//! each device a stream on its gateway connection. Only customer endpoints
+//! terminate inner mTLS. No routing decision grants application access.
+use super::*;
+use serde::Deserialize;
+use std::{net::SocketAddrV4, sync::Arc};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
+use tokio_rustls::{
+    TlsConnector,
+    client::TlsStream,
+    rustls::{ClientConfig, RootCertStore, pki_types::ServerName, version::TLS13},
+};
+#[cfg(feature = "gateway")]
+mod agent;
+#[cfg(feature = "gateway")]
+mod coordinator;
+#[cfg(feature = "gateway")]
+mod mux;
+#[cfg(feature = "gateway")]
+mod registry;
+#[cfg(all(test, feature = "gateway"))]
+mod tests;
+#[cfg(feature = "gateway")]
+pub(super) use agent::{Incoming, listen};
+
+const COORDINATOR: &str = "relay.symbiote.invalid";
+const DEVICE: &str = "device.symbiote.invalid";
+const SETUP: Duration = Duration::from_secs(5);
+const DISCOVER: u8 = 1;
+// Operations 2, 3 and 6 used one gateway socket per device. Never fall
+// back silently to an earlier transport on a failed assignment.
+const DIAL: u8 = 7;
+const MEMBER_DIAL: u8 = 9;
+#[cfg(feature = "gateway")]
+const HOST: u8 = 8;
+const READY: u8 = 5;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Route {
+    address: SocketAddrV4,
+    relay: String,
+    agent: String,
+    #[serde(default)]
+    member_grant: bool,
+    #[serde(default = "Cadence::relay_default")]
+    presence_seconds: Cadence,
+}
+
+fn private_address(address: SocketAddrV4) -> Result<()> {
+    let ip = *address.ip();
+    ensure!(
+        address.port() != 0 && (ip.is_loopback() || ip.is_private() || tailnet(ip).is_ok()),
+        "expected private relay IPv4 address and port"
+    );
+    Ok(())
+}
+
+type Outer = TlsStream<TcpStream>;
+type Tunnel = TlsStream<Outer>;
+
+struct Destination {
+    connector: TlsConnector,
+    pin: String,
+    name: &'static str,
+}
+
+impl Destination {
+    fn load(dir: &Path, file: &str, pin: String, name: &'static str) -> Result<Self> {
+        let server = cert(&dir.join(file))?;
+        ensure!(digest(&server) == pin, "relay route fingerprint mismatch");
+        let mut roots = RootCertStore::empty();
+        roots.add(server)?;
+        let mut cfg = ClientConfig::builder_with_provider(crypto())
+            .with_protocol_versions(&[&TLS13])?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![cert(&dir.join("identity.pem"))?], key(dir)?)?;
+        cfg.alpn_protocols = vec![name.as_bytes().to_vec()];
+        cfg.resumption = tokio_rustls::rustls::client::Resumption::disabled();
+        Ok(Self {
+            connector: TlsConnector::from(Arc::new(cfg)),
+            pin,
+            name,
+        })
+    }
+
+    async fn connect<S: AsyncRead + AsyncWrite + Unpin>(&self, io: S) -> Result<TlsStream<S>> {
+        let stream = self
+            .connector
+            .connect(ServerName::try_from(self.name)?, io)
+            .await?;
+        let tls = stream.get_ref().1;
+        ensure!(
+            tls.alpn_protocol() == Some(self.name.as_bytes())
+                && tls
+                    .peer_certificates()
+                    .and_then(|v| v.first())
+                    .is_some_and(|c| digest(c) == self.pin),
+            "unexpected relay peer"
+        );
+        Ok(stream)
+    }
+}
+
+#[cfg(any(feature = "remote-worker", feature = "remote-provider"))]
+pub(super) fn options<'a>(args: &'a [&'a str]) -> Result<(&'a [&'a str], Option<Link>)> {
+    match args {
+        [rest @ .., "--relay", path] => Ok((rest, Some(Link::load(path, false)?))),
+        ["--relay"] => bail!("missing relay directory"),
+        _ => Ok((args, None)),
+    }
+}
+
+pub(super) struct Link {
+    pub(super) presence_seconds: Cadence,
+    #[cfg(feature = "remote-worker")]
+    pub(super) dir: PathBuf,
+    address: SocketAddrV4,
+    grant_file: Option<PathBuf>,
+    relay: Destination,
+    agent: Option<Destination>,
+}
+
+impl Link {
+    pub(super) fn load(dir: &str, hosting: bool) -> Result<Self> {
+        let dir = private_dir(Path::new(dir))?;
+        let route: Route =
+            serde_json::from_slice(&read(&dir.join("link.json"))?).context("invalid link.json")?;
+        private_address(route.address)?;
+        ensure!(
+            !hosting || !route.member_grant,
+            "grants require an initiating link"
+        );
+        let own = digest(cert(&dir.join("identity.pem"))?);
+        ensure!(
+            route.relay != own && route.relay != route.agent && hosting == (route.agent == own),
+            "wrong relay route or identity"
+        );
+        let relay = Destination::load(&dir, "relay.pem", route.relay, COORDINATOR)?;
+        let agent = if hosting {
+            None
+        } else {
+            Some(Destination::load(&dir, "agent.pem", route.agent, DEVICE)?)
+        };
+        Ok(Self {
+            grant_file: route.member_grant.then(|| dir.join("member.grant")),
+            presence_seconds: route.presence_seconds,
+            #[cfg(feature = "remote-worker")]
+            dir,
+            address: route.address,
+            relay,
+            agent,
+        })
+    }
+
+    async fn open(&self, operation: &[u8]) -> Result<Outer> {
+        let stream = TcpStream::connect(self.address).await?;
+        stream.set_nodelay(true)?;
+        let mut outer = self.relay.connect(stream).await?;
+        outer.write_all(operation).await?;
+        outer.flush().await?;
+        Ok(outer)
+    }
+
+    async fn discover(&self) -> Result<()> {
+        let agent = self.agent.as_ref().context("expected a device link")?;
+        let mut outer = self.open(&[DISCOVER]).await?;
+        let mut assigned = [0; 64];
+        outer.read_exact(&mut assigned).await?;
+        ensure!(assigned == agent.pin.as_bytes(), "unapproved relay route");
+        let online = match outer.read_u8().await? {
+            0 => false,
+            1 => true,
+            _ => bail!("invalid presence"),
+        };
+        println!("{}", serde_json::json!({"agent":agent.pin,"online":online}));
+        Ok(())
+    }
+
+    pub(super) async fn dial(&self) -> Result<Tunnel> {
+        let agent = self.agent.as_ref().context("expected a device link")?;
+        // Read a fresh one-use credential for each initiated stream. Never
+        // retry an expired, refused or missing grant as a shared connection.
+        let mut outer = if let Some(path) = &self.grant_file {
+            let token = read_bounded(path, 64)?;
+            ensure!(
+                token.len() == 64 && token.iter().all(u8::is_ascii_hexdigit),
+                "invalid member grant"
+            );
+            let mut op = [MEMBER_DIAL; 65];
+            op[1..].copy_from_slice(&token);
+            self.open(&op).await?
+        } else {
+            self.open(&[DIAL]).await?
+        };
+        ensure!(outer.read_u8().await? == READY, "agent unavailable");
+        agent.connect(outer).await
+    }
+}
+
+// Terminal HTTPS (including the original hostname and credentials) passes
+// through a private local socket. No TCP proxy or destination argument.
+#[cfg(feature = "gateway")]
+async fn terminal(dir: &Path, link: Link) -> Result<()> {
+    use std::os::unix::fs::FileTypeExt;
+    use tokio::{net::UnixListener, sync::Semaphore};
+    let _lock = lock(dir)?;
+    let path = dir.join("client.sock");
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        ensure!(meta.file_type().is_socket(), "expected socket");
+        fs::remove_file(&path)?;
+    }
+    let listener = UnixListener::bind(path)?;
+    let link = Arc::new(link);
+    let slots = Arc::new(Semaphore::new(16));
+    loop {
+        let (mut client, _) = listener.accept().await?;
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
+            continue;
+        };
+        let link = link.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            if let Ok(Ok(mut remote)) = timeout(SETUP, link.dial()).await {
+                let _ = timeout(
+                    Duration::from_secs(100),
+                    tokio::io::copy_bidirectional(&mut client, &mut remote),
+                )
+                .await;
+            }
+        });
+    }
+}
+
+pub(super) fn cli(dir: &Path, cmd: &str, rest: &[&str]) -> Result<()> {
+    match (cmd, rest) {
+        ("relay-identity", []) => identity(dir, DEVICE),
+        ("relay-discover", []) => {
+            let link = Link::load(dir.to_str().context("invalid path")?, false)?;
+            runtime()?.block_on(async { timeout(SETUP, link.discover()).await? })
+        }
+        #[cfg(feature = "gateway")]
+        ("relay-client", []) => {
+            let link = Link::load(dir.to_str().context("invalid path")?, false)?;
+            runtime()?.block_on(terminal(dir, link))
+        }
+        #[cfg(feature = "gateway")]
+        ("relay-init", []) => identity(dir, COORDINATOR),
+        #[cfg(feature = "gateway")]
+        ("relay-serve", [address]) => {
+            let address = address.parse()?;
+            private_address(address)?;
+            runtime()?.block_on(coordinator::serve(dir, address))
+        }
+        #[cfg(feature = "gateway")]
+        _ => registry::admin(dir, cmd, rest),
+        #[cfg(not(feature = "gateway"))]
+        _ => bail!("unknown or disabled relay command (see docs/relay.md)"),
+    }
+}

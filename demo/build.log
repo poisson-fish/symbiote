@@ -1,0 +1,10 @@
+   Compiling inventory v0.1.0
+    Finished test profile in 0.83s
+     Running unittests src/lib.rs
+running 4 tests
+test cart::empty_cart ... ok
+test cart::add_item ... ok
+test cart::reject_negative_quantity ... FAILED
+assertion failed at src/cart.rs:42: expected Err(NegativeQuantity), got Ok(())
+test cart::remove_item ... ok
+test result: FAILED. 3 passed; 1 failed

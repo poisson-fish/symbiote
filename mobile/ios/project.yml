@@ -1,0 +1,30 @@
+name: Symbiote
+targets:
+  Symbiote:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources: [Symbiote.swift]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.symbiote.mobile
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: "$(SRCROOT)/../bridge.h"
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        ARCHS: arm64
+        OTHER_LDFLAGS: "$(inherited) $(DERIVED_FILE_DIR)/libsymbiote_mobile.a -liconv -framework Security"
+    preBuildScripts:
+      - name: Build Rust client
+        basedOnDependencyAnalysis: false
+        script: |
+          set -eu
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cd "$SRCROOT/../.."
+          rust_target=aarch64-apple-ios
+          if [ "$PLATFORM_NAME" = iphonesimulator ]; then rust_target=aarch64-apple-ios-sim; fi
+          cargo build --release --locked -p symbiote-mobile --target "$rust_target"
+          cp "target/$rust_target/release/libsymbiote_mobile.a" "$DERIVED_FILE_DIR/"

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0d0d12">
+<title>Symbiote · Shared gateway</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/signin.js"></script>
+</head>
+<body>
+<header><nav>
+  <strong class="brand"><img width="38" height="38" src="/mark.png" alt="">Symbiote</strong>
+  <span id="actor"></span><button hidden id="signout">Sign out</button>
+</nav></header>
+<main>
+  <p id="status" role="status"></p>
+  <form hidden id="signin" class="card">
+    <small>Private gateway</small>
+    <h1>Sign in to Symbiote</h1>
+    <p>Start a session or pair a terminal with your passkey.</p>
+    <label>Account<input name="user" required autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+    <label>Invitation <span>Only for registration or recovery</span>
+    <input name="invite" type="password" autocomplete="off"></label>
+    <button class="primary">Continue with a passkey</button>
+  </form>
+  <div id="signed" hidden>
+    <div id="chat"></div>
+    <details id="pairing" class="card">
+      <summary>Pair a terminal</summary>
+      <form id="pair">
+        <label>Code from your terminal<input name="code" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+        <button>Review access</button>
+      </form>
+      <p id="pairStatus" role="status"></p>
+      <button hidden class="primary" id="approve">Allow this terminal</button>
+    </details>
+  </div>
+</main>
+</body>
+</html>

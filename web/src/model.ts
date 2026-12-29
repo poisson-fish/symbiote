@@ -1,0 +1,215 @@
+export interface Account {
+  actor: string
+  segments: string[]
+  csrf: string
+}
+export interface Model {
+  selector: string
+  provider: string
+  model: string
+  origin: string
+  destination: string
+  outbound: string
+  features: string[]
+  context_tokens: number
+  billing_owner: string
+}
+export interface Worker {
+  worker: string
+  online: boolean
+  models: Model[]
+  image?: boolean
+  sections: string[]
+  tools: string[]
+}
+export interface Discovery {
+  agent_host: { id: string; origin: string }
+  workers: Worker[]
+  providers: { provider: string; choices: Record<string, string> }[]
+}
+export interface Session {
+  session: string
+  worker: string
+  profile: string
+  active: boolean
+  writable: boolean
+  manage: boolean
+  title?: string
+  preview?: string
+  pinned?: boolean
+  archived?: boolean
+  workspace?: string
+}
+export interface Workspace {
+  id: string
+  label: string
+  worker: string
+}
+export interface Library {
+  sessions: Session[]
+  workspaces: Workspace[]
+}
+export type Change =
+  | { op: "create"; worker: string; label: string }
+  | { op: "rename"; id: string; label: string }
+  | { op: "remove"; id: string }
+  | { op: "edit"; session: string; title?: string; pinned: boolean; archived: boolean; workspace?: string }
+export interface Usage {
+  reported_input_tokens?: number
+  reported_output_tokens?: number
+  estimated_input_tokens: number
+  estimated_output_tokens: number
+  cached_input_tokens?: number
+  model_calls: number
+  elapsed_ms: number
+  tool_bytes: number
+}
+export type Line = {
+  sequence: number
+  usage?: Usage
+  label: "Request" | "Assistant" | "Tool" | "Action" | "Result" | "Notice" | "Run"
+  text: string
+}
+export type Review = {
+  tool: string
+  call: string
+  expires: number
+  revision: string
+  policy: string
+  detail: string
+  limits: string
+  arguments: string
+}
+export type Frame = Partial<Line> & {
+  ready?: boolean
+  active?: boolean
+  clearReview?: boolean
+  clearReport?: boolean
+  refresh?: boolean
+  target?: string
+  history?: boolean
+}
+export interface Route {
+  agent: string
+  worker: string
+  profile: string
+  choice: string
+}
+export interface Connection {
+  discover(): Promise<Discovery>
+  list(): Promise<Library>
+  change(change: Change): Promise<{ id?: string }>
+  share(session: string, actor: string, role: string): Promise<void>
+  open(route: Route): Promise<string>
+  send(session: string, text: string, choice: string, image?: Blob): Promise<void>
+  stream(session: Session, reset: boolean, receive: (frame: Frame) => void): Promise<void>
+  inspect(worker: string, section: string): Promise<string>
+  review(session: string): Promise<Review>
+  action(session: string, approve?: boolean): Promise<void>
+}
+export type Connect = (segment: string, signal: AbortSignal) => Connection
+export const titleOf = (item: Session) =>
+  item.title ||
+  item.preview?.replace(/[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "") ||
+  "Session " + item.session.slice(0, 8)
+export const canSeeImages = (worker?: Worker, model?: Model) =>
+  !!(
+    worker?.image &&
+    model?.selector.includes("/") &&
+    model.outbound === "workspace" &&
+    model.features.includes("images")
+  )
+export function routeFor(data?: Discovery, worker?: Worker, model?: Model): Route | undefined {
+  if (!data || !worker?.online || !model || !worker.models.includes(model)) return
+  const choice = data.providers.find(
+    (p) => p.provider === model.provider && Object.hasOwn(p.choices, model.selector),
+  )?.choices[model.selector]
+  if (choice) return { agent: data.agent_host.id, worker: worker.worker, profile: model.selector, choice }
+}
+export function updateView(item: Session, changes: Partial<Session>): Change {
+  const { session, title, pinned, archived, workspace } = { ...item, ...changes }
+  return { op: "edit", session, title, pinned: !!pinned, archived: !!archived, workspace }
+}
+export function append(lines: Line[], next: Line): Line[] {
+  const last = lines.at(-1)
+  if (next.label === "Assistant" && last?.label === "Assistant") {
+    return [...lines.slice(0, -1), { ...last, text: last.text + next.text }]
+  }
+  return [...lines.slice(-199), next]
+}
+// Some providers explicitly include a thinking block in their public text.
+// Treat it as inert message content, never as a tool or approval event.
+export function splitAnswer(text: string) {
+  if (!text.startsWith("<think>")) return { answer: text }
+  const end = text.indexOf("</think>", 7)
+  return end < 0
+    ? { note: text.slice(7), answer: "" }
+    : { note: text.slice(7, end), answer: text.slice(end + 8).trimStart() }
+}
+
+export interface Attachment {
+  name: string
+  text?: string
+  image?: Blob
+}
+export const bytes = (text: string) => new TextEncoder().encode(text).length
+export const limit = 4096
+export function prompt(text: string, files: Attachment[]) {
+  return (
+    text.trim() +
+    files.map((f) => (f.image ? "" : "\n\nAttached file " + JSON.stringify(f.name) + "\n" + f.text)).join("")
+  )
+}
+
+// Re-encode on a fresh opaque canvas so no source metadata or hidden pixels
+// are sent. Only the static PNG representation shown in the preview is sent.
+async function png(file: File) {
+  if (file.size > 8 * 1024 * 1024) throw Error("Choose an image under 8 MiB.")
+  const bitmap = await createImageBitmap(file)
+  try {
+    const { width, height } = bitmap
+    const scale = Math.min(1, 4096 / width, 4096 / height, Math.sqrt(4194304 / (width * height)))
+    const canvas = document.createElement("canvas")
+    canvas.width = Math.max(1, Math.floor(width * scale))
+    canvas.height = Math.max(1, Math.floor(height * scale))
+    const ctx = canvas.getContext("2d")!
+    ctx.fillStyle = "#fff"
+    ctx.fillRect(0, 0, canvas.width, canvas.height)
+    ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+    const blob = await new Promise<Blob | null>((done) => canvas.toBlob(done, "image/png"))
+    if (!blob || blob.size > 2 * 1024 * 1024)
+      throw Error("The converted PNG exceeds 2 MiB. Choose a smaller image.")
+    return stripPng(await blob.arrayBuffer())
+  } finally {
+    bitmap.close()
+  }
+}
+
+export function stripPng(buffer: ArrayBuffer) {
+  const data = new DataView(buffer)
+  const parts = [buffer.slice(0, 8)]
+  for (let offset = 8; offset < buffer.byteLength;) {
+    const end = offset + 12 + data.getUint32(offset)
+    if (end > buffer.byteLength) throw Error("Invalid PNG")
+    const tag = String.fromCharCode(...new Uint8Array(buffer, offset + 4, 4))
+    if (["IHDR", "IDAT", "IEND"].includes(tag)) parts.push(buffer.slice(offset, end))
+    else if (tag[0] === tag[0].toUpperCase()) throw Error("Unsupported PNG format")
+    offset = end
+  }
+  return new Blob(parts, { type: "image/png" })
+}
+export async function attach(file: File, images: boolean): Promise<Attachment> {
+  const name = file.name.replace(/[\p{Cc}\p{Cf}]/gu, "")
+  if (/^image\/(png|jpeg|webp)$/.test(file.type)) {
+    if (!images) throw Error("Choose an image-enabled provider and worker with image access.")
+    return { name, image: await png(file) }
+  }
+  if (file.size > limit) throw Error("Text files and your prompt must fit in 4,096 bytes.")
+  try {
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(await file.arrayBuffer())
+    if (!text || /[\x00-\x08\x0b\x0e-\x1f]/.test(text) || file.type.startsWith("image/")) throw Error()
+    return { name, text }
+  } catch {
+    throw Error("Choose a UTF-8 text file, PNG, JPEG or WebP image.")
+  }
+}

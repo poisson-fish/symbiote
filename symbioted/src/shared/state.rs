@@ -1,0 +1,476 @@
+//! Local administration is deliberately absent from the network router.
+use super::*;
+use crate::protocol::SessionId;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Config {
+    pub ip: Ipv4Addr,
+    pub origin: String,
+    pub workers_port: u16,
+    #[serde(default)]
+    pub web: super::egress::Web,
+    #[serde(default)]
+    pub profiles: BTreeMap<String, Profile>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Profile {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub owner: Option<String>,
+    pub daily_runs: u32,
+}
+
+pub(super) fn open(dir: &Path) -> Result<Connection> {
+    let db = Connection::open_with_flags(
+        dir.join("shared.sqlite3"),
+        OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    db.busy_timeout(Duration::from_millis(500))?;
+    db.execute_batch("PRAGMA foreign_keys=ON;")?;
+    Ok(db)
+}
+pub(super) fn init(dir: &Path) -> Result<Connection> {
+    let mut db = open(dir)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(include_str!("../schema.sql"))?;
+    tx.execute_batch(include_str!("shared.sql"))?;
+    if !tx.column_exists(None, "scopes", "provider_binding")? {
+        // The original destination digest and prompt scope remain valid.
+        tx.execute("ALTER TABLE scopes ADD COLUMN provider_binding TEXT", [])?;
+    }
+    tx.commit()?;
+    Ok(db)
+}
+
+pub(super) fn token() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+fn registered_uid(db: &Connection, account: &str) -> Result<String> {
+    db.query_row(
+        "SELECT uid FROM accounts WHERE name=? AND passkey IS NOT NULL",
+        [account],
+        |r| r.get(0),
+    )
+    .context("expected a registered account")
+}
+
+// Run inside the same immediate transaction as enrollment or rotation. A new
+// certificate around an already approved key is not a separate role or key.
+fn checked_identity(
+    db: &Connection,
+    dir: &Path,
+    pem: &str,
+    pin: &str,
+    is_provider: bool,
+) -> Result<CertificateDer<'static>> {
+    let der = cert(Path::new(pem))?;
+    ensure!(digest(&der) == pin, "fingerprint mismatch");
+    ensure!(
+        provider::is_provider_identity(&der)? == is_provider,
+        "wrong identity role"
+    );
+    let host = dir.join("identity.pem");
+    if host.try_exists()? {
+        let agent = cert(&host)?;
+        ensure!(
+            webpki::EndEntityCert::try_from(&agent)?.subject_public_key_info()
+                != webpki::EndEntityCert::try_from(&der)?.subject_public_key_info(),
+            "agent identity cannot be enrolled as a peer"
+        );
+    }
+    check_peer_keys(db, &der)?;
+    Ok(der)
+}
+
+pub(super) fn check_peer_keys(db: &Connection, der: &CertificateDer<'_>) -> Result<()> {
+    let key = webpki::EndEntityCert::try_from(der)?.subject_public_key_info();
+    let mut all = db.prepare("SELECT cert FROM workers UNION ALL SELECT cert FROM providers")?;
+    for row in all.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+        let other = CertificateDer::from(row?);
+        ensure!(
+            webpki::EndEntityCert::try_from(&other)?.subject_public_key_info() != key,
+            "key already enrolled"
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn admin(dir: &Path, cmd: &str, rest: &[&str]) -> Result<()> {
+    let mut db = init(dir)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let secret = token();
+    let expiry = now() as i64 + 600_000;
+    let mut print_secret = false;
+    match (cmd, rest) {
+        ("bootstrap" | "invite" | "recover", [account]) => {
+            name(account)?;
+            let count: i64 = tx.query_row("SELECT count(*) FROM accounts", [], |r| r.get(0))?;
+            ensure!(
+                (count == 0) == (cmd == "bootstrap"),
+                "bootstrap the first owner exactly once"
+            );
+            if cmd == "recover" {
+                tx.execute("DELETE FROM clients WHERE actor=?", [account])?;
+                tx.execute(
+                    "DELETE FROM provider_grants WHERE uid=(SELECT uid FROM accounts WHERE name=?)",
+                    [account],
+                )?;
+                let changed=tx.execute(
+                    "UPDATE accounts SET passkey=NULL,credential=NULL,uid=?,invite=?,expiry=? WHERE name=?",
+                    params![Uuid::new_v4().to_string(), digest(&secret), expiry, account])?;
+                ensure!(changed == 1, "unknown account");
+            } else {
+                tx.execute(
+                    "INSERT INTO accounts(name,uid,owner,invite,expiry) VALUES(?,?,?,?,?)",
+                    params![
+                        account,
+                        Uuid::new_v4().to_string(),
+                        cmd == "bootstrap",
+                        digest(&secret),
+                        expiry
+                    ],
+                )?;
+            }
+            print_secret = true;
+        }
+        ("account-id", [account]) => {
+            println!("{}", registered_uid(&tx, account)?);
+        }
+        ("grant-provider" | "revoke-provider", [provider, account]) => {
+            let uid = registered_uid(&tx, account)?;
+            let sql = if cmd == "grant-provider" {
+                "INSERT OR IGNORE INTO provider_grants(provider,uid) VALUES(?,?)"
+            } else {
+                "DELETE FROM provider_grants WHERE provider=? AND uid=?"
+            };
+            tx.execute(sql, params![provider, uid])?;
+        }
+        ("clients", []) => {
+            let mut q = tx.prepare(
+                "SELECT id,actor,label,coalesce(segment,'browser') FROM clients WHERE expires>?",
+            )?;
+            let mut rows = q.query([now() as i64])?;
+            while let Some(r) = rows.next()? {
+                println!(
+                    "{} {} {} {}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?
+                );
+            }
+        }
+        ("revoke-client", [id]) => ensure!(
+            tx.execute("DELETE FROM clients WHERE id=?", [id])? == 1,
+            "unknown client"
+        ),
+        ("grant" | "revoke", [actor, segment, worker, permissions]) => {
+            name(segment)?;
+            name(worker)?;
+            for p in permissions.split(',') {
+                ensure!(
+                    matches!(
+                        p,
+                        "member"
+                            | "manage"
+                            | "web_search"
+                            | "fetch_page"
+                            | "browser"
+                            | "transfer"
+                            | "desktop"
+                            | "image"
+                            | "phone-file"
+                            | "terminal"
+                            | "discover"
+                            | "read"
+                            | "patch"
+                            | "test"
+                            | "approve"
+                            | "history"
+                            | "output"
+                    ) || p
+                        .strip_prefix("inspect-")
+                        .is_some_and(|s| s.parse::<crate::metadata::Section>().is_ok())
+                        || p.strip_prefix("model-").is_some_and(|s| {
+                            s.split_once('/').map_or_else(
+                                || name(s).is_ok(),
+                                |(device, profile)| name(device).is_ok() && name(profile).is_ok(),
+                            )
+                        }),
+                    "invalid permission"
+                );
+                let sql = if cmd == "grant" {
+                    "INSERT OR IGNORE INTO grants VALUES(?,?,?,?)"
+                } else {
+                    "DELETE FROM grants WHERE actor=? AND segment=? AND worker=? AND permission=?"
+                };
+                tx.execute(sql, params![actor, segment, worker, p])?;
+            }
+        }
+        ("enroll-provider" | "rotate-provider", [provider, pem, pin]) => {
+            name(provider)?;
+            let der = checked_identity(&tx, dir, pem, pin, true)?;
+            if cmd == "rotate-provider" {
+                let changed = tx.execute(
+                    "UPDATE providers SET fingerprint=?,cert=?,invite=?,expires=?,
+                     binding=lower(hex(randomblob(16))) WHERE name=?",
+                    params![pin, der.as_ref(), digest(&secret), expiry, provider],
+                )?;
+                ensure!(changed == 1, "unknown provider");
+            } else {
+                tx.execute(
+                    "INSERT INTO providers(name,fingerprint,cert,invite,expires) VALUES(?,?,?,?,?)",
+                    params![provider, pin, der.as_ref(), digest(&secret), expiry],
+                )?;
+            }
+            print_secret = true;
+        }
+        ("unpair-provider", [provider]) => {
+            ensure!(
+                tx.execute("DELETE FROM providers WHERE name=?", [provider])? == 1,
+                "unknown provider"
+            );
+        }
+        ("enroll" | "rotate", [worker, pem, pin]) => {
+            name(worker)?;
+            ensure!(!worker.starts_with("phone-"), "reserved phone identity");
+            let der = checked_identity(&tx, dir, pem, pin, false)?;
+            if cmd == "rotate" {
+                let changed = tx.execute(
+                    "UPDATE workers SET fingerprint=?,cert=?,invite=?,expires=?
+                     WHERE name=? AND fingerprint<>?",
+                    params![pin, der.as_ref(), digest(&secret), expiry, worker, pin],
+                )?;
+                ensure!(changed == 1, "expected existing worker and new key");
+            } else {
+                tx.execute(
+                    "INSERT INTO workers(name,fingerprint,cert,invite,expires) VALUES(?,?,?,?,?)",
+                    params![worker, pin, der.as_ref(), digest(&secret), expiry],
+                )?;
+            }
+            print_secret = true;
+        }
+        ("unpair", [worker]) => {
+            tx.execute("DELETE FROM workers WHERE name=?", [worker])?;
+            tx.execute("DELETE FROM grants WHERE worker=?", [worker])?;
+        }
+        ("outcomes", []) => {
+            let mut q =
+                tx.prepare("SELECT call,worker,status FROM calls ORDER BY time_ms DESC LIMIT 100")?;
+            let mut rows = q.query([])?;
+            while let Some(r) = rows.next()? {
+                println!(
+                    "{} {} {}",
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?
+                );
+            }
+        }
+        _ => bail!("unknown shared command or arguments (see docs/gateway.md)"),
+    }
+    tx.commit()?;
+    if print_secret {
+        println!("{secret}");
+    }
+    Ok(())
+}
+
+#[derive(Clone)]
+pub(super) struct Client {
+    pub id: String,
+    pub browser: bool,
+    pub actor: String,
+    pub segment: String,
+}
+impl Client {
+    // Stable across re-pairing, distinct even for equal account names on
+    // different hosts. Never expose the account UUID or the server key.
+    pub fn agent_id(&self, db: &Connection, pin: &str, origin: &str) -> Result<String> {
+        self.valid(db)?;
+        Ok(digest(serde_json::to_vec(&(
+            pin,
+            origin,
+            registered_uid(db, &self.actor)?,
+            &self.segment,
+        ))?))
+    }
+
+    pub fn from_token(db: &Connection, secret: &str) -> Result<Self> {
+        let sql = "SELECT id,actor,segment FROM clients WHERE digest=? AND expires>? AND segment IS NOT NULL";
+        Ok(
+            db.query_row(sql, params![digest(secret), now() as i64], |r| {
+                Ok(Self {
+                    browser: false,
+                    id: r.get(0)?,
+                    actor: r.get(1)?,
+                    segment: r.get(2)?,
+                })
+            })?,
+        )
+    }
+    pub fn valid(&self, db: &Connection) -> Result<()> {
+        db.query_row(
+            "SELECT 1 FROM clients WHERE id=? AND actor=? AND segment IS ? AND expires>?",
+            params![
+                self.id,
+                self.actor,
+                (!self.browser).then_some(&self.segment),
+                now() as i64
+            ],
+            |_| Ok(()),
+        )?;
+        Ok(())
+    }
+    pub fn rights(&self, db: &Connection, worker: &str) -> Result<Rights> {
+        self.valid(db)?;
+        rights(db, &self.actor, &self.segment, worker)
+    }
+}
+pub(super) type Rights = BTreeSet<String>;
+pub(super) fn rights(db: &Connection, actor: &str, segment: &str, worker: &str) -> Result<Rights> {
+    let mut q =
+        db.prepare("SELECT permission FROM grants WHERE actor=? AND segment=? AND worker=?")?;
+    let set = q
+        .query_map(params![actor, segment, worker], |r| r.get(0))?
+        .collect::<rusqlite::Result<Rights>>()?;
+    ensure!(
+        set.contains("member") && set.contains("discover"),
+        "unavailable"
+    );
+    Ok(set)
+}
+
+#[derive(Clone)]
+pub(super) struct Scope {
+    pub id: SessionId,
+    pub owner: String,
+    pub worker: String,
+    pub root: String,
+    pub profile: String,
+    pub provider_binding: Option<String>,
+    pub destination: String,
+    pub outputs: bool,
+}
+impl Scope {
+    pub fn load(db: &Connection, c: &Client, id: SessionId, write: bool) -> Result<Self> {
+        let scope = db.query_row(
+            "SELECT owner,worker,root,profile,destination,outputs,provider_binding
+             FROM scopes WHERE session=? AND segment=?",
+            params![id.to_string(), c.segment],
+            |r| {
+                Ok(Self {
+                    id,
+                    owner: r.get(0)?,
+                    worker: r.get(1)?,
+                    root: r.get(2)?,
+                    profile: r.get(3)?,
+                    destination: r.get(4)?,
+                    outputs: r.get(5)?,
+                    provider_binding: r.get(6)?,
+                })
+            },
+        )?;
+        if scope.owner != c.actor {
+            let role: Option<String> = db
+                .query_row(
+                    "SELECT role FROM shares WHERE session=? AND actor=?",
+                    params![id.to_string(), c.actor],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            ensure!(
+                matches!(role.as_deref(), Some("contribute")) || (!write && role.is_some()),
+                "private"
+            );
+        }
+        c.valid(db)?;
+        scope.sources(db, &c.actor, &c.segment)?;
+        Ok(scope)
+    }
+    pub fn sources(&self, db: &Connection, actor: &str, segment: &str) -> Result<Rights> {
+        let set = rights(db, actor, segment, &self.worker)?;
+        ensure!(
+            set.contains("read")
+                && set.contains("history")
+                && (!self.outputs || set.contains("output")),
+            "source unavailable"
+        );
+        db.query_row(
+            "SELECT 1 FROM workers WHERE name=? AND binding=? AND invite IS NULL",
+            params![self.worker, self.root],
+            |_| Ok(()),
+        )?;
+        Ok(set)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrading_direct_scopes_preserves_history_and_prompt_key_inputs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = &root.path().canonicalize()?;
+        let id = SessionId::random();
+        let db = open(dir)?;
+        db.execute_batch(include_str!("../schema.sql"))?;
+        db.execute_batch(
+            "CREATE TABLE scopes (
+                session TEXT PRIMARY KEY REFERENCES sessions(id), owner TEXT NOT NULL,
+                segment TEXT NOT NULL, worker TEXT NOT NULL, root TEXT NOT NULL,
+                profile TEXT NOT NULL, destination TEXT NOT NULL, outputs INTEGER NOT NULL DEFAULT 0
+             );",
+        )?;
+        db.execute("INSERT INTO sessions VALUES(?,'alpha')", [id.to_string()])?;
+        let digest = digest(b"[null,\"\"]");
+        db.execute(
+            "INSERT INTO scopes VALUES(?,'ari','lab','alpha','workspace','mock',?,1)",
+            params![id.to_string(), digest],
+        )?;
+        db.execute("INSERT INTO events VALUES(?,1,X'0123')", [id.to_string()])?;
+        drop(db);
+        init(dir)?;
+        let db = init(dir)?;
+        db.execute_batch(
+            "INSERT INTO accounts(name,uid,owner) VALUES('ari','uid',1);
+             INSERT INTO clients VALUES('cli','credential','ari','cli','lab',9223372036854775807);
+             INSERT INTO workers(name,fingerprint,cert,binding) VALUES('alpha','pin',X'00','workspace');",
+        )?;
+        let c = Client {
+            actor: "ari".into(),
+            id: "cli".into(),
+            segment: "lab".into(),
+            browser: false,
+        };
+        admin(
+            dir,
+            "grant",
+            &[
+                "ari",
+                "lab",
+                "alpha",
+                "member,discover,read,history,model-mock",
+            ],
+        )?;
+        assert!(Scope::load(&db, &c, id, false).is_err());
+        admin(dir, "grant", &["ari", "lab", "alpha", "output"])?;
+        let scope = Scope::load(&db, &c, id, true)?;
+        assert!(scope.outputs && scope.provider_binding.is_none());
+        assert_eq!(scope.root, "workspace");
+        assert_eq!(scope.profile, "mock");
+        assert_eq!(scope.destination, digest);
+        let payload: Vec<u8> = db.query_row(
+            "SELECT payload FROM events WHERE session=? AND seq=1",
+            [id.to_string()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(payload, [1, 35]);
+        Ok(())
+    }
+}

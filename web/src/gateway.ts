@@ -1,0 +1,144 @@
+import type { Account, Connect, Frame, Review, Route } from "./model"
+
+interface Wasm {
+  reserve(len: number): number
+  process(): number
+  output(): number
+  memory: WebAssembly.Memory
+}
+type Command = { command: string; revision?: string }
+async function loadClient() {
+  const { instance } = await WebAssembly.instantiateStreaming(fetch("/client.wasm"))
+  const wasm = instance.exports as unknown as Wasm
+  const encoder = new TextEncoder(),
+    decoder = new TextDecoder()
+  return <T>(input: object): T => {
+    const data = encoder.encode(JSON.stringify(input))
+    const ptr = wasm.reserve(data.length)
+    if (!ptr) throw Error("Request too large")
+    new Uint8Array(wasm.memory.buffer, ptr, data.length).set(data)
+    const length = wasm.process()
+    const result = JSON.parse(decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.output(), length)))
+    if (result.error) throw Error("Invalid or stale response")
+    return result
+  }
+}
+export const wire = (body: object) => JSON.stringify({ version: 1, body }) + "\n"
+export const query = (route: Route) => new URLSearchParams({ ...route }).toString()
+
+export async function gateway(account: Account, expired: () => void): Promise<Connect> {
+  const client = await loadClient()
+  let currentId = ""
+  return (segment, signal) => {
+    const check = () => {
+      signal.throwIfAborted()
+      if (document.hidden || !navigator.onLine) throw Error("Disconnected")
+    }
+    const after = client<{ after: number }>({ op: "disconnect" }).after
+    async function api(path: string, body?: BodyInit, extra?: Record<string, string>) {
+      check()
+      const headers = new Headers({ "X-Symbiote-CSRF": account.csrf, "X-Symbiote-Segment": segment, ...extra })
+      if (body && !headers.has("Content-Type")) headers.set("Content-Type", "application/json")
+      const response = await fetch("/v1/" + path, {
+        headers,
+        method: body ? "POST" : "GET",
+        body,
+        redirect: "error",
+        cache: "no-store",
+        signal,
+      })
+      check()
+      if (response.status === 401) expired()
+      if (!response.ok) {
+        const reason = response.headers.get("x-symbiote-provider-status")
+        throw Error(
+          reason
+            ? "Provider " + reason.replaceAll("_", " ")
+            : "Gateway refused the request. Check access, availability and limits.",
+        )
+      }
+      return response
+    }
+    async function fresh(session: string) {
+      const data = await (await api("pending?session=" + session)).text()
+      check()
+      return { data, now: Date.now() }
+    }
+    return {
+      discover: async () => (await api("discover")).json(),
+      list: async () => (await api("sessions")).json(),
+      change: async (change) => (await api("organize", JSON.stringify(change))).json(),
+      share: async (session, actor, role) => {
+        await api("share", JSON.stringify({ session, actor, role }))
+      },
+      async open(route) {
+        const response = await api("command?" + query(route), wire({ op: "open", session: "new", after: 0 }))
+        const { version, body } = await response.json()
+        if (version !== 1 || body?.type !== "opened" || typeof body.session !== "string")
+          throw Error("Could not open session")
+        return body.session
+      },
+      async send(session, text, choice, image) {
+        const cmd = wire({ op: "submit", session, request: crypto.randomUUID(), text })
+        const response = image
+          ? await api("image", new Blob([cmd, image]), {
+              "Content-Type": "application/octet-stream",
+              "X-Symbiote-Destination": choice,
+            })
+          : await api("command", cmd)
+        const { version, body } = await response.json()
+        if (version !== 1 || !["ready", "duplicate"].includes(body?.type))
+          throw Error("Check the session before resending.")
+      },
+      async stream(item, reset, receive) {
+        const id = item.session
+        const resume = !reset && currentId === id
+        if (!resume) client({ op: "open", id })
+        currentId = id
+        const response = await api("events?session=" + id + "&after=" + (resume ? after : 0))
+        const target = response.headers.get("x-symbiote-target")
+        const prefix = [account.actor, segment, item.worker, ""].join(" / ")
+        if (!target?.startsWith(prefix)) throw Error("Session target changed")
+        receive({
+          target: target.slice(prefix.length),
+          history: response.headers.get("x-symbiote-history-only") === "1",
+        })
+        const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
+        let buffer = ""
+        try {
+          while (true) {
+            const timer = setTimeout(() => void reader.cancel(), 6500)
+            const chunk = await reader.read().finally(() => clearTimeout(timer))
+            check()
+            if (chunk.done) break
+            const lines = (buffer + chunk.value).split("\n")
+            buffer = lines.pop()!
+            if (buffer.length > 65536) throw Error("Oversize event")
+            for (const line of lines) {
+              if (line.startsWith("data:"))
+                receive(client<Frame>({ op: "event", data: line.slice(5).trim() + "\n" }))
+            }
+          }
+        } finally {
+          await reader.cancel().catch(() => {})
+        }
+      },
+      async inspect(worker, section) {
+        const input = { op: "inspect", worker, section }
+        const data = await (await api("command", client<Command>(input).command)).text()
+        check()
+        return client<{ text: string }>({ ...input, data }).text
+      },
+      async review(session) {
+        const proposal = await fresh(session)
+        return client<Review>({ op: "review", ...proposal })
+      },
+      async action(session, approve) {
+        const input =
+          approve === undefined ? { op: "cancel" } : { op: "decide", approve, ...(await fresh(session)) }
+        const { command, revision } = client<Command>(input)
+        await api("command", command, revision ? { "X-Symbiote-Revision": revision } : undefined)
+      },
+    }
+  }
+}

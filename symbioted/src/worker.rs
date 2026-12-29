@@ -1,0 +1,440 @@
+//! Every lookup starts at the owner's open directory. Never reopen a checked
+//! path by name from the process working directory.
+mod inspect;
+#[cfg(unix)]
+mod patch;
+#[cfg(target_os = "linux")]
+mod sandbox;
+#[cfg(all(unix, feature = "remote-worker"))]
+mod transfer;
+
+#[cfg(unix)]
+use crate::protocol::Permit;
+use crate::protocol::{Decision, Effect};
+use std::sync::Mutex;
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
+
+use crate::metadata::Access;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
+
+use anyhow::{Result, ensure};
+#[cfg(unix)]
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, statat};
+
+use crate::protocol::{MAX_PREVIEW, SourceLine, Tool, ToolRequest, ToolResult, Tools, WORKSPACE};
+
+const SCAN_BYTES: u64 = 8 * 1024 * 1024;
+const LIST_LIMIT: usize = 256;
+#[cfg(unix)]
+const OPEN_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::NONBLOCK)
+    .union(OFlags::NOCTTY);
+
+pub struct Worker {
+    root: File,
+    #[cfg(windows)]
+    _parents: Vec<File>,
+    #[cfg(unix)]
+    location: std::path::PathBuf,
+    output: Mutex<Option<(String, Instant, String)>>,
+    #[cfg(target_os = "linux")]
+    sandbox: std::sync::OnceLock<bool>,
+    access: Access,
+    started: Instant,
+    calls: AtomicU64,
+    denied: AtomicU64,
+    active: AtomicU64,
+}
+
+fn permitted(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains(['\\', ':'])
+        && !name.chars().any(char::is_control)
+        && !matches!(
+            lower.as_str(),
+            "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa"
+        )
+        && !["secret", "credential", "password", "token", "private_key"]
+            .iter()
+            .any(|word| lower.contains(word))
+        && ![
+            ".key", ".pem", ".p12", ".pfx", ".env", ".sqlite", ".sqlite3", ".db",
+        ]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+impl Worker {
+    pub fn open(root: &Path) -> Result<Self> {
+        #[cfg(windows)]
+        let mut parents = symbiote_windows::pin(root)?;
+        #[cfg(windows)]
+        let root = parents.pop().unwrap();
+        #[cfg(unix)]
+        let location = root.canonicalize()?;
+        #[cfg(unix)]
+        let root = open(root, OPEN_FLAGS | OFlags::DIRECTORY, Mode::empty())?.into();
+        Ok(Self {
+            root,
+            #[cfg(unix)]
+            location,
+            #[cfg(windows)]
+            _parents: parents,
+            output: Mutex::default(),
+            #[cfg(target_os = "linux")]
+            sandbox: std::sync::OnceLock::new(),
+            access: Access::default(),
+            started: Instant::now(),
+            calls: AtomicU64::default(),
+            denied: AtomicU64::default(),
+            active: AtomicU64::default(),
+        })
+    }
+
+    #[cfg(unix)]
+    fn check_root(&self) -> Result<()> {
+        let current = std::fs::symlink_metadata(&self.location)?;
+        let granted = self.root.metadata()?;
+        ensure!(
+            current.is_dir() && current.dev() == granted.dev() && current.ino() == granted.ino(),
+            "workspace moved"
+        );
+        Ok(())
+    }
+
+    pub fn with_metadata(mut self, access: Access) -> Self {
+        self.access = access;
+        self
+    }
+
+    /// Reject links, devices and FIFOs before opening. Check the resulting
+    /// descriptor too, including file identity in case the entry was replaced.
+    #[cfg(unix)]
+    fn child(&self, dir: &File, name: &str) -> Result<File> {
+        ensure!(permitted(name), "protected path");
+        let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let flags = match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => OPEN_FLAGS | OFlags::DIRECTORY,
+            FileType::RegularFile if stat.st_nlink == 1 => OPEN_FLAGS,
+            _ => anyhow::bail!("disallowed file type"),
+        };
+        let file = File::from(openat(dir, name, flags, Mode::empty())?);
+        let meta = file.metadata()?;
+        ensure!(
+            meta.dev() == self.root.metadata()?.dev()
+                && meta.ino() == stat.st_ino
+                && (meta.is_dir() || (meta.is_file() && meta.nlink() == 1)),
+            "invalid entry"
+        );
+        Ok(file)
+    }
+
+    #[cfg(unix)]
+    fn resolve(&self, path: &str) -> Result<File> {
+        let mut dir = self.root.try_clone()?;
+        if path != "." {
+            for name in path.split('/') {
+                dir = self.child(&dir, name)?;
+            }
+        }
+        Ok(dir)
+    }
+
+    #[cfg(windows)]
+    fn resolve(&self, path: &str) -> Result<Vec<File>> {
+        let mut pinned = vec![self.root.try_clone()?];
+        if path != "." {
+            for name in path.split('/') {
+                ensure!(permitted(name), "protected path");
+                pinned.push(symbiote_windows::child(pinned.last().unwrap(), name)?);
+            }
+        }
+        Ok(pinned)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "remote-worker"))]
+    pub(crate) fn check_shared_roots(&self, state: &Path) -> Result<()> {
+        if sandbox::check_filesystem(&self.root)? {
+            sandbox::check_filesystem(&File::open(state)?)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(all(windows, feature = "remote-worker"))]
+    pub(crate) fn binding(&self) -> Result<String> {
+        Ok(format!(
+            "windows:{:?}:{}",
+            symbiote_windows::identity(&self.root)?,
+            symbiote_windows::location(&self.root)?.display()
+        ))
+    }
+
+    fn list(&self, dir: &File) -> Result<ToolResult> {
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        #[cfg(unix)]
+        let names = Dir::read_from(dir)?.map(|entry| {
+            Ok::<_, anyhow::Error>(entry?.file_name().to_str().ok().map(str::to_owned))
+        });
+        #[cfg(windows)]
+        let names = std::fs::read_dir(symbiote_windows::location(dir)?)?
+            .map(|entry| Ok::<_, anyhow::Error>(entry?.file_name().into_string().ok()));
+        for (index, name) in names.enumerate() {
+            if index >= LIST_LIMIT {
+                truncated = true;
+                break;
+            }
+            let Some(name) = name? else { continue };
+            if !permitted(&name) {
+                continue;
+            }
+            #[cfg(unix)]
+            let entry = self.child(dir, &name);
+            #[cfg(windows)]
+            let entry = symbiote_windows::child(dir, &name);
+            if let Ok(child) = entry {
+                let suffix = if child.metadata()?.is_dir() { "/" } else { "" };
+                entries.push(format!("{name}{suffix}"));
+            }
+        }
+        entries.sort();
+        let mut remaining = MAX_PREVIEW - 64;
+        let mut count = 0;
+        for entry in &entries {
+            let size = serde_json::to_vec(entry)?.len() + 1;
+            if size > remaining {
+                truncated = true;
+                break;
+            }
+            remaining -= size;
+            count += 1;
+        }
+        entries.truncate(count);
+        Ok(ToolResult::List { entries, truncated })
+    }
+
+    fn run(&self, request: &ToolRequest) -> Result<ToolResult> {
+        ensure!(request.workspace == WORKSPACE, "unknown workspace");
+        request.action.validate()?;
+        ensure!(request.action.effect() == Effect::Read, "approval required");
+        if let Tool::Range {
+            handle,
+            offset,
+            bytes,
+        } = &request.action
+        {
+            let cache = self.output.lock().unwrap();
+            let (_, _, data) = cache
+                .as_ref()
+                .filter(|(id, expires, _)| id == handle && Instant::now() < *expires)
+                .ok_or_else(|| anyhow::anyhow!("expired handle"))?;
+            let start = *offset as usize;
+            ensure!(data.is_char_boundary(start), "bad offset");
+            return Ok(output_page(data, start, *bytes as usize, "range", handle));
+        }
+        let resolved = self.resolve(request.action.path())?;
+        #[cfg(unix)]
+        let file = &resolved;
+        #[cfg(windows)]
+        let file = resolved.last().unwrap();
+        if let Tool::List { .. } = request.action {
+            return self.list(file);
+        }
+        let meta = file.metadata()?;
+        ensure!(meta.is_file(), "expected a regular file");
+        let mut reader = BufReader::new(file).take(SCAN_BYTES);
+        let mut line = String::new();
+        let mut selected = Vec::new();
+        let mut remaining = MAX_PREVIEW - 64;
+        let mut truncated = false;
+        for number in 1.. {
+            line.clear();
+            let size = reader.read_line(&mut line)?;
+            // Never present a partial line at the scan boundary as a match.
+            if reader.limit() == 0 && meta.len() > SCAN_BYTES && !line.ends_with('\n') {
+                truncated = true;
+                break;
+            }
+            if size == 0 {
+                break;
+            }
+            let text = line.trim_end_matches(['\r', '\n']);
+            match &request.action {
+                Tool::Search { query, .. } if text.contains(query) => {
+                    let hit = preview(number, text, &mut truncated);
+                    return Ok(ToolResult::Search {
+                        hit: Some(hit),
+                        truncated,
+                    });
+                }
+                Tool::Read { start, count, .. } if number >= *start => {
+                    let row = preview(number, text, &mut truncated);
+                    let bytes = serde_json::to_vec(&row)?.len() + 1;
+                    if bytes > remaining {
+                        truncated = true;
+                        break;
+                    }
+                    remaining -= bytes;
+                    selected.push(row);
+                    if selected.len() == *count as usize {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(match request.action {
+            Tool::Search { .. } => ToolResult::Search {
+                hit: None,
+                truncated,
+            },
+            _ => ToolResult::Read {
+                lines: selected,
+                truncated,
+            },
+        })
+    }
+}
+
+fn preview(number: u32, line: &str, truncated: &mut bool) -> SourceLine {
+    // Even a byte escaped to "\u0000" must fit in the serialized result.
+    let end = line.floor_char_boundary(320);
+    *truncated |= end < line.len();
+    SourceLine {
+        number,
+        text: line[..end].to_owned(),
+    }
+}
+
+fn output_page(data: &str, start: usize, limit: usize, status: &str, id: &str) -> ToolResult {
+    let end = data.floor_char_boundary((start + limit).min(data.len()));
+    ToolResult::Output {
+        status: status.to_owned(),
+        text: data[start..end].into(),
+        omitted_bytes: data.len() - end,
+        handle: (end < data.len()).then(|| id.to_owned()),
+    }
+}
+
+impl Tools for Worker {
+    fn supports(&self, effect: Effect) -> bool {
+        match effect {
+            Effect::Disclose => false,
+            Effect::Read => true,
+            Effect::Write => cfg!(unix),
+            #[cfg(target_os = "linux")]
+            Effect::Execute => {
+                sandbox::check_host(&self.root).is_ok()
+                    && *self.sandbox.get_or_init(sandbox::available)
+            }
+            #[cfg(not(target_os = "linux"))]
+            Effect::Execute => false,
+        }
+    }
+
+    fn decide(&self, request: &ToolRequest) -> Decision {
+        if request.workspace != WORKSPACE
+            || request.action.validate().is_err()
+            || !self.supports(request.action.effect())
+        {
+            return Decision::Deny;
+        }
+        #[cfg(windows)]
+        {
+            Decision::Allow
+        }
+        #[cfg(unix)]
+        match request.action.effect() {
+            Effect::Read => return Decision::Allow,
+            Effect::Write => self.review_patch(&request.action),
+            #[cfg(target_os = "linux")]
+            Effect::Execute => self.review_test(&request.action),
+            _ => return Decision::Deny,
+        }
+        .map(Decision::Approval)
+        .unwrap_or(Decision::Deny)
+    }
+
+    #[cfg(unix)]
+    fn approved(&self, permit: Permit, cancel: &AtomicBool, deadline: Instant) -> ToolResult {
+        let request = permit.request();
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.active.fetch_add(1, Ordering::Relaxed);
+        let result = (|| {
+            let effect = request.action.effect();
+            ensure!(
+                request.workspace == WORKSPACE
+                    && self.supports(effect)
+                    && Instant::now() < deadline,
+                "denied"
+            );
+            request.action.validate()?;
+            match effect {
+                Effect::Write => self.apply(&permit, cancel, deadline),
+                #[cfg(target_os = "linux")]
+                Effect::Execute => self.run_test(&permit, cancel, deadline),
+                _ => anyhow::bail!("unsupported effect"),
+            }
+        })()
+        .unwrap_or_else(|_| {
+            self.denied.fetch_add(1, Ordering::Relaxed);
+            ToolResult::Denied
+        });
+        self.active.fetch_sub(1, Ordering::Relaxed);
+        result
+    }
+
+    fn execute(&self, request: &ToolRequest) -> ToolResult {
+        // Do not leak details about denied paths, including their existence.
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        self.active.fetch_add(1, Ordering::Relaxed);
+        let result = self.run(request).unwrap_or_else(|_| {
+            self.denied.fetch_add(1, Ordering::Relaxed);
+            ToolResult::Denied
+        });
+        self.active.fetch_sub(1, Ordering::Relaxed);
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn expired_and_foreign_handles_are_denied() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let worker = Worker::open(tmp.path())?;
+        let id = uuid::Uuid::new_v4().to_string();
+        let range = |handle| {
+            worker.execute(&ToolRequest {
+                workspace: WORKSPACE.into(),
+                action: Tool::Range {
+                    handle,
+                    offset: 1,
+                    bytes: 2,
+                },
+            })
+        };
+        let set_expiry =
+            |expires| *worker.output.lock().unwrap() = Some((id.clone(), expires, "abcd".into()));
+        set_expiry(Instant::now() + std::time::Duration::from_secs(60));
+        assert!(
+            matches!(range(id.clone()),ToolResult::Output{text,omitted_bytes:1,..} if text=="bc")
+        );
+        assert_eq!(range(uuid::Uuid::new_v4().to_string()), ToolResult::Denied);
+        set_expiry(Instant::now());
+        assert_eq!(range(id), ToolResult::Denied);
+        Ok(())
+    }
+}

@@ -1,0 +1,13 @@
+plugins { id 'com.android.application' version '8.11.0' }
+android {
+    namespace 'org.symbiote.mobile'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'org.symbiote.mobile'
+        minSdk 29
+        targetSdk 35
+        versionCode 1
+        versionName '0.1'
+    }
+    sourceSets.main.jniLibs.srcDirs = ['../../target/mobile/android']
+}

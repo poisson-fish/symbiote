@@ -1,0 +1,778 @@
+//! Outbound only. The connection owns a single in-flight job. A host policy
+//! change drops the connection and cancels that job, including local consent.
+use super::*;
+use crate::{
+    metadata::{Access, Endpoint, Section},
+    protocol::{Decision, Effect, Permit, ToolRequest, Tools, WORKSPACE},
+    worker::Worker,
+};
+#[cfg(unix)]
+use std::os::unix::{
+    fs::PermissionsExt,
+    net::{UnixListener, UnixStream},
+};
+use std::{
+    io::BufReader,
+    net::SocketAddrV4,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+#[cfg(target_os = "macos")]
+mod desktop;
+#[cfg(windows)]
+mod pipe;
+#[cfg(windows)]
+use pipe::confirm;
+use tokio::time::{interval, sleep, timeout};
+use tokio_rustls::rustls::ClientConfig;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    #[serde(default)]
+    transfer: bool,
+    #[serde(default)]
+    desktop: bool,
+    #[serde(default)]
+    terminal: bool,
+    gateway: SocketAddrV4,
+    fingerprint: String,
+    worker: String,
+    workspace: PathBuf,
+    #[serde(default)]
+    sections: Vec<Section>,
+    #[serde(default)]
+    patch: bool,
+    #[serde(default)]
+    test: bool,
+    #[serde(default)]
+    independent: bool,
+}
+struct Node {
+    dir: PathBuf,
+    policy: Policy,
+    revision: String,
+    root: String,
+    worker: Worker,
+    tools: Vec<String>,
+}
+
+impl Node {
+    fn load(dir: &Path, relay: Option<&relay::Link>) -> Result<Self> {
+        let data = read(&dir.join("worker.json"))?;
+        let policy: Policy = serde_json::from_slice(&data).context("invalid worker.json")?;
+        tailnet(*policy.gateway.ip())?;
+        name(&policy.worker)?;
+        ensure!(
+            policy.workspace.is_absolute(),
+            "absolute workspace required"
+        );
+        let worker = Worker::open(&policy.workspace)?
+            .with_metadata(Access::new(&policy.worker, policy.sections.clone()));
+        #[cfg(target_os = "linux")]
+        worker.check_shared_roots(dir)?;
+        let path = policy.workspace.canonicalize()?;
+        for private in std::iter::once(dir).chain(relay.map(|link| link.dir.as_path())) {
+            #[cfg(windows)]
+            let (path, private) = (
+                PathBuf::from(path.to_string_lossy().to_lowercase()),
+                PathBuf::from(private.to_string_lossy().to_lowercase()),
+            );
+            #[cfg(windows)]
+            let private = private.as_path();
+            ensure!(
+                !path.starts_with(private) && !private.starts_with(&path),
+                "state must be separate from workspace"
+            );
+        }
+        #[cfg(windows)]
+        let root = digest(worker.binding()?);
+        #[cfg(unix)]
+        let meta = path.metadata()?;
+        #[cfg(unix)]
+        let root = digest(format!("{}:{}:{}", meta.dev(), meta.ino(), path.display()));
+        let mut tools = vec!["read".into(), "list".into(), "search".into()];
+        if cfg!(unix) && policy.transfer && !policy.independent {
+            tools.push("transfer".into());
+        }
+        #[cfg(target_os = "macos")]
+        if policy.desktop && desktop::available() {
+            tools.push("desktop".into());
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = policy.desktop;
+        if policy.patch && worker.supports(Effect::Write) {
+            tools.push("patch".into())
+        }
+        if policy.test && worker.supports(Effect::Execute) {
+            tools.push("test".into());
+            tools.push("range".into())
+        }
+        #[cfg(target_os = "linux")]
+        if policy.terminal && worker.supports(Effect::Execute) && worker.terminal_available() {
+            tools.push("terminal".into());
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = policy.terminal;
+        private_dir(&dir.join("journal"))?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            policy,
+            revision: digest(data),
+            root,
+            worker,
+            tools,
+        })
+    }
+    fn current(&self) -> bool {
+        read(&self.dir.join("worker.json")).is_ok_and(|data| digest(data) == self.revision)
+    }
+    fn request(&self, a: &Action) -> Result<ToolRequest> {
+        ensure!(
+            a.worker == self.policy.worker
+                && a.policy == self.revision
+                && a.expires > now()
+                && a.expires <= now() + 610_000
+                && self.tools.iter().any(|s| s == a.tool.name()),
+            "unavailable"
+        );
+        a.tool.validate()?;
+        Ok(ToolRequest {
+            workspace: WORKSPACE.to_owned(),
+            action: a.tool.clone(),
+        })
+    }
+    fn run(&self, job: Job, stop: &AtomicBool, _io: &stream::Stream) -> Result<Answer> {
+        ensure!(self.current() && !stop.load(Ordering::Acquire), "stopped");
+        let journal = self.dir.join("journal");
+        #[cfg(unix)]
+        let enabled = |name: &str| self.tools.iter().any(|s| s == name);
+        #[cfg(unix)]
+        let live =
+            |expires: u64| !stop.load(Ordering::Acquire) && self.current() && now() < expires;
+        match job {
+            #[cfg(target_os = "linux")]
+            Job::Terminal { grant } if enabled("terminal") => {
+                name(&grant.actor)?;
+                name(&grant.segment)?;
+                ensure!(
+                    grant.worker == self.policy.worker
+                        && grant.policy == self.revision
+                        && live(grant.expires)
+                        && grant.expires <= now() + 120_000
+                        && !self.dir.join("terminal.stop").try_exists()?,
+                    "disabled"
+                );
+                let deadline = Instant::now()
+                    + Duration::from_millis(grant.expires.saturating_sub(now()).min(120_000));
+                create(
+                    &journal.join(grant.call.to_string()),
+                    b"terminal accepted\n",
+                )?;
+                let review=Review {
+                    policy:self.revision.clone(),
+                    revision:self.root.clone(),
+                    detail:concat!("INTERACTIVE TERMINAL. Allow shell commands in the read-only /src snapshot ",
+                        "with private /build and no host network. Up to 120 seconds and 64 KiB output. ",
+                        "Create terminal.stop in worker state to stop.").into()
+                };
+                local_consent(
+                    &self.dir,
+                    &grant,
+                    b'T',
+                    &review,
+                    stop,
+                    deadline.min(Instant::now() + Duration::from_secs(30)),
+                )?;
+                self.worker.terminal(
+                    || {
+                        live(grant.expires)
+                            && Instant::now() < deadline
+                            && !self.dir.join("terminal.stop").try_exists().unwrap_or(true)
+                    },
+                    || _io.read_input(),
+                    |s| _io.output(s),
+                )?;
+                create(
+                    &journal.join(format!("{}.done", grant.call)),
+                    &serde_json::to_vec(&Answer::Closed)?,
+                )?;
+                Ok(Answer::Closed)
+            }
+            Job::Terminal { .. } => bail!("unsupported"),
+            #[cfg(unix)]
+            Job::FileInfo { path, destination } if enabled("transfer") => {
+                let (revision, bytes) = if destination {
+                    (self.worker.vacant(&path)?, 0)
+                } else {
+                    let (revision, data) = self.worker.export_file(&path)?;
+                    (revision, data.len() as u64)
+                };
+                Ok(Answer::FileInfo { revision, bytes })
+            }
+            #[cfg(unix)]
+            Job::Export {
+                path,
+                revision,
+                expires,
+            } if enabled("transfer") => {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                let (current, data) = self.worker.export_file(&path)?;
+                ensure!(live(expires) && revision == current, "stale source");
+                Ok(Answer::Data {
+                    data: STANDARD.encode(data),
+                })
+            }
+            #[cfg(unix)]
+            Job::Import {
+                path,
+                revision,
+                expires,
+                call,
+                data,
+            } if enabled("transfer") => {
+                use base64::{Engine, engine::general_purpose::STANDARD};
+                let bytes = STANDARD.decode(data)?;
+                ensure!(live(expires), "expired");
+                once(&journal, call, || {
+                    if self
+                        .worker
+                        .import_file(&path, &revision, &bytes, || live(expires))
+                        .is_ok()
+                    {
+                        ToolResult::Applied
+                    } else {
+                        ToolResult::Denied
+                    }
+                })
+            }
+            #[cfg(target_os = "macos")]
+            Job::Desktop {
+                actor,
+                call,
+                expires,
+                request,
+            } if enabled("desktop") => {
+                name(&actor)?;
+                ensure!(live(expires) && expires <= now() + 30000, "expired");
+                create(&journal.join(call.to_string()), b"accepted\n")?;
+                let answer =
+                    desktop::attend(&actor, &self.policy.worker, &request, || live(expires))?;
+                // Keep the completion receipt, never the image. If the helper
+                // exits mid-action, the acceptance marker alone means unknown.
+                let receipt = serde_json::to_vec(&Answer::Desktop { jpeg: None })?;
+                create(&journal.join(format!("{call}.done")), &receipt)?;
+                Ok(answer)
+            }
+            Job::Desktop { .. }
+            | Job::FileInfo { .. }
+            | Job::Import { .. }
+            | Job::Export { .. } => bail!("unsupported"),
+
+            Job::Inspect { query } => {
+                let report = self.worker.inspect(&query).context("not shared")?;
+                ensure!(report.matches(&query) && self.current(), "invalid report");
+                Ok(Answer::Report {
+                    report: Box::new(report),
+                })
+            }
+            Job::Lookup { call } => Ok(lookup(&journal, call).unwrap_or(Answer::Unknown)),
+            Job::Review { action } => {
+                let request = self.request(&action)?;
+                let Decision::Approval(review) = self.worker.decide(&request) else {
+                    bail!("denied")
+                };
+                Ok(Answer::Review { review })
+            }
+            Job::Execute { action, review } => {
+                let request = self.request(&action)?;
+                let deadline = Instant::now()
+                    + Duration::from_millis(action.expires.saturating_sub(now()).min(60_000));
+                match (&review, self.worker.decide(&request)) {
+                    (None, Decision::Allow) if action.tool.effect() == Effect::Read => {
+                        #[cfg(windows)]
+                        if self.policy.independent {
+                            let prompt = Review {
+                                revision: self.root.clone(),
+                                policy: self.revision.clone(),
+                                detail: "Allow this read request on the Windows workspace once?"
+                                    .into(),
+                            };
+                            confirm(&self.dir, &action, &prompt, stop, deadline)?;
+                        }
+                    }
+                    (Some(expected), Decision::Approval(actual)) if *expected == actual => {
+                        if self.policy.independent {
+                            confirm(&self.dir, &action, expected, stop, deadline)?;
+                        }
+                    }
+                    _ => bail!("denied"),
+                }
+                once(&journal, action.call, || {
+                    if !self.current()
+                        || stop.load(Ordering::Acquire)
+                        || Instant::now() >= deadline
+                        || now() >= action.expires
+                    {
+                        return ToolResult::Denied;
+                    }
+                    match review {
+                        Some(review) => self.worker.approved(
+                            Permit {
+                                request,
+                                review,
+                                expires: deadline,
+                            },
+                            stop,
+                            deadline,
+                        ),
+                        None => self.worker.execute(&request),
+                    }
+                })
+            }
+        }
+    }
+}
+
+// A create-new acceptance marker survives a crash before result commit.
+// No lookup path can ever transition an accepted call back to runnable.
+fn lookup(dir: &Path, call: Uuid) -> Result<Answer> {
+    if !dir.join(call.to_string()).try_exists()? {
+        return Ok(Answer::Absent);
+    }
+    Ok(read(&dir.join(format!("{call}.done")))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(Answer::Unknown))
+}
+fn once(dir: &Path, call: Uuid, f: impl FnOnce() -> ToolResult) -> Result<Answer> {
+    create(&dir.join(call.to_string()), b"accepted\n")?;
+    let result = f();
+    let answer = Answer::Result { result };
+    let bytes = serde_json::to_vec(&answer)?;
+    // Once the callback has run, a failed sync cannot be called a denial.
+    if bytes.len() > protocol::MAX_PREVIEW + 64
+        || create(&dir.join(format!("{call}.done")), &bytes).is_err()
+    {
+        return Ok(Answer::Unknown);
+    }
+    Ok(answer)
+}
+
+#[cfg(unix)]
+fn confirm(dir: &Path, a: &Action, r: &Review, stop: &AtomicBool, deadline: Instant) -> Result<()> {
+    local_consent(dir, a, b'Y', r, stop, deadline)
+}
+
+#[cfg(unix)]
+fn local_consent(
+    dir: &Path,
+    a: &impl Serialize,
+    expected: u8,
+    r: &Review,
+    stop: &AtomicBool,
+    deadline: Instant,
+) -> Result<()> {
+    let path = dir.join("consent.sock");
+    let _ = fs::remove_file(&path);
+    let listener = UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    let result = (|| {
+        let mut conn = None;
+        while Instant::now() < deadline && !stop.load(Ordering::Acquire) {
+            if let Some(ref mut stream) = conn {
+                let mut b = [0u8; 1];
+                match Read::read(stream, &mut b) {
+                    Ok(1) if b[0] == expected => return Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    _ => bail!("veto"),
+                }
+            } else {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(true)?;
+                        protocol::send(&mut stream, &(a, r))?;
+                        conn = Some(stream);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        bail!("expired")
+    })();
+    drop(listener);
+    let _ = fs::remove_file(path);
+    result
+}
+pub(super) fn consent(dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let mut stream = pipe::client(dir)?;
+    #[cfg(unix)]
+    let mut stream =
+        UnixStream::connect(dir.join("consent.sock")).context("no pending local confirmation")?;
+    let (a, r): (serde_json::Value, Review) =
+        protocol::receive(&mut BufReader::new(&stream))?.context("closed")?;
+    let (word, allowed) = if a.get("tool").is_some() {
+        ("YES", b'Y')
+    } else {
+        ("TERMINAL", b'T')
+    };
+    println!(
+        "Worker confirmation\n{}\n{}\nType {word} to allow once. Any other response denies.",
+        serde_json::to_string_pretty(&a)?
+            .lines()
+            .map(|line| line.escape_default().to_string())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        r.detail
+            .lines()
+            .map(|s| s.escape_default().to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    stream.write_all(&[if line.trim() == word { allowed } else { b'N' }])?;
+    Ok(())
+}
+
+pub(super) async fn connect(dir: &Path, relay: Option<relay::Link>) -> Result<()> {
+    let _lock = lock(dir)?;
+    let mut retry = presence::Backoff::default();
+    loop {
+        let node = Arc::new(Node::load(dir, relay.as_ref())?);
+        let cfg = uplink::client(dir, &node.policy.fingerprint)?;
+        if session(node, cfg, relay.as_ref(), &mut retry)
+            .await
+            .is_err()
+        {
+            eprintln!("Worker disconnected. Retrying.");
+        }
+        sleep(retry.next()).await;
+    }
+}
+
+// The lease watchdog runs even when a socket write blocks. Leave one tick
+// for namespace teardown and journal sync before the two-second bound.
+struct Lease {
+    id: Uuid,
+    cancel: Arc<AtomicBool>,
+    renewal: tokio::sync::watch::Sender<tokio::time::Instant>,
+}
+impl Lease {
+    fn start(id: Uuid) -> Self {
+        let cancel = Arc::new(AtomicBool::default());
+        let flag = cancel.clone();
+        let (renewal, mut rx) = tokio::sync::watch::channel(tokio::time::Instant::now());
+        tokio::spawn(async move {
+            loop {
+                let deadline = *rx.borrow_and_update() + LEASE - TICK;
+                if !matches!(
+                    tokio::time::timeout_at(deadline, rx.changed()).await,
+                    Ok(Ok(()))
+                ) {
+                    flag.store(true, Ordering::Release);
+                    break;
+                }
+            }
+        });
+        Self {
+            id,
+            cancel,
+            renewal,
+        }
+    }
+    fn renew(&self, id: Uuid) {
+        if self.id == id
+            && !self.cancel.load(Ordering::Acquire)
+            && self.renewal.borrow().elapsed() < LEASE - TICK
+        {
+            self.renewal.send_replace(tokio::time::Instant::now());
+        }
+    }
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release)
+    }
+}
+async fn session(
+    node: Arc<Node>,
+    cfg: ClientConfig,
+    relay: Option<&relay::Link>,
+    retry: &mut presence::Backoff,
+) -> Result<()> {
+    let addr = node.policy.gateway;
+    let presence_seconds = relay.map(|link| link.presence_seconds).unwrap_or_default();
+    let mut ws = uplink::dial(addr, &node.policy.fingerprint, cfg, "worker", relay).await?;
+    let path = node.dir.join("invite");
+    let invite = uplink::invitation(&path)?;
+    send(
+        &mut ws,
+        &Packet::Hello {
+            worker: node.policy.worker.clone(),
+            presence_seconds,
+            invite: invite.clone(),
+            tools: node.tools.clone(),
+            policy: node.revision.clone(),
+            workspace: node.root.clone(),
+        },
+    )
+    .await?;
+    let Packet::Welcome { local_uid } = timeout(LEASE, receive(&mut ws)).await?? else {
+        bail!("not enrolled")
+    };
+    // This detects an accidental same-account deployment. A malicious
+    // gateway is contained only by separate OS accounts and private IPC.
+    #[cfg(windows)]
+    let _ = local_uid;
+    #[cfg(unix)]
+    if (node.policy.independent || node.tools.iter().any(|t| t == "terminal"))
+        && let Some(uid) = local_uid
+    {
+        ensure!(
+            uid != 0 && uid != rustix::process::geteuid().as_raw(),
+            "independent consent requires separate non-root service accounts"
+        );
+    }
+    if invite.is_some() {
+        fs::remove_file(path)?
+    }
+    *retry = presence::Backoff::default();
+    serve(node, ws, presence_seconds).await
+}
+
+async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    node: Arc<Node>,
+    mut ws: WebSocketStream<S>,
+    cadence: Cadence,
+) -> Result<()> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let mut active: Option<Lease> = None;
+    let mut stream: Option<stream::Stream> = None;
+    let mut tick = interval(TICK);
+    let mut presence = Presence::new(cadence);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {
+                presence.check(active.is_some())?;
+                ensure!(node.current(), "policy changed");
+                let Some(lease) = &active else { continue };
+                if let Some(io) = &stream {
+                    let text=io.read_output();
+                    if !text.is_empty(){
+                        send(&mut ws,&Packet::Output{id:lease.id,text}).await?;
+                        continue;
+                    }
+                }
+                send(&mut ws, &Packet::Beat).await?;
+            }
+            due = presence.probe(), if active.is_none() => {
+                due?;
+                send(&mut ws, &Packet::Beat).await?;
+            }
+            Some((id, answer)) = rx.recv() => {
+                active.take();
+                presence.observe(true)?;
+                if let Some(io)=stream.take(){
+                    loop {
+                        let text=io.read_output();
+                        if text.is_empty(){break}
+                        send(&mut ws,&Packet::Output{id,text}).await?;
+                    }
+                }
+                send(&mut ws, &Packet::Done { id, answer }).await?;
+            }
+            msg = receive(&mut ws) => {
+                presence.observe(active.is_some())?;
+                match msg? {
+                    Packet::Beat => {},
+                    Packet::Start { id, job } if active.is_none() => {
+                        let io=stream::Stream::default();
+                        if matches!(&*job,Job::Terminal{..}){stream=Some(io.clone());}
+                        let lease = Lease::start(id);
+                        let cancel = lease.cancel.clone();
+                        active = Some(lease);
+                        let node = node.clone();
+                        let tx = tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let answer = node.run(*job, &cancel,&io).unwrap_or(Answer::Denied);
+                            let _ = tx.blocking_send((id, answer));
+                        });
+                    }
+                    Packet::Input{id,text}=>{
+                        if let Some(lease)=&active && lease.id==id{
+                            stream.as_ref().context("unexpected input")?.input(&text)?;
+                        }
+                    }
+                    Packet::Renew { id } => {
+                        if let Some(lease) = &active {
+                            lease.renew(id);
+                        }
+                    }
+                    Packet::Cancel { id } => {
+                        if let Some(lease) = &active && lease.id == id {
+                            lease.cancel.store(true, Ordering::Release);
+                        }
+                    }
+                    _ => bail!("unexpected gateway packet"),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn only_the_current_live_lease_can_be_extended() {
+        assert_eq!(LEASE, Duration::from_secs(2));
+        assert_eq!(TICK, Duration::from_millis(250));
+        let id = Uuid::new_v4();
+        let lease = Lease::start(id);
+        for _ in 0..12 {
+            sleep(TICK).await;
+            lease.renew(id);
+            assert!(!lease.cancel.load(Ordering::Acquire));
+        }
+        let last = *lease.renewal.borrow();
+        for _ in 0..7 {
+            sleep(TICK).await;
+            lease.renew(Uuid::new_v4());
+        }
+        tokio::task::yield_now().await;
+        assert!(lease.cancel.load(Ordering::Acquire));
+        lease.renew(id);
+        assert_eq!(*lease.renewal.borrow(), last);
+        let fresh = Lease::start(Uuid::new_v4());
+        let cancelled = fresh.cancel.clone();
+        drop(fresh);
+        assert!(cancelled.load(Ordering::Acquire));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn presence_and_unrelated_renewals_cannot_keep_local_consent_alive() -> Result<()> {
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        let temp = tempfile::tempdir_in("/tmp")?;
+        let state = private_dir(&temp.path().join("state"))?;
+        let workspace = private_dir(&temp.path().join("work"))?;
+        let path = workspace.join("example");
+        fs::write(&path, "old\n")?;
+        create(
+            &state.join("worker.json"),
+            &serde_json::to_vec(&serde_json::json!({
+                "gateway":"100.64.0.42:9443", "fingerprint":"fixture", "worker":"desk",
+                "workspace":workspace, "independent":true, "patch":true
+            }))?,
+        )?;
+        let node = Arc::new(Node::load(&state, None)?);
+        let action = Action {
+            worker: "desk".into(),
+            actor: "ari".into(),
+            client: "test".into(),
+            segment: "lab".into(),
+            session: Uuid::new_v4(),
+            run: Uuid::new_v4(),
+            call: Uuid::new_v4(),
+            tool: Tool::Patch {
+                path: "example".into(),
+                before: "old".into(),
+                after: "new".into(),
+            },
+            policy: node.revision.clone(),
+            expires: now() + 30_000,
+        };
+        let Decision::Approval(review) = node.worker.decide(&node.request(&action)?) else {
+            bail!("expected a local review")
+        };
+        let id = Uuid::new_v4();
+        let job = Box::new(Job::Execute {
+            action,
+            review: Some(review),
+        });
+        let (a, b) = tokio::io::duplex(MAX_FRAME);
+        let mut host = WebSocketStream::from_raw_socket(a, Role::Server, ws_limits()).await;
+        let worker = WebSocketStream::from_raw_socket(b, Role::Client, ws_limits()).await;
+        let test = async {
+            send(&mut host, &Packet::Start { id, job }).await?;
+            timeout(LEASE, async {
+                while !state.join("consent.sock").exists() {
+                    sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await?;
+            send(&mut host, &Packet::Renew { id }).await?;
+            let lost = Instant::now();
+            loop {
+                match receive(&mut host).await? {
+                    Packet::Beat => {
+                        send(&mut host, &Packet::Beat).await?;
+                        send(&mut host, &Packet::Renew { id: Uuid::new_v4() }).await?;
+                    }
+                    Packet::Done {
+                        id: done,
+                        answer: Answer::Denied,
+                    } if done == id => break,
+                    _ => bail!("unexpected worker reply"),
+                }
+            }
+            assert!((LEASE - TICK..LEASE).contains(&lost.elapsed()));
+            assert!(!state.join("consent.sock").exists());
+            assert_eq!(fs::read_to_string(path)?, "old\n");
+            Ok(())
+        };
+        tokio::select! {
+            result = serve(node, worker, Cadence::default()) => result,
+            result = timeout(LEASE * 2, test) => result?,
+        }
+    }
+
+    #[test]
+    fn count_once_across_interruptions() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let private = private_dir(&tmp.path().join("state"))?;
+        let dir = private.as_path();
+        let call = Uuid::new_v4();
+        let mut count = 0;
+        assert!(matches!(lookup(dir, call)?, Answer::Absent));
+        once(dir, call, || {
+            count += 1;
+            ToolResult::Applied
+        })?;
+        assert!(matches!(
+            lookup(dir, call)?,
+            Answer::Result {
+                result: ToolResult::Applied
+            }
+        ));
+        assert!(
+            once(dir, call, || {
+                count += 1;
+                ToolResult::Applied
+            })
+            .is_err()
+        );
+        let other = Uuid::new_v4();
+        create(&dir.join(other.to_string()), b"accepted")?;
+        count += 1;
+        assert!(matches!(lookup(dir, other)?, Answer::Unknown));
+        assert!(
+            once(dir, other, || {
+                count += 1;
+                ToolResult::Applied
+            })
+            .is_err()
+        );
+        assert_eq!(count, 2);
+        Ok(())
+    }
+}

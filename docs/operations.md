@@ -1,0 +1,141 @@
+# Deployment, tools and recovery
+
+These packages are for evaluation. Test installation, service startup and backup recovery with disposable state on your target platform.
+
+## Capability matrix
+
+| Target | Package contents | Available when configured and permitted | Runtime evidence |
+| --- | --- | --- | --- |
+| Linux x86-64 and ARM64 GNU | Gateway, terminal, separate outbound worker, user service | Reads, inspection, patches, transfers, Python tests with isolation. Gateway web tools with a browser probe on Debian-layout hosts | Linux automation only. Verify service installation separately |
+| Linux ARM64 musl | Static outbound worker and user service | Same worker checks as GNU Linux | No Pi measurements or reboot check |
+| Linux RISC-V 64 and ARMv7 hard float musl | Static outbound worker and user service | Reads, inspection, patches, transfers. No test runner on these architectures | Cross-build only, hardware unverified |
+| macOS Apple silicon and Intel | Gateway, terminal, separate outbound worker, LaunchAgent, attended helper | Reads, inspection, patches, transfers, gateway search and retrieval. Attended helper needs macOS 14+ | Shared gateway tested. Service installation unverified |
+| Windows x86-64 | Paired terminal, outbound worker, user logon task | Reads and granted inspection. Windows ACL checks, protected consent pipe | Cross-build only, runtime unverified |
+| WSL 2 | Linux package inside distro | Distro filesystem, interop and namespace checks apply | [Distro setup](windows-and-wsl.md#enroll-two-workers) unverified |
+
+Optional tools default to off. A build or an advertised tool does not establish support on an untested machine. Each worker retains its own filesystem policy. Use dedicated accounts and keep state, executables, service definitions and secrets outside all workspaces.
+
+## Gateway web tools
+
+Enable each tool independently. Merge the following `web` entry into the private [gateway configuration](gateway.md#start-the-gateway). Omit unused settings. The search key is an owner-only regular file containing the token.
+
+```json
+{
+  "web": {
+    "search": {"name":"brave","secret_file":"/srv/symbiote/private/search.key"},
+    "pages": true,
+    "browser": false
+  }
+}
+```
+
+Add the desired feature names to the named **hosted** model profile in `profiles.json` with `"outbound":"workspace"`. Grant only those same actions to the account for its selected worker. For example, the following adds search and page retrieval to existing read, history and model grants.
+
+```sh
+symbioted shared grant "$G" ari lab alpha approve,output,web_search,fetch_page
+```
+
+Restart the gateway after changing its config. A profile feature change starts a new scope, so open a new session. The mock, standalone, loopback, tailnet and prompt-only profiles cannot offer these tools. Every request goes through a one-use review, including fresh checks of grants, expiry and proposal on browser resume. Check the exact query, URL and any form data in the TUI or web client. External requests cannot be recalled. A lost reply leaves the outcome uncertain. Do not repeat a submission without checking the destination.
+
+* `web_search` uses the [Brave Web Search POST contract](https://api-dashboard.search.brave.com/api-reference/web/search/post). Its only JSON field is `q`, limited to 384 UTF-8 bytes and 75 words. The gateway supplies the subscription header. An operator can set `search.endpoint` to a compatible HTTPS service with a dedicated key. The review shows the name and destination. Search never follows redirects. Up to five results include a title, HTTPS URL and excerpt.
+* `fetch_page` retrieves UTF-8 plain text or HTML source. Each of up to three redirects requires a fresh destination check. All web tools require a DNS hostname, HTTPS on port 443, public DNS answers and a connection pinned to one approved address. IP literals, mixed public and private answers, loopback, tailnet, link-local, metadata and reserved ranges are refused. Proxies, cookies, automatic redirects, automatic retries and compressed responses are disabled.
+* `browser` inspects static HTML or fills up to eight named text fields in a single form. For a local preview use `submit: false`. A separate reviewed request with `submit: true` allows an explicit POST of only the displayed fields back to the same URL. No hidden form fields, redirects, links, scripts or page-supplied navigation are sent. Never enter credentials. A POST can change external state.
+
+The gateway limits each response to 128 KiB, each HTTP request to eight seconds and the entire operation to 20 seconds or the remaining approval and run time, whichever is shorter. Results are tagged as untrusted, bounded to the existing 2 KiB JSON preview and charged against tool bytes and subsequent model input. The browser and terminal display results as text.
+
+### Browser dependencies
+
+Use an unprivileged Linux gateway with user namespaces, Bubblewrap, util-linux, Chromium at `/usr/lib/chromium/chromium`, Debian system Python, system fonts and an operator-owned Playwright environment. For example, provision the environment as an administrator with
+
+```sh
+/usr/bin/python3 -m venv /opt/symbiote-browser
+/opt/symbiote-browser/bin/pip install playwright==1.66.1
+```
+
+Set `web.browser` to true and grant the `browser` feature and permission separately. The gateway probes a fresh browser in a disposable mount, process and network namespace at startup. If isolation or launch fails the tool stays hidden. It uses a private temporary home, no personal browser data, no clipboard permissions and no downloads. Chromium has no host network. Only the gateway retrieves reviewed documents or submits approved data. Disable the flag and restart to remove this capability.
+
+## Transfer a file
+
+A paired terminal selects the source through an existing writable session and explicitly selects a different destination in the same segment. On both Unix workers set `"transfer":true` in `worker.json`. This operation stays hidden when `independent` is required. The current transfer has no worker-local consent UI. Keep that policy enabled on protected workers.
+
+```sh
+symbioted shared grant "$G" ari lab alpha member,discover,read,history,transfer,approve
+symbioted shared grant "$G" ari lab beta member,discover,read,transfer,approve
+symbiote transfer --client "$C" --session UUID --source alpha --path reports/build.txt \
+  --destination beta --new-path inbox/build.txt
+```
+
+Read the preview and type `COPY` to confirm once within 60 seconds. Any other response denies. The destination parent must exist. Existing files are never replaced. Each transfer is one regular file up to 24 KiB. The gateway binds the preview to the account, client, session, worker roots, policies, paths, size and both revisions. The source worker reopens and compares the file before exporting its bytes. The destination checks the parent and vacancy again, stages privately and publishes with an atomic no-replace link. Cancellation before publication discards the staging file. A disconnect cannot reverse a completed copy. Inspect the destination before retrying an unconfirmed operation.
+
+## Attended desktop on macOS
+
+Install the packaged helper beside `symbiote-worker` under the signed-in user's control. On the target run `./symbiote-attended --setup` and grant Screen Recording and Accessibility permissions to the local helper in System Settings. Set `"desktop":true` in that worker's private configuration and restart it while the session is unlocked. The helper and permissions are checked before advertisement. Each operation also needs the account's read and desktop grants.
+
+```sh
+symbioted shared grant "$G" ari lab mac member,discover,read,desktop
+symbiote desktop --client "$C" --worker mac --capture screen.jpg
+symbiote desktop --client "$C" --worker mac --x 420 --y 280
+```
+
+The first command from the terminal requests a single reduced JPEG of the main display and writes it to a new private file. The second requests one left click in display points from the top left. The local panel names the requester and action. Only **Allow once** on the Mac starts the three-second countdown. Use **Stop** or Escape to withdraw. Consent expires within 20 seconds. Screen lock, sleep, a user switch, secure input, loss of the local panel, a missing heartbeat or loss of the worker connection stops the operation. Disconnect detection is lease-bound. Every new request needs a fresh local decision. Close private windows before approving a capture. Visible secrets can appear in an image. There is no keyboard, clipboard, credential-store access or continuous control.
+
+Transfers and desktop actions use the paired terminal endpoint `POST /v1/device`. They cannot be requested by the model or approved by a browser cookie. The gateway records operation IDs, actor, client, segment, targets, a digest, expiry and status in `operations`. File and image bytes never enter chat, the model request or that audit table.
+
+## Build and install
+
+Run from the repository root with the Rust targets installed and Python 3. The package builder uses locked dependencies. Build full bundles natively or configure the target compiler and linker. Use Swift on macOS and LLVM Clang with llvm-ar for musl. Windows needs the Rust MSVC or MinGW toolchain. The static builds use rust-lld and link the outbound TLS client and filesystem journal.
+
+```sh
+rustup target add wasm32-unknown-unknown
+python3 scripts/package.py x86_64-unknown-linux-gnu
+python3 scripts/package.py aarch64-unknown-linux-gnu
+python3 scripts/package.py aarch64-apple-darwin
+python3 scripts/package.py x86_64-apple-darwin
+python3 scripts/package.py x86_64-pc-windows-gnu
+for t in aarch64-unknown-linux-musl riscv64gc-unknown-linux-musl armv7-unknown-linux-musleabihf; do
+  rustup target add "$t"
+  python3 scripts/package.py "$t"
+done
+```
+
+Use `--worker-only` for a standalone outbound worker package on any listed full target. Musl always packages only that worker. Archives in `target/packages` have a SHA-256 sidecar and an internal file manifest. Compare the digest with a trusted copy before extraction. Use `sha256sum -c ARCHIVE.sha256` on Linux, `shasum -a 256 -c ARCHIVE.sha256` on macOS or `Get-FileHash ARCHIVE -Algorithm SHA256` on Windows. These local candidates have no publisher signature or notarization.
+
+Extract to a private, versioned installation directory. Run `symbiote` from there or put that directory on the PATH. Follow the [shared guide](gateway.md) to prepare state. For worker commands in the guide substitute the packaged `symbiote-worker` for `symbioted`. The worker package needs no model or search key. Keep the TUI credential under its owner's account. The Windows terminal supports shared mode only.
+
+Linux uses systemd user units. macOS uses a LaunchAgent in the user's GUI session. Run each role under its designated account from the install directory. Install starts the service and registers it for future logins. For Linux startup at boot arrange user lingering for the dedicated account. Use `worker` with its state path in place of `gateway` and `$G` for an outbound service.
+
+```sh
+python3 service.py install gateway "$G"
+python3 service.py restart gateway
+python3 service.py stop gateway
+python3 service.py start gateway
+python3 service.py remove gateway
+```
+
+On Windows use the worker owner's ordinary PowerShell session. The scheduled task runs with that user's limited token at logon. Retain the owner-only ACL on the state directory and credentials.
+
+```powershell
+.\service.ps1 install -State "$env:LOCALAPPDATA\SymbioteWorker"
+.\service.ps1 restart
+.\service.ps1 stop
+.\service.ps1 start
+.\service.ps1 remove
+```
+
+Removal unregisters the service and leaves state untouched. Remove the install directory separately. To upgrade, stop the service, back up the gateway and retain the previous package. Install the new version against the same state, preserving worker identities, journals and roots. Upgrade the gateway before enabling new worker capabilities. Reinstall the prior package with its matching snapshot to roll back incompatible state changes.
+
+## Retention and recovery
+
+Install the `age` command on the gateway. Keep the decryption identity offline and separate from the encrypted backup. Use a private identity file with mode 0600. Run maintenance under the gateway account with its daemon stopped and no concurrent administration. The tool takes the daemon lock. In a source checkout the tool is under `scripts/`.
+
+```sh
+umask 077
+python3 gateway-state.py backup "$G" "$HOME/gateway.age" --recipient "$AGE_RECIPIENT"
+python3 gateway-state.py prune "$G" --days 90
+python3 gateway-state.py prune "$G" --days 90 --apply
+python3 gateway-state.py restore "$HOME/restored-gateway" "$HOME/gateway.age" --identity "$AGE_IDENTITY"
+```
+
+Retention is opt-in. The preview counts complete sessions whose newest turn is older than the chosen UTC-day cutoff. Applying it removes those sessions, their shares, turns, approvals, call records and events, and expired resolved device operations. Retain unresolved calls, worker journals and backups separately. No cleanup runs automatically.
+
+The encrypted snapshot covers only the shared SQLite database, including account registrations, enrolled worker pins, grants and history. Preserve the gateway identity key and certificate, HTTPS key and chain, gateway settings, model profiles and secret files separately in protected storage. They are required to resume service. Worker state stays on each worker. Restore into a new directory on a clean host. The tool checks database integrity, removes browser and terminal sessions, invalidates invitations and discards pending decisions. It marks outstanding dispatches unknown. Reinstall the separate configuration and identity material with the original origin and permissions before starting. Startup closes interrupted runs and reconciles call IDs without replaying commands. Re-pair terminals and sign in again. Review grants and revocations made since the snapshot before exposing either listener.

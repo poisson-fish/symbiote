@@ -1,0 +1,552 @@
+//! A turn belongs to the gateway, never to an HTTP connection. Permission to
+//! see a turn does not confer the ability to initiate or approve its actions.
+use super::{
+    api::App,
+    hub::{self, Peer},
+    provider::Problem,
+    state::{Client, Rights, Scope, open},
+    *,
+};
+use crate::{
+    agent,
+    protocol::*,
+    store::{Store, Submission},
+};
+use rusqlite::{Connection, params};
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+struct Pending {
+    call: CallId,
+    action: Action,
+    review: Review,
+    expires: u64,
+}
+pub(super) struct Live {
+    pub run: RunId,
+    pub client: Client,
+    scope: Scope,
+    prompt: super::prompts::Pin,
+    cancel: AtomicBool,
+    pending: Mutex<Option<Pending>>,
+    rights: Rights,
+    peer: Peer,
+    remote: Option<Arc<super::provider::Remote>>,
+    web: super::egress::Web,
+    dir: PathBuf,
+}
+impl Tools for Live {
+    fn execute(&self, _: &ToolRequest) -> ToolResult {
+        ToolResult::Denied
+    }
+    fn prompt_layers(&self) -> String {
+        self.prompt.layers()
+    }
+    fn gateway_tool(&self, name: &str) -> bool {
+        if name == "edit_prompt" {
+            return self.prompt.enabled();
+        }
+        self.web.enabled(name)
+            && [name, "output", "approve"]
+                .iter()
+                .all(|s| self.rights.contains(*s))
+    }
+    fn supports(&self, effect: Effect) -> bool {
+        let tool = match effect {
+            Effect::Disclose => return false,
+            Effect::Write => "patch",
+            Effect::Execute => "test",
+            Effect::Read => return true,
+        };
+        self.rights.contains(tool)
+            && self.rights.contains("approve")
+            && self.rights.contains("output")
+            && self.peer.tools.iter().any(|s| s == tool)
+    }
+}
+
+pub(super) fn submit(
+    app: &Arc<App>,
+    client: Client,
+    id: SessionId,
+    request: RequestId,
+    text: String,
+    image: Option<(&str, &[u8])>,
+) -> Result<Reply> {
+    let db = open(&app.dir)?;
+    let scope = Scope::load(&db, &client, id, true)?;
+    let rights = client.rights(&db, &scope.worker)?;
+    if !rights.contains(&format!("model-{}", scope.profile)) {
+        if scope.provider_binding.is_some() {
+            bail!(Problem::Revoked);
+        }
+        bail!("profile denied");
+    }
+    if let Some((choice, _)) = image {
+        let agent = client.agent_id(&db, &app.host_pin, &app.cfg.origin)?;
+        let pinned = super::models::Catalog::new(app, &db, &client)?
+            .pinned(&db, &scope)
+            .context("destination unavailable")?;
+        ensure!(
+            scope.provider_binding.is_some()
+                && rights.contains("image")
+                && pinned.choice(&agent) == choice,
+            "image denied"
+        );
+    }
+    let (provider, remote, quota): (Arc<dyn agent::Provider>, _, _) =
+        if scope.provider_binding.is_some() {
+            let mut remote = app.hub.providers.resolve(&db, &client, &scope)?;
+            if let Some((_, bytes)) = image {
+                remote.attach(bytes)?;
+            }
+            let remote = Arc::new(remote);
+            (remote.clone(), Some(remote), None)
+        } else {
+            let (model, provider) = super::models::direct(app, &client.actor, &scope.profile)?;
+            ensure!(model.revision == scope.destination, "destination changed");
+            (
+                provider.into(),
+                None,
+                Some(app.cfg.profiles[&scope.profile].daily_runs),
+            )
+        };
+    let peer = app.hub.peer(&scope.worker)?;
+    ensure!(peer.root == scope.root, "wrong workspace");
+    let mut store = Store::shared(db, id);
+    let mut live = app.live.lock().unwrap();
+    ensure!(live.len() < 32, "busy");
+    let mut prompt = None;
+    let event = match store.submit_checked(request, text.clone(), |db, run| {
+        Scope::load(db, &client, id, true)?;
+        prompt = Some(super::prompts::pin(db, &scope, &client, run)?);
+        let day = now() as i64 / 86_400_000;
+        if let Some(remote) = &remote {
+            remote.check(db)?;
+            let rights = client.rights(db, &scope.worker)?;
+            ensure!(
+                rights.contains(&format!("model-{}", scope.profile))
+                    && (!remote.has_image() || rights.contains("image")),
+                Problem::Revoked
+            );
+        }
+        if let Some(daily_runs) = quota {
+            let used: u32 = db.query_row(
+                "SELECT count(*) FROM turns WHERE actor=? AND profile=? AND day=?",
+                params![client.actor, scope.profile, day],
+                |r| r.get(0),
+            )?;
+            ensure!(used < daily_runs, "quota exhausted");
+        }
+        db.execute(
+            "INSERT INTO turns VALUES(?,?,?,?,?)",
+            params![run.to_string(), client.actor, client.id, scope.profile, day],
+        )?;
+        Ok(())
+    })? {
+        Submission::Busy => bail!("busy"),
+        Submission::Duplicate(run) => return Ok(Reply::Duplicate { run }),
+        Submission::Started(event) => event,
+    };
+    let run = Arc::new(Live {
+        run: event.run,
+        client,
+        scope,
+        prompt: prompt.context("missing prompt pin")?,
+        cancel: AtomicBool::default(),
+        pending: Mutex::default(),
+        rights,
+        peer,
+        remote,
+        web: app.cfg.web.clone(),
+        dir: app.dir.clone(),
+    });
+    live.insert(id.to_string(), run.clone());
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let start = Instant::now();
+        let mut usage = Usage::default();
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Finish> {
+                let mut history = agent::History::default();
+                store.replay(0, |ev| {
+                    if ev.run != run.run {
+                        history.observe(&ev)
+                    }
+                    Ok(())
+                })?;
+                run.check(None)?;
+                agent::Run {
+                    provider: provider.as_ref(),
+                    worker: run.as_ref(),
+                    cancel: &run.cancel,
+                    history: &history,
+                    usage: &mut usage,
+                }
+                .execute_with(
+                    text,
+                    |kind| {
+                        run.check(None)?;
+                        store.append(run.run, kind)?;
+                        Ok(())
+                    },
+                    || run.check(None).map(|_| ()),
+                    |call, req, deadline| run.dispatch(call, req.action, deadline),
+                )
+            }));
+        let mut live = app.live.lock().unwrap();
+        let result = result.unwrap_or_else(|_| Err(anyhow::anyhow!("agent stopped")));
+        // The monitor can interrupt a blocked HTTP reader or a pending
+        // review. Preserve the cause even if cancellation wins that race.
+        let problem = run
+            .remote
+            .as_ref()
+            .and_then(|_| {
+                run.access()
+                    .err()
+                    .and_then(|e| e.downcast::<Problem>().ok())
+            })
+            .or_else(|| {
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(|e| e.downcast_ref::<Problem>())
+                    .copied()
+            });
+        let reason = if let Some(problem) = problem {
+            let _ = store.append(
+                run.run,
+                EventKind::Notice {
+                    message: problem.to_string(),
+                },
+            );
+            match problem {
+                Problem::Busy | Problem::Quota | Problem::SignInRequired => Finish::Paused,
+                Problem::Revoked => Finish::Cancelled,
+                Problem::Unavailable | Problem::Duplicate | Problem::Interrupted => {
+                    Finish::Interrupted
+                }
+                Problem::InvalidResponse => Finish::Failed,
+            }
+        } else if run.cancel.load(Ordering::Acquire) {
+            Finish::Cancelled
+        } else {
+            result.unwrap_or(Finish::Failed)
+        };
+        usage.elapsed_ms = start.elapsed().as_millis() as u64;
+        if reason == Finish::Failed && problem.is_none() {
+            let _=store.append(run.run,EventKind::Notice{
+                message:"Shared turn stopped. A disconnected action may have an unknown outcome. Check the worker and gateway outcomes before retrying.".into()
+            });
+        }
+        if store
+            .append(run.run, EventKind::Finished { reason, usage })
+            .is_err()
+        {
+            eprintln!(
+                "Could not finish shared run {}. Check gateway storage.",
+                run.run
+            );
+        }
+        live.remove(&id.to_string());
+    });
+    Ok(Reply::Ready)
+}
+
+impl Live {
+    pub fn stop(&self) {
+        self.cancel.store(true, Ordering::Release)
+    }
+    fn access(&self) -> Result<Rights> {
+        let db = open(&self.dir)?;
+        let authorize = || -> Result<Rights> {
+            Scope::load(&db, &self.client, self.scope.id, true)?;
+            let rights = self.client.rights(&db, &self.scope.worker)?;
+            ensure!(
+                rights.contains(&format!("model-{}", self.scope.profile))
+                    && (self.remote.as_ref().is_none_or(|r| !r.has_image())
+                        || rights.contains("image")),
+                "model revoked"
+            );
+            Ok(rights)
+        };
+        if let Some(remote) = &self.remote {
+            let rights = authorize().map_err(|_| Problem::Revoked)?;
+            remote.check(&db)?;
+            Ok(rights)
+        } else {
+            authorize()
+        }
+    }
+    pub fn check(&self, tool: Option<&Tool>) -> Result<Rights> {
+        ensure!(!self.cancel.load(Ordering::Acquire), "cancelled");
+        let current = self.access()?;
+        if let Some(t) = tool {
+            if t.effect() == Effect::Disclose {
+                ensure!(self.gateway_tool(t.name()), "web action unavailable");
+            } else {
+                ensure!(self.peer.tools.iter().any(|s| s == t.name()), "unavailable");
+            }
+            if t.effect() != Effect::Read {
+                ensure!(
+                    current.contains(t.name())
+                        && current.contains("approve")
+                        && current.contains("output")
+                        && self.rights.contains(t.name()),
+                    "tool denied"
+                );
+            }
+            if matches!(t, Tool::Range { .. }) {
+                ensure!(current.contains("output"), "output revoked")
+            }
+        }
+        Ok(current)
+    }
+    pub fn pending(&self, db: &Connection, c: &Client) -> Option<Reply> {
+        let p = self.pending.lock().unwrap();
+        let p = p.as_ref()?;
+        if self.cancel.load(Ordering::Acquire)
+            || p.expires <= now()
+            || self.client.actor != c.actor
+            || self.check(Some(&p.action.tool)).is_err()
+            || !c.rights(db, &self.scope.worker).ok()?.contains("approve")
+        {
+            return None;
+        }
+        Some(Reply::Approval {
+            session: self.scope.id,
+            run: self.run,
+            call: p.call,
+            action: p.action.tool.clone(),
+            review: p.review.clone(),
+            expires_ms: p.expires,
+        })
+    }
+    // A resumed browser must review a still-live proposal against current
+    // worker inputs. Never hold a gateway mutex across the worker round trip.
+    pub fn refresh(self: &Arc<Self>, db: &Connection, c: &Client) -> Result<Reply> {
+        let Some(Reply::Approval { call, review, .. }) = self.pending(db, c) else {
+            bail!("unavailable")
+        };
+        let action = self
+            .pending
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|p| p.call == call)
+            .context("changed")?
+            .action
+            .clone();
+        self.check(Some(&action.tool))?;
+        if action.tool.effect() == Effect::Disclose {
+            ensure!(
+                self.web.review(&action.tool)? == review,
+                "changed disclosure"
+            );
+            return self
+                .pending(db, c)
+                .filter(|p| matches!(p, Reply::Approval {call:id,..} if *id==call))
+                .context("stale");
+        }
+        let deadline =
+            Instant::now() + Duration::from_millis(action.expires.saturating_sub(now()).min(5000));
+        let run = self.clone();
+        let tool = action.tool.clone();
+        let current = self.peer.call(Job::Review { action }, deadline, move || {
+            run.check(Some(&tool)).is_ok()
+        })?;
+        let reply = self.pending(db, c).context("stale")?;
+        ensure!(
+            matches!(&reply,Reply::Approval{call:id,..} if *id==call),
+            "changed"
+        );
+        ensure!(
+            matches!(current,Answer::Review{review:r} if r==review),
+            "changed revision"
+        );
+        Ok(reply)
+    }
+    pub fn decide(&self, db: Connection, c: &Client, call: CallId, approve: bool) -> Result<()> {
+        let mut guard = self.pending.lock().unwrap();
+        let p = guard.as_ref().context("not pending")?;
+        ensure!(
+            self.client.actor == c.actor
+                && p.call == call
+                && p.expires > now()
+                && c.rights(&db, &self.scope.worker)?.contains("approve"),
+            "approval denied"
+        );
+        self.check(Some(&p.action.tool))?;
+        let granted = Store::shared(db, self.scope.id).decide(
+            self.run,
+            call,
+            if approve { "approved" } else { "denied" },
+        )?;
+        guard.take();
+        ensure!(granted == approve, "expired");
+        Ok(())
+    }
+    fn wait(&self, a: &Action, call: CallId, review: &Review, deadline: Instant) -> Result<bool> {
+        let db = open(&self.dir)?;
+        ensure!(
+            self.check(Some(&a.tool))?.contains("approve"),
+            "no approval grant"
+        );
+        db.execute(
+            "INSERT INTO approvals(call,run,actor,target,tool,args_sha256,revision,policy,proposed_ms,expires_ms)
+             VALUES(?,?,?,?,?,?,?,?,?,?)",
+            params![
+                call.to_string(),self.run.to_string(),a.actor,a.worker,a.tool.name(),
+                digest(serde_json::to_vec(a)?),review.revision,format!("{}-{}",a.policy,review.policy),
+                now() as i64,a.expires as i64
+            ])?;
+        *self.pending.lock().unwrap() = Some(Pending {
+            call,
+            action: a.clone(),
+            review: review.clone(),
+            expires: a.expires,
+        });
+        loop {
+            if Instant::now() >= deadline
+                || now() >= a.expires
+                || !self
+                    .check(Some(&a.tool))
+                    .is_ok_and(|r| r.contains("approve"))
+            {
+                let mut guard = self.pending.lock().unwrap();
+                if guard.take().is_some() {
+                    Store::shared(db, self.scope.id).decide(self.run, call, "cancelled")?;
+                }
+                return Ok(false);
+            }
+            if self.pending.lock().unwrap().is_none() {
+                return Ok(db.query_row(
+                    "SELECT decision='approved' FROM approvals WHERE call=?",
+                    [call.to_string()],
+                    |r| r.get(0),
+                )?);
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    fn dispatch(
+        self: &Arc<Self>,
+        call: CallId,
+        tool: Tool,
+        deadline: Instant,
+    ) -> Result<ToolResult> {
+        if matches!(tool, Tool::EditPrompt { .. }) {
+            self.check(None)?;
+            return Ok(self
+                .prompt
+                .edit(
+                    &mut open(&self.dir)?,
+                    &self.client,
+                    self.scope.id,
+                    &tool,
+                    || !self.cancel.load(Ordering::Acquire) && Instant::now() < deadline,
+                )
+                .unwrap_or(ToolResult::Denied));
+        }
+        if self.check(Some(&tool)).is_err() {
+            return Ok(ToolResult::Denied);
+        }
+        let deadline = deadline.min(Instant::now() + Duration::from_secs(60));
+        let action = Action {
+            actor: self.client.actor.clone(),
+            client: self.client.id.clone(),
+            segment: self.client.segment.clone(),
+            worker: self.scope.worker.clone(),
+            session: self.scope.id.into(),
+            run: self.run.into(),
+            call: call.into(),
+            tool: tool.clone(),
+            policy: self.peer.policy.clone(),
+            expires: now()
+                + deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis() as u64,
+        };
+        if tool.effect() == Effect::Disclose {
+            let review = self.web.review(&tool)?;
+            if !self.wait(&action, call, &review, deadline)? {
+                return Ok(ToolResult::Denied);
+            }
+            self.check(Some(&tool))?;
+            open(&self.dir)?.execute(
+                "UPDATE scopes SET outputs=1 WHERE session=?",
+                [self.scope.id.to_string()],
+            )?;
+            let result = self.web.execute(&tool, deadline, || {
+                now() < action.expires && self.check(Some(&tool)).is_ok()
+            });
+            self.check(Some(&tool))?;
+            // A lost reply may follow a successful POST. Leave the approved
+            // outcome unknown on error and stop without a retry.
+            return result;
+        }
+        let rpc = |job| {
+            let run = self.clone();
+            let tool = tool.clone();
+            self.peer.call(job, deadline, move || {
+                run.check(Some(&tool))
+                    .is_ok_and(|r| tool.effect() == Effect::Read || r.contains("approve"))
+            })
+        };
+        let db = open(&self.dir)?;
+        let review = if tool.effect() == Effect::Read {
+            None
+        } else {
+            if !self.check(Some(&tool))?.contains("approve") {
+                return Ok(ToolResult::Denied);
+            }
+            let Answer::Review { review } = rpc(Job::Review {
+                action: action.clone(),
+            })?
+            else {
+                return Ok(ToolResult::Denied);
+            };
+            ensure!(
+                review.detail.len() <= 8192
+                    && review.revision.len() <= 128
+                    && review.policy.len() <= 128,
+                "invalid review"
+            );
+            if !self.wait(&action, call, &review, deadline)? {
+                return Ok(ToolResult::Denied);
+            }
+            db.execute(
+                "UPDATE scopes SET outputs=1 WHERE session=?",
+                [self.scope.id.to_string()],
+            )?;
+            Some(review)
+        };
+        self.check(Some(&tool))?;
+        db.execute(
+            "INSERT INTO calls VALUES(?,?,?,?,'sent',?)",
+            params![
+                call.to_string(),
+                self.run.to_string(),
+                action.worker,
+                self.scope.root,
+                now() as i64
+            ],
+        )?;
+        let answer = rpc(Job::Execute { action, review }).unwrap_or(Answer::Unknown);
+        hub::record(&db, call.into(), &answer)?;
+        self.check(Some(&tool))?;
+        match answer {
+            Answer::Result { result } => {
+                ensure!(result.matches(&tool), "mismatched result");
+                Ok(result)
+            }
+            Answer::Denied => Ok(ToolResult::Denied),
+            _ => bail!("unknown outcome"),
+        }
+    }
+}

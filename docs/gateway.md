@@ -1,0 +1,387 @@
+# Shared gateway
+
+Shared mode is opt-in. Run a Linux or macOS gateway and one outbound worker process per workspace. See [Windows and WSL 2](windows-and-wsl.md#enroll-two-workers) for the platform-specific setup and limitations. A session selects one segment, worker root and model destination. Reopening it keeps that selection. Use a fresh session for another workspace or segment. Start a turn in the terminal or the [browser chat](chat.md). Both use the same gateway session and worker authorization.
+
+For a disposable rehearsal with no account setup, see [Verify](#verify). The instructions below describe a persistent deployment. Use only machines and directories you are authorized to share.
+
+For optional [web tools, attended desktop control and file transfers](operations.md), enable only the corresponding grants and settings. [Installation and recovery](operations.md#build-and-install) cover the user services and the packaged worker binary. Windows supports the paired terminal with a separate Unix gateway.
+
+For outbound-only connections, see the [private relay guide](relay.md). It covers separate customer approval, terminal pairing, mixed or relay-only gateway operation and revocation. The default commands below use direct Tailscale routes.
+
+## Prepare the private network
+
+Install Tailscale on the hosts. Use the gateway's actual Tailscale IPv4 address from `tailscale ip -4`. The example address `100.64.0.42` and DNS name `gateway.example.test` are placeholders. Both listeners bind only that IPv4 address. An unavailable bind fails startup. The TUI pins the HTTPS hostname to this IP. The browser needs DNS that resolves the hostname to the gateway.
+
+Review the complete tailnet policy, including any existing allow-all rules. Adapt these [Tailscale grants](https://tailscale.com/docs/features/access-control/grants/grants-explained) to your groups and tags. Check both allowed and denied paths using [policy examples](https://tailscale.com/docs/reference/examples/grants). Clients need only the HTTPS port. Workers and [providers](#enroll-a-provider) use only the mutual TLS port. Grant each provider host access to that port separately.
+
+```json
+{
+  "grants": [
+    {"src":["group:symbiote-users"], "dst":["tag:symbiote-gateway"], "ip":["tcp:8443"]},
+    {"src":["tag:symbiote-worker"], "dst":["tag:symbiote-gateway"], "ip":["tcp:9443"]}
+  ]
+}
+```
+
+This build terminates TLS directly. Keep public forwarding, Funnel and LAN listeners off. The IPv4 range check cannot establish which interface owns a route. Verify the route and policy yourself. Forwarded user headers convey no Symbiote authority.
+
+For [browser chat](chat.md#build-the-gateway), run `npm --prefix web ci`, `npm --prefix web run build` and `rustup target add wasm32-unknown-unknown` before `cargo build --locked --release --workspace`. Without the frontend build, the browser retains the review-only interface. The gateway embeds the Rust web client when that target is present. Without it the build warns and the browser supports sign-in and pairing only. Examples assume the binaries are on your PATH. For a small outbound worker use `cargo build --locked --release -p symbioted --no-default-features --features remote-worker`. The `worker` feature alone retains offline stdio operation.
+
+## Start the gateway
+
+Use a dedicated non-root service account. All administration uses local filesystem access under that account. Keep service state, model secrets, browser credentials and paired client files outside every exported workspace. Use directories with mode 0700 and files with mode 0600. The database, journal and history are plaintext.
+
+```sh
+umask 077
+G="$HOME/.symbiote-gateway"
+symbioted shared identity "$G" 100.64.0.42
+symbioted shared bootstrap "$G" ari
+symbioted shared invite "$G" sam
+```
+
+The first command creates `identity.key` and `identity.pem` for the mutual TLS listener and prints the SHA-256 fingerprint of the certificate. Keep the key on this host. Each account command prints a confidential, one-use invitation valid for ten minutes. Deliver it privately to that user. Bootstrap creates the first owner once. Every account starts without grants.
+
+Install a browser-trusted certificate chain and matching private key for the HTTPS hostname as `$G/https.pem` and `$G/https.key`. Use PEM format. Keep the same canonical HTTPS origin for every sign-in. The gateway pins that origin in its database. Save this example as `$G/gateway.json` after substituting your address and hostname.
+
+```json
+{
+  "ip": "100.64.0.42",
+  "origin": "https://gateway.example.test:8443",
+  "workers_port": 9443,
+  "profiles": {
+    "mock": {"owner": null, "daily_runs": 100}
+  }
+}
+```
+
+Run `symbioted shared serve "$G"` in the foreground. A second instance cannot claim the same state. Use a separate local shell for administration. Restart to reload gateway settings or TLS files.
+
+To enable a real model, add its name to `profiles` with an explicit account owner such as `"owner":"ari"` for a personal key or `"owner":null` for a shared profile. Put the corresponding [model definition](../README.md#connect-a-model) in `$G/profiles.json`. Use separate definitions and private secret files for different users. Each profile also needs a `model-NAME` grant. The quota counts accepted turns per actor and profile per UTC day, including cancelled turns. Duplicate request IDs do not spend another turn. The model's own token and time limits also apply. A changed destination requires a new chat. The built-in mock needs no model file.
+
+For a gateway using only enrolled providers, omit `profiles` from `gateway.json`. To run more roles on the same machine, give each its own state and identity. [Choose the roles](hosts.md#choose-the-roles) covers combined and single-role builds.
+
+## Enroll a worker
+
+On the worker, use a different non-root account from any co-hosted gateway. Independent consent relies on the OS protecting the worker's files and socket from the gateway. A same-address, same-account deployment fails the independent-consent check. A malicious gateway's claims about its UID cannot establish isolation.
+
+```sh
+umask 077
+W="$HOME/.symbiote-worker"
+symbioted shared identity "$W" alpha
+```
+
+Transfer only the public certificates through a trusted channel. Place the gateway identity certificate at `$W/gateway.pem` and give the gateway administrator the worker identity certificate as `alpha.pem`. Compare each printed fingerprint independently. On the gateway, issue a ten-minute invitation for exactly that worker and fingerprint.
+
+```sh
+symbioted shared enroll "$G" alpha alpha.pem WORKER_FINGERPRINT
+```
+
+Save the invitation alone in `$W/invite` on the worker. It is deleted after the gateway acknowledges enrollment. Put the following configuration in `$W/worker.json`. Set an absolute directory and replace the example gateway address and fingerprint. For a read-only demo, point the directory at a copy of [demo](../demo).
+
+```json
+{
+  "gateway": "100.64.0.42:9443",
+  "fingerprint": "GATEWAY_FINGERPRINT",
+  "worker": "alpha",
+  "workspace": "/srv/example",
+  "sections": ["system"],
+  "patch": false,
+  "test": false,
+  "independent": false
+}
+```
+
+Start `symbioted shared connect "$W"`. The worker checks the gateway certificate and initiates an outbound mutual TLS WebSocket. It exports one root and no inspection sections by default. The local [path policy](../README.md#what-the-worker-can-read) always applies. Keep protected material out of the tree. Changes to the policy file end the connection and cancel the current job. Replace the file atomically. If the new settings are invalid, correct them and restart the worker.
+
+Every patch or test needs gateway approval. Set `independent` to true to require a second decision for every such action. While the worker is awaiting consent, run `symbioted shared consent "$W"` **on that worker**. Inspect the actor, target, exact request and diff or command. Type `YES` once to allow it. All other answers, a missed deadline and a lost connection veto it. A compromised gateway can exercise any delegated access within the worker's limits. Only enable the tools you intend to delegate.
+
+Repeat enrollment with a new directory, identity, name and invitation for another worker. For key rotation, generate a fresh identity in a separate private directory. Use `symbioted shared rotate "$G" alpha NEW_CERT NEW_FINGERPRINT`, stop the old worker, replace its two identity files and install the new invitation. Keep its journal and root. Rotation closes the old connection. Use `symbioted shared unpair "$G" alpha` to remove the identity and its grants. Re-enrollment starts a new binding.
+
+## Enroll a provider
+
+**Locally rehearsed only.** Pairing across machines remains pending. The provider initiates a mutual TLS WebSocket to the existing `workers_port`. The basic setup exchanges account IDs and heartbeats. [Publishing profiles](#publish-profiles-and-pin-sessions) is optional. Only published profiles can serve inference. This connection carries no worker commands. The [standard-stream provider](../README.md#run-a-separate-provider) still works independently.
+
+On Linux or macOS, build with `cargo build --locked --release -p symbioted --no-default-features --features remote-provider`. Use that binary on provider B. Use a gateway build from the same revision on agent host A. Both sides must support the profile limits in the enrollment message. Each connection pins one agent host. [Additional hosts](#share-a-profile-across-agent-hosts) can share a provider state root. Keep this state separate from workers, workspaces and gateway state, even on the same machine.
+
+1. On B, create a fresh provider key and certificate. Keep the key on B.
+
+   ```sh
+   umask 077
+   P="$HOME/.symbiote-provider"
+   symbioted shared provider-identity "$P"
+   ```
+
+2. Transfer B's `identity.pem` to A as `gpu.pem` and A's `identity.pem` to B as `$P/gateway.pem`. Verify both printed SHA-256 fingerprints independently. Use A's mutual TLS identity here. Its browser certificate serves a different port.
+3. On A, choose a registered account. The first command prints its UUID. The second prints a confidential invitation valid for ten minutes. The last command allows A to offer that UUID to this provider.
+
+   ```sh
+   symbioted shared account-id "$G" ari
+   symbioted shared enroll-provider "$G" gpu gpu.pem PROVIDER_FINGERPRINT
+   symbioted shared grant-provider "$G" gpu ari
+   ```
+
+4. Deliver the invitation privately and save it alone in `$P/invite`. On B, put the following in `$P/provider.json`. Replace the address, gateway fingerprint and account UUID. Use mode 0600 for both files.
+
+   ```json
+   {
+     "enabled": true,
+     "provider": "gpu",
+     "gateway": "100.64.0.42:9443",
+     "grants": [
+       {"issuer": "GATEWAY_FINGERPRINT", "account": "ACCOUNT_UUID"}
+     ]
+   }
+   ```
+
+5. On B, run `symbioted shared connect-provider "$P"` in the foreground. A checks the provider name, certificate and invitation. B accepts only the accounts approved on both sides. At least one must match. A rechecks the grants and consumes the invitation in one transaction. B removes the file after acknowledgment and prints `Provider connected.` on standard error. Restart the command to reconnect without an invitation.
+
+**Trust and scope.** B trusts the pinned agent host to identify its registered accounts and authenticate its users. Enrollment establishes which account IDs the host may assert. It provides no independent proof of a user's presence or permission for a model request. A compromised host could assert any of its approved IDs. B derives the issuer from the verified host certificate. An identical UUID from another host has no authority. Account recovery changes the UUID and removes A's provider grants for that account. Repeat the account lookup and authorization on both sides after recovery. Worker permissions, including `model-NAME`, confer no provider access.
+
+**Disable, revoke or rotate.** Both ends check their local policies every 250 ms, even when idle. Grant changes, a silent peer, unreadable policy or any change to `provider.json` end the connection. The command exits and requires an explicit restart. During inference both sides retain the two-second liveness check and the request keeps its own deadline.
+
+- To disable B locally, atomically replace `provider.json` with `enabled` set to `false`. Remove an individual grant there to revoke just that host and account.
+- On A, use `symbioted shared revoke-provider "$G" gpu ari` to remove one grant or `symbioted shared unpair-provider "$G" gpu` to remove the provider identity and all its grants. A same-named worker stays enrolled.
+- To rotate B, create a fresh provider identity in a new directory, verify its fingerprint and run `symbioted shared rotate-provider "$G" gpu NEW_CERT NEW_FINGERPRINT` on A. This preserves A's provider grants, replaces the binding and blocks the old key. Stop the affected provider process and install only the fresh provider identity files and invitation into its original link directory. Preserve the existing policy, verified gateway certificate and usage journal. If A changes keys, verify its new fingerprint before replacing the certificate and issuer grants on B.
+- If enrollment fails, check the role, fingerprints, address, file permissions and matching UUIDs. For an expired invitation or lost acknowledgment, unpair and issue a fresh invitation and grants. Never copy a worker identity or put an invitation on the command line.
+
+### Publish profiles and pin sessions
+
+On B, save the [model definitions](../README.md#connect-a-model) in `$P/profiles.json` with mode 0600. Keep the endpoint path, private IP pin, trust anchor and secret files on B. To offer the example `chat` profile to Ari in `lab`, replace `$P/provider.json` with the following policy. Use the same verified issuer and account UUID as in enrollment.
+
+```json
+{
+  "enabled": true,
+  "provider": "gpu",
+  "gateway": "100.64.0.42:9443",
+  "profiles": {
+    "chat": {"owner": "ACCOUNT_UUID", "billing_owner": "ari"}
+  },
+  "grants": [
+    {
+      "issuer": "GATEWAY_FINGERPRINT",
+      "account": "ACCOUNT_UUID",
+      "profiles": {"chat": ["lab"]}
+    }
+  ]
+}
+```
+
+The top-level `profiles` map selects what B may publish. Each entry requires an owner UUID or an explicit `null` for a team profile. The public `billing_owner` label identifies who pays. Use 1–48 ASCII letters, digits, hyphens or underscores. Each grant lists the segments allowed for each profile. A personal profile stays restricted to its owner even if another grant lists it. Omitted maps publish nothing. The provider sends up to 32 profiles within the 64 KiB enrollment frame. Changes to the policy, published model file or configured CA file close the connection. Run `symbioted shared connect-provider "$P"` again after changes.
+
+On A, keep the `grant-provider` authorization and add a separate model grant on the selected worker. A direct `model-chat` grant covers only A's own profile.
+
+```sh
+symbioted shared grant "$G" ari lab alpha member,discover,read,history,model-gpu/chat
+```
+
+From the [paired terminal](#give-each-client-a-scope), inspect the recipients before choosing a session.
+
+```sh
+symbiote shared --client "$C" --list
+symbiote shared --client "$C" --worker alpha --provider gpu/chat --new
+symbiote shared --client "$C" --session UUID
+```
+
+Each worker lists authorized selectors under `profiles` and public details under `models`. Check the provider device, destination class and origin, model ID, billing owner, features, context size and disclosure policy. For `gpu/chat`, a loopback origin means the model runs on `gpu`. For direct profiles the gateway is the provider. Shared direct profiles show `gateway` as billing owner and the offline mock shows `none`.
+
+Without `--new`, the terminal opens the latest matching session or creates a fresh one. The gateway pins the provider enrollment and a destination revision alongside the existing owner, segment and workspace. Replacing the provider, changing the model or endpoint, switching the trusted CA or tailnet IP, or changing ownership, billing, features or disclosure requires a fresh session. Rotating a secret alone preserves the pin. Existing direct sessions retain their original destination and history on upgrade.
+
+To use a personal subscription through the signed-in application on B, see [Ollama Cloud setup and reauthorization](hosts.md#use-a-personal-ollama-cloud-subscription). This provider-only option publishes a hosted, prompt-only model. Its policy requires one subscriber and issuing host.
+
+### Run a turn through the provider
+
+Open the pinned session in the paired terminal. Check the provider, endpoint origin and disclosure policy in the header, then type a prompt and press **Enter**. Press **Esc** to cancel. A keeps the session and records text as it arrives. B receives the prompt and context even if its model runs on loopback. Only B loads the model credential and contacts its configured endpoint. The proxy disables HTTP redirects, retries and system proxies.
+
+- With `prompt_only`, B accepts instructions, conversation history and the current prompt. Both hosts reject tool definitions and results.
+- With `workspace`, A selects tools from the profile and the actor’s grants. Both hosts use the same built-in schemas. B returns a tool request only after the full stream passes validation. A checks it again and coordinates any required review. Worker C has the final veto over workspace actions. A can include the resulting preview in the next model call.
+- For a reviewed edit, enable `patch` in the workspace profile and worker policy. Grant the actor `patch,approve,output` on A in addition to the model and session grants above. Review the exact replacement before approving.
+
+A reserves the reply allowance and tries to compact history if the context exceeds the model budget or 64 KiB frame. B enforces its local limits and the request deadline. Keep the host clocks synchronized. One connection handles one inference call at a time with up to four queued. B waits for acknowledgments after eight outstanding text chunks. Cancelling a run closes the active model request. A partial reply can remain in history, and the endpoint may have already charged for the request.
+
+Discovery, selection and reconnects make zero inference calls. If the provider goes offline or access changes, authorized history remains available by ID with the destination hidden. A shared chat never grants model access. To use another provider or a direct profile, open another session explicitly.
+
+### Send a PNG and reuse context
+
+Use matching customer builds on the terminal, A and B. Both features are optional. On B, set `outbound` to `workspace` in an enrolled Chat Completions profile. Add `"compact"` to its `features` to enable context compression and reuse. Add `"images"` only when the selected endpoint supports inline PNG data URLs and is approved to receive the image on **every model call in the turn**. For example, `["read","usage","images","compact"]` also enables reads and usage reporting. Reconnect B and open a fresh session after changing features. Older peers can reject the new feature names. Remove both features and reconnect for the original text protocol.
+
+On A, grant image submission separately from provider and model access. This permission applies to the actor, segment and worker. The CLI still requires the exact destination choice for each upload.
+
+```sh
+symbioted shared grant "$G" ari lab alpha image
+```
+
+On the paired terminal, run `symbiote shared --client "$C" --list`. Verify the model, origin, disclosure policy and billing owner. Set `CHOICE` to the matching value under `providers[].choices["gpu/chat"]`, and `SESSION` to a session already pinned to that profile. Review the entire image before sending, including any transparent regions. Supply the prompt on standard input.
+
+```sh
+printf '%s' 'Summarize the highlighted rows.' |
+  symbiote image --client "$C" --session "$SESSION" --choice "$CHOICE" --png ./sample.png
+symbiote shared --client "$C" --session "$SESSION"
+```
+
+The first command submits once. Use the second to follow the run and review actions. A submission timeout or partial reply can leave the outcome uncertain. Check the session and provider ledger before considering any new submission. Never resubmit automatically. Revoke with `symbioted shared revoke "$G" ari lab alpha image`. Existing model, segment and enrollment checks remain in force.
+
+- The [terminal](../symbiote/src/shared.rs) accepts one non-interlaced 8-bit RGB or RGBA PNG up to 2 MiB, 4,096 pixels on either axis and 4,194,304 pixels total. It tries lossless compression and strips supported metadata, including color profiles. Pixel samples are preserved, although color rendering can change. Other formats, animation, unsupported chunks and oversized files fail closed. The [browser composer](chat.md#run-a-session) can prepare a PNG for this route. Subscription profiles do not support image uploads.
+- The [gateway](../symbioted/src/shared/api.rs) admits four concurrent uploads, with a 15-second body timeout. Only paired bearer clients can submit. The gateway keeps image bytes in memory for the turn. History includes the prompt, generated text and tool events. Reopening the chat does not recreate the attachment. B sends the entire vendor request on every call, including the base64 image. The full serialized body counts toward the existing context, run and quota estimates. Budget for each follow-up call. The endpoint may retain data under its own policy.
+- The [provider transport](../symbioted/src/shared/provider/transfer.rs) keeps the original 64 KiB limit for a complete inference envelope and transfers PNG data separately in 32 KiB binary fragments. Both endpoints validate the image. Staging has a two-second limit, so large files on slow links may interrupt the provider connection. Supervise a new connection with the original pins. Route changes are explicit and apply to new work.
+- With `compact`, text-only envelopes of 1 KiB or less still use the original single-message path. For larger requests and images, B keeps one previous request and at most one image in memory per pinned link for up to 60 seconds. A session, account, segment, profile or destination mismatch gives a cold transfer. A fresh link starts empty. B acknowledges the available version and matching image before A sends data. A sends the changed suffix of the serialized context only for a matching version, and tries zlib compression when useful. A missing version or image gets a full replacement before dispatch. B checks the reconstructed bytes, authorization, deadline and quota before inference. Reuse never runs a tool or contacts the model by itself.
+
+### Set quotas on B
+
+Configure a private `quota` inside each entry in `$P/provider.json` under `profiles`. For example, this team profile admits up to 40 calls and reserves up to 100,000 tokens per UTC day across all approved hosts and accounts.
+
+```json
+{
+  "owner": null,
+  "billing_owner": "lab",
+  "quota": {"daily_calls": 40, "daily_tokens": 100000, "concurrent": 2}
+}
+```
+
+Omitting `quota` or a field uses **100 calls, 1,000,000 tokens and one concurrent request**. The call ceiling can be 0–10,000 and concurrency 1–32. A zero daily allowance stops inference. A reviewed edit typically consumes two calls, one for the proposal and one for the response after the worker acts. A refusal on that second call leaves a completed edit in place. These limits cover the enrolled proxy only. The separate standard-stream command is for trusted local use.
+
+B checks the issuer, account, segment, publication and pinned destination for each call. It validates the request before reserving its estimated input and full requested reply. On success it charges the larger of the estimate and reported count for each side. Estimates use one token per four serialized bytes, rounded up. A vendor can report more than the reservation. B charges the overage against subsequent admissions. Actual vendor charges can therefore exceed this estimate.
+
+Keep `$P/usage` on a private local filesystem with file locking. Each profile has a journal per UTC day numbered from the Unix epoch. A `reserved` record without a matching `settled` record, or a settlement with `uncertain: true`, retains at least the full reservation. A crash releases the concurrent slot. Request markers in `usage/.seen` block duplicates from that issuer across restarts and day boundaries. The journal contains opaque request digests and numeric accounting data. It omits prompts, responses and credentials.
+
+Keep the usage directory through upgrades and provider identity rotation. Monitor disk usage, including one small marker per admitted call. Stop all connections before backing up B. A gateway snapshot does not include B's ledger or credentials. If the journal is corrupt or unwritable, correct storage or restore a known current copy before enabling inference. Deleting accounting files or restoring an older copy loses usage and replay protection.
+
+### Share a profile across agent hosts
+
+Use one provider state root and one process per pinned host. Add a top-level `"hosts": {"west": "100.64.0.43:9443"}` to the existing policy. The primary host still uses `gateway`. Add the second host's issuer, its account UUID and its exact profile and segment grants to `grants`. With multiple hosts or issuers, a personal publication also needs `"owner_issuer": "GATEWAY_FINGERPRINT"` alongside its owner UUID. B hides an ambiguous personal profile. A team publication requires an explicit null owner.
+
+1. Generate a separate link identity with `symbioted shared provider-identity "$P/hosts/west"`. Repeat [enrollment](#enroll-a-provider) on the second gateway with that public certificate and the same provider name. Put its verified `gateway.pem` and single-use `invite` under `$P/hosts/west`.
+2. Keep the shared `provider.json`, `profiles.json` and `usage` in `$P`. Run `symbioted shared connect-provider "$P"` and `symbioted shared connect-provider "$P" west` separately. Restart each affected process after changing the shared policy.
+3. Check discovery from each account. Only deliberate team grants should expose the same profile on both hosts. Limits apply by profile name within this state root. A second root or alias creates separate accounting.
+
+### Troubleshoot and roll back
+
+| Terminal message | What to check |
+| --- | --- |
+| Provider unavailable | Check B's foreground process, private route, both pins, protected files and ledger permissions. Reconnect the original link explicitly. |
+| Provider access revoked or profile changed | Check account recovery, provider and worker grants on A and the issuer, owner and segment on B. Select a fresh session if the pinned destination changed. |
+| Provider quota exhausted or busy | Check the UTC allowance and active calls on B. No extra call was sent for a refused request. |
+| Inference interrupted or duplicate blocked | Compare B's journal with the endpoint's counts before deciding whether to submit anything else. A partial reply is not a completed tool request. |
+
+To disable the proxy, set `enabled` to false in an atomic replacement of B's private policy, then stop any service configured to restart it. For permanent removal, run `symbioted shared unpair-provider "$G" gpu` on each gateway. Leave C's journal intact. Inspect `symbioted shared outcomes "$G"` for work that may already have started. A disconnected review expires and a reconnect cannot authorize that proposal.
+
+Reopen the old chat by ID with `symbiote shared --client "$C" --session UUID`. History remains subject to its original account, sharing, segment, worker and output permissions. For a fresh direct chat, use an independently configured profile already granted on A, for example `symbiote shared --client "$C" --worker alpha --provider mock --new`. Confirm the destination before sending a prompt. Do not transfer B's key, migrate a live turn or automatically retry an uncertain charge. There is no fallback from local to hosted inference.
+
+## Give each client a scope
+
+Run the following on the gateway to share read-only access to `alpha` in `lab`. The owner can share individual chats. Sam's access to those chats still needs a separate invitation from their owner.
+
+```sh
+symbioted shared grant "$G" ari lab alpha member,discover,read,history,model-mock,inspect-system,manage
+symbioted shared grant "$G" sam lab alpha member,discover,read,history,model-mock
+```
+
+| Permission | What it allows |
+| --- | --- |
+| `member`, `discover` | Both are required to see or use this worker in this segment. |
+| `inspect-system`, `inspect-gpus`, `inspect-software`, `inspect-network`, `inspect-tasks` | Each requires the matching worker setting. A multi-section query fails as a whole on any denial. |
+| `read`, `history` | Both are required to open a chat and see its source data. |
+| `model-NAME` | Use the named direct profile if its owner and quota allow it. |
+| `model-DEVICE/NAME` | Discover, pin and use an enrolled provider's profile when both hosts authorize the account and B allows this segment. |
+| `image` | [Submit a PNG](#send-a-png-and-reuse-context) to an authorized image-capable enrolled provider. |
+| `output` | Read tool artifacts and sessions containing reviewed-action outputs. |
+| `patch`, `test` | Request the specific action where the model profile and worker both support it. Tests also require the [Linux sandbox](../README.md#review-an-action). |
+| `approve` | Review and decide once on your own actions from a paired client or signed-in browser in the same segment. Requires the corresponding tool and output grants. |
+| `web_search`, `fetch_page`, `browser` | Approve each external disclosure separately. Requires an enabled hosted profile, gateway settings, `output` and `approve`. |
+| `transfer` | Preview and approve one create-only transfer. Both endpoints need `read`, `approve`, `transfer` and opted-in workers. |
+| `desktop` | Request one local consent prompt for a capture or click. Requires `read` and an opted-in Mac worker. |
+| `terminal` | Start a [time-limited interactive shell](optional-features.md#interactive-linux-terminal) with `read`, worker opt-in and separate consent at both ends. |
+| `phone-file` | Offer or read one [selected text file](optional-features.md#offer-one-text-file) on a paired phone worker in the same account and segment. |
+| `manage` | Set viewer or contributor access on sessions you own. Account and segment administration stays local. |
+
+For example, to let Ari request Linux tests through a configured `dev` profile, enable `test` on that worker and grant `model-dev,test,output,approve` in addition to the read grants. Use `symbioted shared revoke "$G" ari lab alpha test` to withdraw the tool. The worker retains the final veto.
+
+On a client, choose a private path for a new credential. Use a distinct file for each device and segment.
+
+```sh
+umask 077
+C="$HOME/.symbiote-lab.json"
+symbiote pair --origin https://gateway.example.test:8443 --ip 100.64.0.42 \
+  --segment lab --label laptop --client "$C"
+symbiote shared --client "$C" --list
+symbiote shared --client "$C" --worker alpha --provider mock --new
+```
+
+Open the printed URL in a browser supporting [passkeys and WebAuthn JSON methods](https://developer.mozilla.org/en-US/docs/Web/API/PublicKeyCredential/parseCreationOptionsFromJSON_static). Enter the account and invitation for registration or recovery. Leave the invitation blank for subsequent sign-in. Check the client label, code and segment before confirming. Codes are valid for two minutes and require the requesting terminal's secret. Browser sessions last one hour, terminal credentials 30 days. For a private HTTPS issuer, configure browser trust and supply `--ca ISSUER.pem` when pairing the terminal.
+
+Use Tab to inspect a section, Ctrl+Y to approve once, N to deny, Esc to cancel and Ctrl+Q to detach. Reopen a chat with `symbiote shared --client "$C" --session UUID`. To give Sam access, run `symbiote share --client "$C" --session UUID --actor sam --role view` and tell Sam the session ID. Use `contribute` to allow new turns or `remove` to withdraw access. The contributor uses their own permissions. All events, extracted checkpoints and artifacts inherit the session's source requirements. Loss of a required grant blocks the whole history.
+
+List client IDs with `symbioted shared clients "$G"`. Use `symbioted shared revoke-client "$G" CLIENT_UUID` to revoke one client or `symbioted shared recover "$G" ari` to invalidate that account's existing passkey, invitations and clients and issue a new registration invitation.
+
+## Choose among paired agent hosts
+
+Use [the host directory](hosts.md#select-a-host-and-model) to register each client file under a local name. `symbiote hosts --store DIR list` shows authorized devices and models. `symbiote hosts --store DIR prefer NAME --provider DEVICE/PROFILE` sets a default. Use `symbiote shared --store DIR --host NAME --worker WORKER --new` for a one-time selection. Reopen with `symbiote shared --store DIR --session UUID` even after changing the default. The existing `--client` commands still work.
+
+## Review a run in the browser
+
+Open the gateway's trusted HTTPS origin and sign in with a passkey. To review a terminal run, use the initiating account. To install, use the browser's install or home-screen action on Android, or Share → Add to Home Screen in Safari on iOS. Open the installed app and sign in there if prompted. Verify that locking the phone and reopening the app preserves the session on your device.
+
+Choose a segment in the account menu. Start a **New session** with an authorized worker and gateway provider or open an existing session. Use **Refresh sessions** to pick up new terminal sessions. The live view shows the most recent 200 activity entries. The full durable stream remains on the gateway. Open **Session details → Inspect worker** to sample a granted section while the panel is visible. The panel clears on disconnection, loss of permission or when hidden.
+
+Before choosing **Approve once** or **Deny**, verify the account, worker, workspace, model destination and command or diff. Expand **Exact arguments and revisions** for the full typed request, policy, revision and call ID. The browser fetches the current worker review on resume and again before deciding. If the request changed, inspect the latest state and start a fresh turn as needed. **Cancel run** requests cancellation. A worker that requires independent confirmation still needs its local decision.
+
+The service worker caches only the public shell, icons, manifest, JavaScript, CSS and WebAssembly. Assistant text supports Markdown and math. Raw HTML, tool output, inspection reports and approvals are rendered as text. Offline and hidden views disable action controls. No command is queued for reconnect. Sign out to revoke the browser cookie. Terminal pairings remain independent.
+
+For native apps, follow the [phone installation and pairing guide](optional-features.md#native-clients). Use a separate pairing for each installation. The [prompt revision commands](optional-features.md#personal-prompt-revisions) manage your personal instructions from a paired terminal.
+
+## Disconnects and recovery
+
+Idle workers and providers probe the gateway after 60 quiet seconds on direct connections and 240 seconds by default on relayed connections. An authenticated message restarts the timer. An unanswered probe closes the connection after five more seconds. A silent peer can appear online during this window. Work can start immediately on an established connection. [Relayed links](relay.md#configure-idle-presence) can override the idle interval.
+
+Closing a client does not cancel its turn. Closing the gateway interrupts remote work and invalidates pending approvals. During execution the gateway rechecks authorization and sends a renewal for the current job every 250 ms. Only that renewal can extend the two-second worker lease. Presence traffic and terminal input have no such authority. The watchdog reserves one interval for cleanup. After a restart, a worker reports the recorded outcome for each outstanding call ID. No dispatch is automatically retried.
+
+Check `symbioted shared outcomes "$G"` for the 100 most recent calls. An accepted call without a durable result remains `unknown`. Inspect the worker before asking for another action. Cancellation cannot undo a completed effect. Keep the worker's `journal` directory across restarts and key rotation. Monitor disk use for the worker journal and gateway. The [offline maintenance tool](operations.md#retention-and-recovery) can prune old shared sessions.
+
+For local work during an outage, explicitly start `symbiote local --workspace ./demo --provider mock --new`. Standalone history and credentials are separate.
+
+## Client API
+
+Terminals use their paired bearer credential over HTTPS. Browsers use the one-hour secure, HTTP-only, same-site cookie issued by passkey sign-in. A same-origin `POST /auth` with `{"op":"session"}` returns the account, available segments and a session-bound CSRF token. Send it as `X-Symbiote-CSRF` on browser API calls, pairing review and confirmation, and sign-out. Set `X-Symbiote-Segment` on browser `/v1` requests and `X-Symbiote-Revision` from the current review on decisions. Cookie-authenticated POSTs require the configured origin. Never log credentials or CSRF tokens. Administrative operations have no remote route.
+
+| Endpoint | Contract |
+| --- | --- |
+| `GET /v1/discover` | Actor, segment, `agent_host` with origin and opaque account-scoped ID, `providers` with direct or enrolled status and opaque selector choices, and `workers` with availability, models, inspection grants and tools. Each worker lists only its own granted models. Provider presence does not test the model endpoint or vendor sign-in. |
+| `GET /v1/sessions` | Up to 256 recent owned or shared sessions in this segment, filtered through the same source checks as replay. Browser responses include authorized previews, access flags and personal organization. |
+| `POST /v1/organize` | Browser only. Create, rename or remove a personal workspace, or edit a session’s title, pin, archive and workspace. Grouping requires the same account, segment, worker and root. |
+| `GET /v1/pending?session=UUID` | Fresh approval frame for the initiating account only, after comparing the worker's current review to the original. |
+| `GET /v1/sync?session=UUID&after=N` | Up to 64 ordered event frames, followed by a ready frame when caught up. A pending call ID prompts a fresh review. |
+| `POST /v1/prompt` | Session and owner action for [personal prompt revisions](optional-features.md#personal-prompt-revisions). The owner always comes from the current client. |
+| `POST /v1/phone` | Paired foreground file enrollment, lease polling, single completion, disablement or one read by a second client. |
+| `POST /v1/terminal` | Paired shell preview, explicit consent, ordered exchanges and stop. Terminal IDs are independent of agent approvals. |
+| `POST /v1/image` | Paired bearer client or signed-in browser with CSRF and segment headers. Use `application/octet-stream` with `X-Symbiote-Destination` set to the discovered choice. Send one bounded newline-terminated versioned `submit` frame immediately followed by one metadata-free PNG. Existing submit ID deduplication applies. |
+| `POST /v1/command` | One newline-terminated [versioned frame](../symbioted/src/protocol.rs) containing a [command](../symbioted/src/protocol/chat.rs). Open with `?worker=alpha&profile=mock` or `?worker=alpha&profile=gpu%2Fchat` for new or latest selection. Omit worker and profile on ID opens. An optional `agent` on open must match the current host and account scope. A saved model preference sends its `choice` alongside `agent`, worker and profile for new or latest selection. The server compares these values after authentication and still checks all grants. Subsequent commands take no target parameters. |
+| `GET /v1/events?session=UUID&after=N` | SSE carries versioned replies. Read `X-Symbiote-Target` on every connection and hide prompt entry when `X-Symbiote-History-Only` is `1`. Only durable events advance the sequence. Resume via `after` or `Last-Event-ID`. Streams rotate after 60 seconds. Add `&export=true` to stop at the end of saved history. |
+| `GET /v1/artifact?session=UUID&sequence=N` | Authorized bounded tool result for one event. |
+| `POST /v1/device` | [Typed paired-terminal requests](../symbioted/src/protocol/device.rs) for a transfer preview, decision, attended request or attendance renewal. No browser access. |
+| `POST /v1/share` | JSON fields `session`, `actor` and `role` with the same choices as the CLI. |
+
+Commands, worker frames and provider frames are limited to 64 KiB. Each listener admits at most 64 concurrent connections. The gateway limits active turns to 32 and serializes turns per session. Each worker runs one job with up to four waiting requests. A disconnected stream resumes from SQLite. Inspection data never enters that log or a model request.
+
+## Verify
+
+On Linux with Docker and nested user namespaces available, run the isolated rehearsal from the repository root.
+
+```sh
+rustup target add wasm32-unknown-unknown
+npm --prefix web ci
+npm --prefix web run build
+cargo build --locked --workspace --features symbioted/remote-provider
+SYMBIOTE_TEST_PROVIDER=1 scripts/check-shared.sh
+scripts/check-web.sh
+scripts/check-phase7.sh
+scripts/check-phase9.sh
+```
+
+The [harness](../scripts/check-shared.py) uses fresh software passkeys, synthetic files, two accounts, two workers, two segments, a loopback model and a real pseudo-terminal. A disposable network namespace supplies the test address. Gateway and worker processes run under separate unprivileged accounts. The script freezes the gateway during a write and a test, checks the journal, restarts and checks for duplicates.
+
+With `SYMBIOTE_TEST_PROVIDER=1`, the [provider checks](../scripts/check_phase7.py) also run under a third service account. They verify identity and account restrictions, invitation replay rejection, local disablement, key rotation and live revocation. Two providers and a direct profile share a name. Discovery, terminal selection, replay, reconnect and destination changes must generate zero calls. Separate loopback and recording HTTPS fixtures check live text, usage, deadlines, cancellation, disclosure and one approved edit with fragmented arguments. Interrupted, malformed, mixed and unauthorized tool calls must never reach the worker. Omit the variable for a default build.
+
+The [split rehearsal](../scripts/check-phase7.sh) builds separate role binaries. It adds gateway loss after a worker write to the [quota and interruption cases](../scripts/phase7_rehearsal.py). It also runs the [host selection checks](hosts.md#check-the-configuration). See [provider testing](provider-testing.md) for the optional local model and physical rehearsal.
+
+The [browser rehearsal](windows-and-wsl.md#browser-checks) adds a real passkey ceremony with a virtual authenticator, a temporary Chromium install, a second WebKit client, an isolated test and audit assertions.
+
+For a single-machine tailnet check with Python `cryptography` and `cbor2` installed, run `python3 scripts/check-shared.py target/debug/symbioted "$(tailscale ip -4)"`. This temporarily opens two authenticated listeners on that address. It skips the separate-account consent case and omits Linux commands on unsupported hosts. This does not verify routing between physical hosts, the deployed tailnet policy or a hardware authenticator.

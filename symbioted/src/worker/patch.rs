@@ -1,0 +1,130 @@
+//! Single replacement against a specific regular file. All operations are
+//! relative to verified directory descriptors, including staging and rename.
+use super::*;
+use crate::protocol::{Permit, Review};
+use rustix::fs::{fchmod, renameat, unlinkat};
+use sha2::{Digest, Sha256};
+use std::io::Write;
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
+
+struct Edit<'a> {
+    parent: File,
+    name: &'a str,
+    original: File,
+    replacement: String,
+    review: Review,
+}
+
+impl Worker {
+    fn edit<'a>(&self, action: &'a Tool) -> Result<Edit<'a>> {
+        let Tool::Patch {
+            path,
+            before,
+            after,
+        } = action
+        else {
+            anyhow::bail!("expected patch")
+        };
+        self.check_root()?;
+        action.validate()?;
+        ensure!(!path.starts_with("./"), "noncanonical path");
+        let (dir, name) = path.rsplit_once('/').unwrap_or((".", path));
+        let parent = self.resolve(dir)?;
+        let original = self.child(&parent, name)?;
+        let meta = original.metadata()?;
+        ensure!(
+            meta.is_file()
+                && meta.len() <= 128 * 1024
+                && meta.uid() == rustix::process::geteuid().as_raw()
+                && meta.mode() & 0o7200 == 0o200,
+            "not editable"
+        );
+        let mut text = String::new();
+        (&original).take(128 * 1024 + 1).read_to_string(&mut text)?;
+        ensure!(
+            text.len() as u64 == meta.len()
+                && !text.contains('\0')
+                && text.find(before).is_some()
+                && text.find(before) == text.rfind(before),
+            "ambiguous or stale edit"
+        );
+        let replacement = text.replacen(before, after, 1);
+        let detail = similar::TextDiff::configure()
+            .timeout(Duration::from_millis(100))
+            .diff_lines(&text, &replacement)
+            .unified_diff()
+            .header(path, path)
+            .to_string();
+        ensure!(detail.len() <= 8192, "diff too large");
+        let mut digest = Sha256::new();
+        digest.update(serde_json::to_vec(&(
+            path,
+            parent.metadata()?.ino(),
+            meta.dev(),
+            meta.ino(),
+            meta.mode(),
+            meta.mtime(),
+            meta.mtime_nsec(),
+        ))?);
+        digest.update(text);
+        let review = Review {
+            policy: "local-patch-v1".into(),
+            revision: format!("{:x}", digest.finalize()),
+            detail,
+        };
+        Ok(Edit {
+            parent,
+            name,
+            original,
+            replacement,
+            review,
+        })
+    }
+
+    pub(super) fn review_patch(&self, action: &Tool) -> Result<Review> {
+        Ok(self.edit(action)?.review)
+    }
+
+    pub(super) fn apply(
+        &self,
+        permit: &Permit,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<ToolResult> {
+        let action = &permit.request().action;
+        let edit = self.edit(action)?;
+        edit.original.try_lock()?;
+        ensure!(permit.valid(&edit.review, cancel), "review expired");
+        let stage = format!(".symbiote-{}", uuid::Uuid::new_v4());
+        let mut output = File::from(openat(
+            &edit.parent,
+            stage.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
+        let result = (|| {
+            output.write_all(edit.replacement.as_bytes())?;
+            fchmod(
+                &output,
+                Mode::from_raw_mode((edit.original.metadata()?.mode() & 0o777) as _),
+            )?;
+            output.sync_all()?;
+            let current = self.edit(action)?;
+            let staged = statat(&edit.parent, stage.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+            ensure!(
+                staged.st_ino == output.metadata()?.ino()
+                    && staged.st_nlink == 1
+                    && permit.valid(&current.review, cancel)
+                    && Instant::now() < deadline,
+                "stale patch"
+            );
+            renameat(&edit.parent, stage.as_str(), &edit.parent, edit.name)?;
+            Ok(ToolResult::Applied)
+        })();
+        if result.is_err() {
+            let _ = unlinkat(&edit.parent, stage.as_str(), AtFlags::empty());
+        }
+        result
+    }
+}

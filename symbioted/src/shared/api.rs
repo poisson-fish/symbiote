@@ -1,0 +1,1076 @@
+//! HTTPS commands reuse local frames. SSE reads the durable cursor directly,
+//! so a slow client cannot block a turn or create an unbounded event backlog.
+use super::{
+    accounts::{self, Accounts},
+    hub::Hub,
+    models::Catalog,
+    provider::Problem,
+    runs::{self, Live},
+    state::{self, Client, Config, Scope, open},
+    *,
+};
+use crate::{protocol::*, store::Store};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Query, Request, State},
+    http::{HeaderMap, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response, Sse, sse},
+    routing::{get, post},
+};
+use hyper_util::{
+    rt::{TokioIo, TokioTimer},
+    service::TowerToHyperService,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap},
+    convert::Infallible,
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+use tokio::{
+    net::TcpListener,
+    sync::Semaphore,
+    time::{sleep, timeout},
+};
+use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
+
+pub(super) struct App {
+    pub(super) host_pin: String,
+    uploads: Arc<Semaphore>,
+    pub dir: PathBuf,
+    pub cfg: Config,
+    pub terminals: super::terminal::Sessions,
+    pub phones: super::phones::Phones,
+    pub attendance: super::devices::Attendance,
+    pub auth: Accounts,
+    pub hub: Hub,
+    pub live: Mutex<HashMap<String, Arc<Live>>>,
+}
+impl App {
+    pub(super) fn client(&self, headers: &HeaderMap) -> Result<(Connection, Client)> {
+        let db = open(&self.dir)?;
+        if !headers.contains_key(header::AUTHORIZATION) {
+            let (id, actor) = accounts::verified(&db, headers)?;
+            let segment = headers
+                .get("x-symbiote-segment")
+                .context("choose a segment")?
+                .to_str()?;
+            name(segment)?;
+            return Ok((
+                db,
+                Client {
+                    id,
+                    actor,
+                    segment: segment.into(),
+                    browser: true,
+                },
+            ));
+        }
+        let secret = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.strip_prefix("Bearer "))
+            .context("authentication required")?;
+        let client = Client::from_token(&db, secret)?;
+        Ok((db, client))
+    }
+    fn recover(&self, db: &Connection) -> Result<()> {
+        db.execute(
+            "INSERT OR IGNORE INTO settings VALUES ('origin',?)",
+            [&self.cfg.origin],
+        )?;
+        db.query_row(
+            "SELECT 1 FROM settings WHERE name='origin' AND value=?",
+            [&self.cfg.origin],
+            |_| Ok(()),
+        )
+        .context("gateway origin changed")?;
+        db.execute("UPDATE operations SET status=CASE status WHEN 'pending' THEN 'expired' ELSE 'unknown' END WHERE status IN ('pending','sent')",[])?;
+        let mut q = db.prepare("SELECT session,id FROM runs WHERE finished=0")?;
+        let pending = q
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (session, run) in pending {
+            Store::shared(open(&self.dir)?, session.parse()?).append(
+                run.parse()?,
+                EventKind::Finished {
+                    reason: Finish::Interrupted,
+                    usage: Usage::default(),
+                },
+            )?;
+        }
+        db.execute("UPDATE calls SET status='unknown' WHERE status='sent'", [])?;
+        Ok(())
+    }
+}
+async fn protect(State(app): State<Arc<App>>, req: Request, next: Next) -> Response {
+    let h = req.headers();
+    let origin = h.get(header::ORIGIN);
+    let cookie_post = h.contains_key(header::COOKIE) && req.method() == axum::http::Method::POST;
+    let mut res = if origin.is_some_and(|v| v != app.cfg.origin.as_str())
+        || (cookie_post && origin.is_none())
+        || (h.contains_key(header::COOKIE)
+            && h.get("sec-fetch-site")
+                .is_some_and(|v| v != "same-origin" && v != "none"))
+    {
+        StatusCode::FORBIDDEN.into_response()
+    } else {
+        next.run(req).await
+    };
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        concat!(
+            "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'self'; ",
+            "worker-src 'self'; img-src 'self' blob:; font-src 'self'; manifest-src 'self'; ",
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        )
+        .parse()
+        .unwrap(),
+    );
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, "nosniff".parse().unwrap());
+    h.insert(header::REFERRER_POLICY, "no-referrer".parse().unwrap());
+    res
+}
+async fn serve_https<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
+    accept: TlsAcceptor,
+    router: axum::Router,
+) {
+    let Ok(Ok(tls)) = timeout(Duration::from_secs(5), accept.accept(stream)).await else {
+        return;
+    };
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(5))
+        .max_buf_size(MAX_FRAME);
+    let conn = builder.serve_connection(TokioIo::new(tls), TowerToHyperService::new(router));
+    let _ = timeout(Duration::from_secs(90), conn).await;
+}
+
+pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -> Result<()> {
+    let _lock = lock(&dir)?;
+    let mut cfg: Config = serde_json::from_slice(&read(&dir.join("gateway.json"))?)?;
+    tailnet(cfg.ip)?;
+    cfg.web.prepare()?;
+    let auth = Accounts::new(&cfg.origin)?;
+    let port = reqwest::Url::parse(&cfg.origin)?
+        .port_or_known_default()
+        .context("port")?;
+    ensure!(
+        port != 0 && cfg.workers_port != 0 && port != cfg.workers_port,
+        "invalid ports"
+    );
+    for id in cfg.profiles.keys() {
+        name(id)?;
+    }
+    let chain = CertificateDer::pem_slice_iter(&fs::read(dir.join("https.pem"))?)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_slice(&read(&dir.join("https.key"))?)?;
+    let tls = ServerConfig::builder_with_provider(crypto())
+        .with_safe_default_protocol_versions()?
+        .with_no_client_auth()
+        .with_single_cert(chain, key)?;
+    let accept = TlsAcceptor::from(Arc::new(tls));
+    let identity = cert(&dir.join("identity.pem"))?;
+    ensure!(
+        !super::provider::is_provider_identity(&identity)?,
+        "wrong agent identity role"
+    );
+    super::key(&dir)?;
+    let db = state::init(&dir)?;
+    state::check_peer_keys(&db, &identity)?;
+    let app = Arc::new(App {
+        host_pin: digest(identity),
+        uploads: Arc::new(Semaphore::new(4)),
+        dir,
+        cfg,
+        auth,
+        hub: Hub::default(),
+        terminals: Default::default(),
+        phones: Default::default(),
+        attendance: Default::default(),
+        live: Mutex::default(),
+    });
+    app.recover(&db)?;
+    let listeners = if direct {
+        let clients = TcpListener::bind((app.cfg.ip, port)).await?;
+        let workers = TcpListener::bind((app.cfg.ip, app.cfg.workers_port)).await?;
+        Some((clients, workers))
+    } else {
+        None
+    };
+    let incoming = relay_dir
+        .map(|path| relay::listen(path, app.hub.relay_leases.clone()))
+        .transpose()?;
+    let router = super::web::routes()
+        .route("/v1/sessions", get(sessions))
+        .route("/v1/organize", post(super::chat::change))
+        .route("/v1/pending", get(pending))
+        .route("/auth", post(accounts::auth))
+        .route("/v1/terminal", post(super::terminal::handle))
+        .route("/v1/phone", post(super::phones::handle))
+        .route("/v1/sync", get(sync))
+        .route("/v1/prompt", post(super::prompts::handle))
+        .route("/v1/device", post(super::devices::device))
+        .route("/v1/command", post(command))
+        .route("/v1/image", post(image))
+        .route("/v1/events", get(events))
+        .route("/v1/discover", get(discover))
+        .route("/v1/share", post(share))
+        .route("/v1/artifact", get(artifact))
+        .layer(DefaultBodyLimit::max(MAX_FRAME))
+        .layer(middleware::from_fn_with_state(app.clone(), protect))
+        .with_state(app.clone());
+    let slots = Arc::new(Semaphore::new(64));
+    let monitor = async {
+        loop {
+            sleep(Duration::from_millis(100)).await;
+            app.phones.sweep(&db);
+            app.terminals.sweep(&db);
+            let live = app
+                .live
+                .lock()
+                .unwrap()
+                .values()
+                .cloned()
+                .collect::<Vec<_>>();
+            for run in live {
+                if run.check(None).is_err() {
+                    run.stop()
+                }
+            }
+        }
+    };
+    let private = async {
+        let Some((clients, workers)) = listeners else {
+            return std::future::pending().await;
+        };
+        let https = async {
+            loop {
+                let (tcp, addr) = clients.accept().await?;
+                let Ok(slot) = slots.clone().try_acquire_owned() else {
+                    continue;
+                };
+                let std::net::IpAddr::V4(ip) = addr.ip() else {
+                    continue;
+                };
+                if tailnet(ip).is_err() {
+                    continue;
+                }
+                let accept = accept.clone();
+                let router = router.clone();
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    serve_https(tcp, accept, router).await;
+                });
+            }
+        };
+        tokio::select! {
+            r=app.hub.clone().listen(app.dir.clone(),workers)=>r,
+            r=https=>r,
+        }
+    };
+    let relayed = async {
+        let Some(mut incoming) = incoming else {
+            return std::future::pending().await;
+        };
+        while let Some(socket) = incoming.recv().await {
+            match socket {
+                relay::Incoming::Client(io) => {
+                    tokio::spawn(serve_https(io, accept.clone(), router.clone()));
+                }
+                relay::Incoming::Peer(io) => {
+                    let app = app.clone();
+                    tokio::spawn(async move {
+                        let _ = app.hub.accept(&app.dir, io, false, true).await;
+                    });
+                }
+            }
+        }
+        bail!("relay listener stopped")
+    };
+    tokio::select! {
+        r=private=>r,
+        r=relayed=>r,
+        _=monitor=>bail!("monitor stopped")
+    }
+}
+
+#[derive(Deserialize, Default, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Target {
+    agent: Option<String>,
+    choice: Option<String>,
+    worker: Option<String>,
+    profile: Option<String>,
+}
+fn select(
+    app: &App,
+    db: &Connection,
+    c: &Client,
+    selection: Selection,
+    mut target: Target,
+) -> Result<SessionId> {
+    let agent = target.agent.take();
+    if let Some(id) = &agent {
+        ensure!(
+            *id == c.agent_id(db, &app.host_pin, &app.cfg.origin)?,
+            "agent host or account changed"
+        );
+    }
+    if let Selection::Id(id) = selection {
+        ensure!(target == Target::default(), "session target is pinned");
+        Scope::load(db, c, id, false)?;
+        return Ok(id);
+    }
+    let worker = target.worker.context("select worker")?;
+    let profile = target.profile.context("select profile")?;
+    let tx = db.unchecked_transaction()?;
+    let rights = c.rights(&tx, &worker)?;
+    let model = Catalog::new(app, &tx, c)?.get(&rights, &profile);
+    let Some(model) = model else {
+        // Never confirm whether a hidden selector exists.
+        if profile.contains('/') {
+            if rights.contains(&format!("model-{profile}")) {
+                bail!(Problem::Unavailable);
+            }
+            bail!(Problem::Revoked);
+        }
+        bail!("unavailable");
+    };
+    if let Some(choice) = target.choice {
+        ensure!(
+            choice == model.choice(agent.as_deref().context("select agent")?),
+            Problem::Revoked
+        );
+    }
+    let peer = app.hub.peer(&worker)?;
+    if matches!(selection, Selection::Latest) {
+        let latest: Option<String> = tx
+            .query_row(
+                "SELECT session FROM scopes WHERE owner=? AND segment=? AND worker=? AND root=?
+             AND profile=? AND provider_binding IS ? AND destination=? ORDER BY rowid DESC LIMIT 1",
+                params![
+                    c.actor,
+                    c.segment,
+                    worker,
+                    peer.root,
+                    profile,
+                    model.binding,
+                    model.revision
+                ],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(id) = latest {
+            let id = id.parse()?;
+            Scope::load(&tx, c, id, false)?;
+            return Ok(id);
+        }
+    }
+    let id = SessionId::random();
+    tx.execute(
+        "INSERT INTO sessions VALUES(?,?)",
+        params![id.to_string(), worker],
+    )?;
+    tx.execute(
+        "INSERT INTO scopes(session,owner,segment,worker,root,profile,destination,provider_binding)
+         VALUES(?,?,?,?,?,?,?,?)",
+        params![
+            id.to_string(),
+            c.actor,
+            c.segment,
+            worker,
+            peer.root,
+            profile,
+            model.revision,
+            model.binding
+        ],
+    )?;
+    Scope::load(&tx, c, id, false)?;
+    tx.commit()?;
+    Ok(id)
+}
+fn can_inspect(dir: &Path, c: &Client, query: &WorkerQuery) -> Result<()> {
+    let set = c.rights(&open(dir)?, &query.worker)?;
+    ensure!(
+        !query.sections.is_empty()
+            && query
+                .sections
+                .iter()
+                .all(|s| set.contains(&format!("inspect-{s:?}").to_ascii_lowercase())),
+        "denied"
+    );
+    Ok(())
+}
+fn apply(
+    app: &Arc<App>,
+    db: Connection,
+    c: Client,
+    target: Target,
+    cmd: Command,
+    revision: Option<&str>,
+) -> Result<Reply> {
+    ensure!(
+        target == Target::default() || matches!(cmd, Command::Open { .. }),
+        "unexpected target"
+    );
+    match cmd {
+        Command::Open { session, .. } => Ok(Reply::Opened {
+            session: select(app, &db, &c, session, target)?,
+        }),
+        Command::Submit {
+            session,
+            request,
+            text,
+        } => runs::submit(app, c, session, request, text, None),
+        Command::Decide {
+            session,
+            run,
+            call,
+            approve,
+        } => {
+            Scope::load(&db, &c, session, true)?;
+            let live = app.live.lock().unwrap();
+            let active = live
+                .get(&session.to_string())
+                .filter(|a| a.run == run)
+                .context("stale")?;
+            if c.browser || revision.is_some() {
+                let Some(Reply::Approval { review, .. }) = active.pending(&db, &c) else {
+                    bail!("stale")
+                };
+                ensure!(revision == Some(review.revision.as_str()), "changed review");
+            }
+            active.decide(db, &c, call, approve)?;
+            Ok(Reply::Ready)
+        }
+        Command::Cancel { session, run } => {
+            let scope = Scope::load(&db, &c, session, true)?;
+            let live = app.live.lock().unwrap();
+            let active = live
+                .get(&session.to_string())
+                .filter(|a| a.run == run)
+                .context("stale")?;
+            ensure!(
+                active.client.actor == c.actor || scope.owner == c.actor,
+                "denied"
+            );
+            active.stop();
+            Ok(Reply::Ready)
+        }
+        Command::Inspect { query } => {
+            can_inspect(&app.dir, &c, &query)?;
+            let peer = app.hub.peer(&query.worker)?;
+            let (dir, client, q) = (app.dir.clone(), c.clone(), query.clone());
+            let reply = peer.call(
+                Job::Inspect {
+                    query: query.clone(),
+                },
+                Instant::now() + Duration::from_secs(6),
+                move || can_inspect(&dir, &client, &q).is_ok(),
+            )?;
+            can_inspect(&app.dir, &c, &query)?;
+            let Answer::Report { report } = reply else {
+                bail!("unavailable")
+            };
+            ensure!(report.matches(&query), "wrong report");
+            Ok(Reply::Metadata { report })
+        }
+    }
+}
+// One ordinary, bounded submit line followed by a binary PNG. Never put an
+// image, file path or capability in the command protocol or the event store.
+async fn image(State(app): State<Arc<App>>, req: Request) -> Response {
+    let headers = req.headers();
+    let Ok((_, c)) = app.client(headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        != Some("application/octet-stream")
+    {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some(choice) = headers
+        .get("x-symbiote-destination")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() == 64)
+        .map(str::to_owned)
+    else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(slot) = app.uploads.clone().try_acquire_owned() else {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    };
+    let limit = MAX_FRAME + crate::images::MAX_IMAGE;
+    let body = match timeout(
+        Duration::from_secs(15),
+        axum::body::to_bytes(req.into_body(), limit),
+    )
+    .await
+    {
+        Ok(Ok(body)) => body,
+        Ok(Err(_)) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        Err(_) => return StatusCode::REQUEST_TIMEOUT.into_response(),
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<_> {
+        let _slot = slot;
+        let mut bytes = body.as_ref();
+        let Some(Command::Submit {
+            session,
+            request,
+            text,
+        }) = protocol::receive(&mut bytes)?
+        else {
+            bail!("expected submit");
+        };
+        let reply = runs::submit(&app, c, session, request, text, Some((&choice, bytes)))?;
+        let mut data = Vec::new();
+        protocol::send(&mut data, &reply)?;
+        Ok(data)
+    })
+    .await;
+    match result {
+        Ok(Ok(data)) => ([(header::CONTENT_TYPE, "application/json")], data).into_response(),
+        _ => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+async fn command(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(target): Query<Target>,
+    body: Bytes,
+) -> Response {
+    let Ok((db, c)) = app.client(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let Ok(cmd) = decode(&body) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let result = tokio::task::spawn_blocking(move || {
+        let revision = headers
+            .get("x-symbiote-revision")
+            .and_then(|v| v.to_str().ok());
+        let reply = apply(&app, db, c, target, cmd, revision)?;
+        let mut data = vec![];
+        protocol::send(&mut data, &reply)?;
+        Ok::<_, anyhow::Error>(data)
+    })
+    .await;
+    match result {
+        Ok(Ok(data)) => ([(header::CONTENT_TYPE, "application/json")], data).into_response(),
+        Ok(Err(e)) if e.is::<Problem>() => {
+            let problem = e.downcast_ref::<Problem>().unwrap();
+            (
+                StatusCode::FORBIDDEN,
+                [("x-symbiote-provider-status", problem.code())],
+            )
+                .into_response()
+        }
+        _ => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+async fn discover(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    let (db, c) = app.client(&headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    // Read provider and worker grants from the same authorization snapshot.
+    let db = db
+        .unchecked_transaction()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut catalog = Catalog::new(&app, &db, &c).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let agent = c
+        .agent_id(&db, &app.host_pin, &app.cfg.origin)
+        .map_err(|_| StatusCode::UNAUTHORIZED)?;
+    // Index only the union of the caller's visible worker/model pairs.
+    // Same-named workers, remote providers and direct models are independent.
+    let mut providers = BTreeMap::<(String, bool), BTreeMap<String, String>>::new();
+    let mut q = db
+        .prepare("SELECT name FROM workers WHERE invite IS NULL ORDER BY name LIMIT 256")
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut workers = vec![];
+    let mut remaining = MAX_FRAME;
+    for name in q
+        .query_map([], |r| r.get::<_, String>(0))
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        .flatten()
+    {
+        if let Ok(rights) = c.rights(&db, &name) {
+            let peer = app.hub.peer(&name).ok();
+            let models = rights
+                .iter()
+                .filter_map(|p| p.strip_prefix("model-"))
+                .filter_map(|id| catalog.get(&rights, id))
+                .collect::<Vec<_>>();
+            let profiles = models.iter().map(|m| &m.selector).collect::<Vec<_>>();
+            for model in &models {
+                providers
+                    .entry((model.provider.clone(), model.binding.is_none()))
+                    .or_default()
+                    .insert(model.selector.clone(), model.choice(&agent));
+            }
+            let tools = peer
+                .iter()
+                .flat_map(|p| p.tools.iter())
+                .filter(|t| {
+                    rights.contains("read")
+                        && match t.as_str() {
+                            "terminal" => rights.contains("terminal"),
+                            "desktop" => rights.contains("desktop"),
+                            "transfer" => rights.contains("transfer") && rights.contains("approve"),
+                            "test" | "patch" => {
+                                rights.contains(*t)
+                                    && rights.contains("output")
+                                    && rights.contains("approve")
+                            }
+                            "range" => rights.contains("output"),
+                            _ => true,
+                        }
+                })
+                .collect::<Vec<_>>();
+            let sections = rights
+                .iter()
+                .filter_map(|v| v.strip_prefix("inspect-"))
+                .collect::<Vec<_>>();
+            let mut item = json!({"worker":name,"online":peer.is_some(),"profiles":profiles,
+                "models":models,"tools":tools,"sections":sections});
+            if c.browser {
+                item["image"] = json!(rights.contains("image"));
+            }
+            remaining = remaining
+                .checked_sub(item.to_string().len())
+                .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
+            workers.push(item);
+        }
+    }
+    app.phones.discover(&db, &c, &mut workers);
+    let providers = providers.into_iter().map(|((name, direct), choices)| {
+        json!({"provider": name, "direct": direct, "online": true, "choices": choices})
+    }).collect::<Vec<_>>();
+    let body = json!({"actor":c.actor,"segment":c.segment,"workers":workers,
+        "agent_host":{"origin":app.cfg.origin,"id":agent}, "providers":providers});
+    if body.to_string().len() > MAX_FRAME {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    Ok(Json(body))
+}
+async fn sessions(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, StatusCode> {
+    let (db, c) = app.client(&headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    session_list(&app, &db, &c)
+        .map(Json)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn session_list(app: &App, db: &Connection, c: &Client) -> Result<Value> {
+    let tx = db.unchecked_transaction()?;
+    let mut catalog = Catalog::new(app, &tx, c)?;
+    let mut q = tx.prepare(
+        "SELECT s.session, EXISTS(SELECT 1 FROM runs r WHERE r.session=s.session AND r.finished=0) AS active
+         FROM scopes s LEFT JOIN shares x ON x.session=s.session AND x.actor=?1
+         WHERE s.segment=?2 AND (s.owner=?1 OR x.actor IS NOT NULL)
+         ORDER BY active DESC, coalesce((SELECT max(rowid) FROM runs r WHERE r.session=s.session),0) DESC,s.rowid DESC LIMIT 256")?;
+    let rows = q.query_map(params![c.actor, c.segment], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+    })?;
+    let mut items = Vec::new();
+    for row in rows {
+        let (id, active) = row?;
+        let Ok(scope) = Scope::load(&tx, c, id.parse()?, false) else {
+            continue;
+        };
+        let profile = catalog
+            .pinned(&tx, &scope)
+            .map_or_else(|| "history only".into(), |m| m.selector);
+        let mut item =
+            json!({"session":id,"worker":scope.worker,"active":active,"profile":profile});
+        if c.browser {
+            // Only derive a preview after all the replay checks above.
+            let first = next_event(&tx, scope.id, 0)?.and_then(|e| match e.kind {
+                EventKind::User { text, .. } => Some(
+                    text.lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .filter(|ch| !ch.is_control())
+                        .take(70)
+                        .collect::<String>(),
+                ),
+                _ => None,
+            });
+            item["preview"] = json!(first);
+            item["writable"] = json!(Scope::load(&tx, c, scope.id, true).is_ok());
+            item["manage"] =
+                json!(scope.owner == c.actor && c.rights(&tx, &scope.worker)?.contains("manage"));
+            let view = tx.query_row("SELECT title,pinned,archived,workspace FROM chat_views WHERE session=? AND actor=?",
+                params![id,c.actor], |r| Ok(json!({"title":r.get::<_,Option<String>>(0)?, "pinned":r.get::<_,bool>(1)?,
+                    "archived":r.get::<_,bool>(2)?, "workspace":r.get::<_,Option<String>>(3)?}))).optional()?;
+            if let Some(Value::Object(fields)) = view {
+                item.as_object_mut().unwrap().extend(fields);
+            }
+        }
+        items.push(item);
+    }
+    let mut response = json!({"actor":c.actor,"segment":c.segment,"sessions":items});
+    if c.browser {
+        response["workspaces"] = json!(super::chat::list(&tx, c)?);
+    }
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct SessionQuery {
+    session: SessionId,
+}
+
+async fn pending(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(q): Query<SessionQuery>,
+) -> Response {
+    let Ok((db, c)) = app.client(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let result = tokio::task::spawn_blocking(move || -> Result<_> {
+        Scope::load(&db, &c, q.session, true)?;
+        let active = app
+            .live
+            .lock()
+            .unwrap()
+            .get(&q.session.to_string())
+            .cloned()
+            .context("inactive")?;
+        let reply = active.refresh(&db, &c)?;
+        Scope::load(&db, &c, q.session, true)?;
+        let mut data = Vec::new();
+        protocol::send(&mut data, &reply)?;
+        Ok(data)
+    })
+    .await;
+    match result {
+        Ok(Ok(data)) => ([(header::CONTENT_TYPE, "application/json")], data).into_response(),
+        _ => StatusCode::FORBIDDEN.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Share {
+    session: SessionId,
+    actor: String,
+    role: String,
+}
+async fn share(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(req): Json<Share>,
+) -> StatusCode {
+    let result = (|| -> Result<()> {
+        let (db, c) = app.client(&headers)?;
+        let scope = Scope::load(&db, &c, req.session, true)?;
+        ensure!(
+            scope.owner == c.actor
+                && c.rights(&db, &scope.worker)?.contains("manage")
+                && req.actor != c.actor,
+            "denied"
+        );
+        if req.role == "remove" {
+            db.execute(
+                "DELETE FROM shares WHERE session=? AND actor=?",
+                params![req.session.to_string(), req.actor],
+            )?;
+        } else {
+            scope.sources(&db, &req.actor, &c.segment)?;
+            db.execute(
+                "INSERT OR REPLACE INTO shares VALUES(?,?,?)",
+                params![req.session.to_string(), req.actor, req.role],
+            )?;
+        }
+        Ok(())
+    })();
+    if result.is_ok() {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::FORBIDDEN
+    }
+}
+
+fn next_event(db: &Connection, id: SessionId, after: u64) -> Result<Option<Event>> {
+    let data: Option<Vec<u8>> = db
+        .query_row(
+            "SELECT payload FROM events WHERE session=? AND seq>? ORDER BY seq LIMIT 1",
+            params![id.to_string(), i64::try_from(after)?],
+            |r| r.get(0),
+        )
+        .optional()?;
+    data.map(|d| decode(&d)).transpose()
+}
+#[derive(Deserialize)]
+struct Artifact {
+    session: SessionId,
+    sequence: u64,
+}
+async fn artifact(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(q): Query<Artifact>,
+) -> Result<Json<Value>, StatusCode> {
+    (|| -> Result<_> {
+        let (db, c) = app.client(&headers)?;
+        let scope = Scope::load(&db, &c, q.session, false)?;
+        ensure!(c.rights(&db, &scope.worker)?.contains("output"), "denied");
+        let e = next_event(
+            &db,
+            q.session,
+            q.sequence.checked_sub(1).context("invalid sequence")?,
+        )?
+        .context("missing")?;
+        ensure!(
+            e.sequence == q.sequence && matches!(e.kind, EventKind::ToolFinished { .. }),
+            "missing"
+        );
+        Ok(Json(json!(e)))
+    })()
+    .map_err(|_| StatusCode::FORBIDDEN)
+}
+#[derive(Deserialize)]
+struct Cursor {
+    session: SessionId,
+    #[serde(default)]
+    after: u64,
+    #[serde(default)]
+    export: bool,
+}
+struct Feed {
+    app: Arc<App>,
+    client: Client,
+    db: Connection,
+    cursor: Cursor,
+    approval: Option<CallId>,
+    ready: bool,
+    inspection: state::Rights,
+    started: Instant,
+}
+impl Feed {
+    fn poll(&mut self) -> Result<Option<Reply>> {
+        let id = self.cursor.session;
+        let tx = self.db.unchecked_transaction()?;
+        let scope = Scope::load(&tx, &self.client, id, false)?;
+        let event = next_event(&tx, id, self.cursor.after)?;
+        tx.commit()?;
+        if let Some(event) = event {
+            self.cursor.after = event.sequence;
+            return Ok(Some(Reply::Event(event)));
+        }
+        if self.cursor.export {
+            bail!("end of export")
+        }
+        if !self.ready {
+            self.ready = true;
+            return Ok(Some(Reply::Ready));
+        }
+        let inspection = if self.app.hub.peer(&scope.worker).is_ok() {
+            self.client
+                .rights(&self.db, &scope.worker)?
+                .into_iter()
+                .filter(|p| p.starts_with("inspect-"))
+                .collect()
+        } else {
+            state::Rights::new()
+        };
+        let lost = !self.inspection.is_subset(&inspection);
+        self.inspection = inspection;
+        if lost {
+            return Ok(Some(Reply::MetadataUnavailable));
+        }
+        let live = self.app.live.lock().unwrap();
+        let approval = live
+            .get(&id.to_string())
+            .and_then(|r| r.pending(&self.db, &self.client));
+        if let Some(Reply::Approval { call, .. }) = &approval
+            && self.approval != Some(*call)
+        {
+            self.approval = Some(*call);
+            return Ok(approval);
+        }
+        Ok(None)
+    }
+}
+async fn events(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(mut cursor): Query<Cursor>,
+) -> Response {
+    let Ok((db, c)) = app.client(&headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    if let Some(value) = headers.get("last-event-id") {
+        let Some(after) = value.to_str().ok().and_then(|s| s.parse().ok()) else {
+            return StatusCode::BAD_REQUEST.into_response();
+        };
+        cursor.after = after;
+    }
+    let Ok(scope) = Scope::load(&db, &c, cursor.session, false) else {
+        return StatusCode::FORBIDDEN.into_response();
+    };
+    let (target, history_only, problem) = target_label(&app, &db, &c, &scope);
+    let feed = Feed {
+        app,
+        client: c,
+        db,
+        cursor,
+        approval: None,
+        ready: false,
+        inspection: state::Rights::default(),
+        started: Instant::now(),
+    };
+    let stream = futures_util::stream::unfold(feed, |mut f| async move {
+        loop {
+            if f.started.elapsed() > Duration::from_secs(60) {
+                return None;
+            }
+            match f.poll() {
+                Err(_) => return None,
+                Ok(None) => sleep(Duration::from_millis(100)).await,
+                Ok(Some(reply)) => {
+                    let mut data = vec![];
+                    protocol::send(&mut data, &reply).ok()?;
+                    let mut ev =
+                        sse::Event::default().data(String::from_utf8(data).ok()?.trim_end());
+                    if let Reply::Event(e) = reply {
+                        ev = ev.id(e.sequence.to_string())
+                    }
+                    return Some((Ok::<_, Infallible>(ev), f));
+                }
+            }
+        }
+    });
+    let mut response = Sse::new(stream)
+        .keep_alive(sse::KeepAlive::default().interval(Duration::from_secs(1)))
+        .into_response();
+    let Ok(target) = target.parse() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    response.headers_mut().insert("x-symbiote-target", target);
+    if history_only {
+        response.headers_mut().insert(
+            "x-symbiote-history-only",
+            header::HeaderValue::from_static("1"),
+        );
+    }
+    if let Some(problem) = problem {
+        response.headers_mut().insert(
+            "x-symbiote-provider-status",
+            header::HeaderValue::from_static(problem.code()),
+        );
+    }
+    response
+}
+
+fn target_label(
+    app: &App,
+    db: &Connection,
+    c: &Client,
+    scope: &Scope,
+) -> (String, bool, Option<Problem>) {
+    let model = Catalog::new(app, db, c)
+        .ok()
+        .and_then(|mut catalog| catalog.pinned(db, scope));
+    let history_only = model.is_none();
+    // Only the owner gets a diagnosis when the target is hidden.
+    let problem = if history_only && c.actor == scope.owner && scope.provider_binding.is_some() {
+        if c.rights(db, &scope.worker)
+            .is_ok_and(|r| r.contains(&format!("model-{}", scope.profile)))
+        {
+            app.hub
+                .providers
+                .resolve(db, c, scope)
+                .err()
+                .and_then(|e| e.downcast::<Problem>().ok())
+        } else {
+            Some(Problem::Revoked)
+        }
+    } else {
+        None
+    };
+    let label = model.map_or_else(|| "history only".into(), |m| m.label());
+    (
+        format!("{} / {} / {} / {}", c.actor, c.segment, scope.worker, label),
+        history_only,
+        problem,
+    )
+}
+
+// A mobile poll reads a bounded page from the same cursor as SSE. Actions
+// remain hints until the app requests a fresh review from /v1/pending.
+async fn sync(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(cursor): Query<Cursor>,
+) -> Result<Json<Value>, StatusCode> {
+    let (db, c) = app.client(&headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    sync_page(&app, &db, &c, cursor)
+        .map(Json)
+        .map_err(|_| StatusCode::FORBIDDEN)
+}
+
+fn sync_page(app: &App, db: &Connection, c: &Client, mut cursor: Cursor) -> Result<Value> {
+    let tx = db.unchecked_transaction()?;
+    let scope = Scope::load(&tx, c, cursor.session, false)?;
+    let first = cursor.after == 0;
+    let mut frames = vec![];
+    let mut size = 0;
+    let mut more = true;
+    for _ in 0..64 {
+        let Some(ev) = next_event(&tx, cursor.session, cursor.after)? else {
+            more = false;
+            break;
+        };
+        cursor.after = ev.sequence;
+        let mut bytes = vec![];
+        protocol::send(&mut bytes, &Reply::Event(ev))?;
+        if size > 0 && size + bytes.len() > MAX_FRAME {
+            break;
+        }
+        size += bytes.len();
+        frames.push(String::from_utf8(bytes)?);
+    }
+    tx.commit()?;
+    let mut pending = None;
+    if !more {
+        let mut bytes = vec![];
+        protocol::send(&mut bytes, &Reply::Ready)?;
+        frames.push(String::from_utf8(bytes)?);
+        if let Some(Reply::Approval { call, .. }) = app
+            .live
+            .lock()
+            .unwrap()
+            .get(&scope.id.to_string())
+            .and_then(|run| run.pending(db, c))
+        {
+            pending = Some(call);
+        }
+    }
+    let target = first.then(|| target_label(app, db, c, &scope));
+    let status = target.as_ref().and_then(|(_, _, p)| p.map(Problem::code));
+    let mut page =
+        json!({"target":target.map(|t|t.0),"frames":frames,"more":more,"pending":pending});
+    if let Some(status) = status {
+        page["provider_status"] = json!(status);
+    }
+    Ok(page)
+}

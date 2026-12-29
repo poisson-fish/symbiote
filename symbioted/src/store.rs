@@ -1,0 +1,327 @@
+//! Durable, per-session event order. Keep the session lock for the lifetime of
+//! the connection so restart recovery cannot interrupt another live gateway.
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use crate::protocol::{CallId, Review, ToolRequest, ToolResult};
+use anyhow::{Context, Result, ensure};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
+
+use crate::protocol::{
+    self, Event, EventKind, Finish, MAX_PROMPT, RequestId, RunId, Selection, SessionId, Usage,
+};
+
+pub struct Store {
+    db: Connection,
+    id: SessionId,
+    _lock: Option<File>,
+}
+
+#[derive(Debug)]
+pub enum Submission {
+    Started(Event),
+    Duplicate(RunId),
+    Busy,
+}
+
+fn private_dir(path: &Path, workspace: &Path) -> Result<PathBuf> {
+    let ancestor = path
+        .ancestors()
+        .find(|p| p.exists())
+        .context("state directory needs a valid parent")?;
+    ensure!(
+        !ancestor.canonicalize()?.starts_with(workspace),
+        "state must be outside the workspace"
+    );
+    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_dir()
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.mode() & 0o077 == 0,
+        "state directory must be private (0700)"
+    );
+    let state = path.canonicalize()?;
+    ensure!(
+        !state.starts_with(workspace) && !workspace.starts_with(&state),
+        "workspace and state must be separate"
+    );
+    Ok(state)
+}
+
+impl Store {
+    pub fn open(state: &Path, workspace: &Path, selection: Selection) -> Result<Self> {
+        Self::open_scoped(state, workspace, selection, "")
+    }
+
+    pub fn open_scoped(
+        state: &Path,
+        workspace: &Path,
+        selection: Selection,
+        profile: &str,
+    ) -> Result<Self> {
+        let workspace = workspace.canonicalize()?;
+        let metadata = workspace.metadata()?;
+        ensure!(metadata.is_dir(), "expected a workspace directory");
+        let state = private_dir(&std::env::current_dir()?.join(state), &workspace)?;
+        let mut scope = format!(
+            "{}:{}:{}",
+            metadata.dev(),
+            metadata.ino(),
+            workspace.display()
+        );
+        if !profile.is_empty() {
+            scope = format!("profile:{:x}:{scope}", Sha256::digest(profile));
+        }
+        let mut db = Connection::open_with_flags(
+            state.join("sessions.sqlite3"),
+            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let selected: Option<String> = match selection {
+            Selection::Latest => tx
+                .query_row(
+                    "SELECT id FROM sessions WHERE workspace=?1 ORDER BY rowid DESC LIMIT 1",
+                    [&scope],
+                    |r| r.get(0),
+                )
+                .optional()?,
+            Selection::Id(id) => Some(
+                tx.query_row(
+                    "SELECT id FROM sessions WHERE id=?1 AND workspace=?2",
+                    params![id.to_string(), scope],
+                    |r| r.get(0),
+                )
+                .context("session unavailable for this workspace")?,
+            ),
+            Selection::New => None,
+        };
+        let id = if let Some(id) = selected {
+            id.parse()?
+        } else {
+            let id = SessionId::random();
+            tx.execute(
+                "INSERT INTO sessions(id,workspace) VALUES (?1,?2)",
+                params![id.to_string(), scope],
+            )?;
+            id
+        };
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(state.join(format!("{id}.lock")))?;
+        lock.try_lock().context("session already open")?;
+        tx.commit()?;
+        let mut store = Self {
+            db,
+            id,
+            _lock: Some(lock),
+        };
+        if let Some(run) = active(&store.db, id)? {
+            store.append(
+                run,
+                EventKind::Finished {
+                    reason: Finish::Interrupted,
+                    usage: Usage::default(),
+                },
+            )?;
+        }
+        Ok(store)
+    }
+
+    // Shared mode takes one exclusive daemon lock and recovers every open run
+    // at startup. Multiple authorized clients may then read the same session.
+    pub(crate) fn shared(db: Connection, id: SessionId) -> Self {
+        Self {
+            db,
+            id,
+            _lock: None,
+        }
+    }
+
+    pub fn id(&self) -> SessionId {
+        self.id
+    }
+
+    pub fn submit(&mut self, request: RequestId, text: String) -> Result<Submission> {
+        self.submit_checked(request, text, |_, _| Ok(()))
+    }
+
+    pub(crate) fn submit_checked(
+        &mut self,
+        request: RequestId,
+        text: String,
+        check: impl FnOnce(&Connection, RunId) -> Result<()>,
+    ) -> Result<Submission> {
+        ensure!(
+            !text.trim().is_empty() && text.len() <= MAX_PROMPT,
+            "invalid prompt"
+        );
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let previous: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id,session FROM runs WHERE request=?1",
+                [request.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((run, session)) = previous {
+            ensure!(session == self.id.to_string(), "request ID unavailable");
+            return Ok(Submission::Duplicate(run.parse()?));
+        }
+        if active(&tx, self.id)?.is_some() {
+            return Ok(Submission::Busy);
+        }
+        let run = RunId::random();
+        tx.execute(
+            "INSERT INTO runs(id,session,request) VALUES (?1,?2,?3)",
+            params![run.to_string(), self.id.to_string(), request.to_string()],
+        )?;
+        check(&tx, run)?;
+        let event = insert(&tx, self.id, run, EventKind::User { request, text })?;
+        tx.commit()?;
+        Ok(Submission::Started(event))
+    }
+
+    pub(crate) fn propose(
+        &self,
+        run: RunId,
+        call: CallId,
+        req: &ToolRequest,
+        review: &Review,
+        expires: u64,
+    ) -> Result<()> {
+        ensure!(active(&self.db, self.id)? == Some(run), "inactive proposal");
+        let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(req)?));
+        self.db.execute("INSERT INTO approvals(call,run,actor,target,tool,args_sha256,revision,policy,proposed_ms,expires_ms)
+            VALUES (?1,?2,'local-owner',?3,?4,?5,?6,?7,?8,?9)",
+            params![call.to_string(),run.to_string(),req.workspace,req.action.name(),hash,review.revision,review.policy,now_ms() as i64,expires as i64])?;
+        Ok(())
+    }
+
+    pub(crate) fn policy_denial(
+        &self,
+        run: RunId,
+        call: CallId,
+        req: &ToolRequest,
+        independent: bool,
+    ) -> Result<()> {
+        let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(req)?));
+        let policy = if independent {
+            "independent-unavailable"
+        } else {
+            "local-worker-v1"
+        };
+        self.db.execute(
+            "INSERT INTO approvals(call,run,actor,target,tool,args_sha256,revision,policy,proposed_ms,
+              expires_ms,decision,decided_ms) VALUES (?1,?2,'local-owner',?3,?4,?5,'',?6,?7,?7,'denied',?7)",
+            params![call.to_string(),run.to_string(),req.workspace,req.action.name(),hash,policy,now_ms() as i64])?;
+        Ok(())
+    }
+
+    pub(crate) fn decide(&self, run: RunId, call: CallId, decision: &str) -> Result<bool> {
+        let now = now_ms() as i64;
+        let changed=self.db.execute("UPDATE approvals SET decision=CASE WHEN expires_ms<=?1 THEN 'expired' ELSE ?2 END, decided_ms=?1
+            WHERE call=?3 AND run=?4 AND decision='pending' AND EXISTS
+            (SELECT 1 FROM runs WHERE id=?4 AND session=?5 AND finished=0)",
+            params![now,decision,call.to_string(),run.to_string(),self.id.to_string()])?;
+        ensure!(changed == 1, "invalid or consumed approval");
+        Ok(self.db.query_row(
+            "SELECT decision='approved' FROM approvals WHERE call=?1",
+            [call.to_string()],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn append(&mut self, run: RunId, kind: EventKind) -> Result<Event> {
+        ensure!(
+            !matches!(kind, EventKind::User { .. }),
+            "submit user turns through submit()"
+        );
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        ensure!(active(&tx, self.id)? == Some(run), "run is not active");
+        if let EventKind::ToolFinished { call, result } = &kind {
+            let outcome = match result {
+                ToolResult::UntrustedSearch { .. } | ToolResult::UntrustedPage { .. } => {
+                    "retrieved"
+                }
+                ToolResult::Applied => "applied",
+                ToolResult::Output { status, .. } => status,
+                ToolResult::Denied => "denied",
+                _ => "read",
+            };
+            tx.execute("UPDATE approvals SET outcome=?1,finished_ms=?2 WHERE call=?3 AND run=?4 AND outcome='pending'",
+                params![outcome,now_ms() as i64,call.to_string(),run.to_string()])?;
+        }
+        if matches!(kind, EventKind::Finished { .. }) {
+            tx.execute("UPDATE approvals SET decision=CASE WHEN decision='pending' THEN 'interrupted' ELSE decision END,
+                outcome=CASE WHEN decision='approved' THEN 'unknown' ELSE 'denied' END,
+                decided_ms=coalesce(decided_ms,?1),finished_ms=?1 WHERE run=?2 AND outcome='pending'",
+                params![now_ms() as i64,run.to_string()])?;
+            tx.execute("UPDATE runs SET finished=1 WHERE id=?1", [run.to_string()])?;
+        }
+        let event = insert(&tx, self.id, run, kind)?;
+        tx.commit()?;
+        Ok(event)
+    }
+
+    pub fn replay(&self, after: u64, mut emit: impl FnMut(Event) -> Result<()>) -> Result<()> {
+        let mut statement = self
+            .db
+            .prepare("SELECT payload FROM events WHERE session=?1 AND seq>?2 ORDER BY seq")?;
+        let mut rows = statement.query(params![self.id.to_string(), i64::try_from(after)?])?;
+        while let Some(row) = rows.next()? {
+            let data: Vec<u8> = row.get(0)?;
+            emit(protocol::receive(&mut data.as_slice())?.context("missing event")?)?;
+        }
+        Ok(())
+    }
+}
+
+fn active(db: &Connection, session: SessionId) -> Result<Option<RunId>> {
+    let id: Option<String> = db
+        .query_row(
+            "SELECT id FROM runs WHERE session=?1 AND finished=0",
+            [session.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(id.map(|s| s.parse()).transpose()?)
+}
+
+fn insert(db: &Connection, session: SessionId, run: RunId, kind: EventKind) -> Result<Event> {
+    let sequence: i64 = db.query_row(
+        "SELECT coalesce(max(seq),0)+1 FROM events WHERE session=?1",
+        [session.to_string()],
+        |r| r.get(0),
+    )?;
+    let event = Event {
+        session,
+        sequence: sequence.try_into()?,
+        run,
+        kind,
+    };
+    let mut payload = Vec::new();
+    protocol::send(&mut payload, &event)?;
+    db.execute(
+        "INSERT INTO events(session,seq,payload) VALUES (?1,?2,?3)",
+        params![session.to_string(), sequence, payload],
+    )?;
+    Ok(event)
+}
+
+pub(crate) fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

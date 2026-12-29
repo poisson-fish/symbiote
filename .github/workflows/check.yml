@@ -1,0 +1,133 @@
+name: Rust checks
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  workspace:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check published documentation
+        run: python3 scripts/public_docs.py
+      - run: rustup component add clippy rustfmt
+      - run: rustup target add wasm32-unknown-unknown
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci && npm test && npm run build
+        working-directory: web
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - name: Link the native iOS client
+        if: runner.os == 'macOS'
+        run: |
+          rustup target add aarch64-apple-ios
+          mobile/ios/check.sh
+      - name: Exercise the provider without the gateway or worker
+        run: |
+          args=(--locked -p symbioted --no-default-features --features provider)
+          cargo clippy "${args[@]}" --all-targets -- -D warnings
+          cargo test "${args[@]}" --test provider
+          cargo build "${args[@]}"
+          tree=$(cargo tree -e normal "${args[@]}")
+          if grep -Eq 'axum|rusqlite|sysinfo|webauthn-rs|tokio-tungstenite' <<< "$tree"; then
+            exit 1
+          fi
+          SYMBIOTE_PROVIDER=target/debug/symbioted python3 scripts/check-provider.py target/debug/symbioted -v TestProviderRole
+      - name: Check the outbound provider without gateway or worker roles
+        run: |
+          args=(--locked -p symbioted --no-default-features --features remote-provider)
+          cargo clippy "${args[@]}" --all-targets -- -D warnings
+          cargo test "${args[@]}" --lib
+          cargo build "${args[@]}"
+          tree=$(cargo tree -e normal "${args[@]}")
+          if grep -Eq 'axum|rusqlite|sysinfo|webauthn-rs' <<< "$tree"; then
+            exit 1
+          fi
+      - name: Exercise model streaming, budgets and approvals
+        run: |
+          cargo build --locked --workspace --features symbioted/remote-provider
+          SYMBIOTE_TUI=target/debug/symbiote SYMBIOTE_PROVIDER=target/debug/symbioted \
+            python3 scripts/check-provider.py target/debug/symbioted -v
+      - name: Exercise isolated tests and cancellation
+        if: runner.os == 'Linux'
+        run: scripts/check-sandbox.sh
+      - name: Rehearse the shared gateway in a private namespace
+        if: runner.os == 'Linux'
+        run: SYMBIOTE_TEST_PROVIDER=1 scripts/check-shared.sh
+      - name: Check relay traffic, revocation and independent routes
+        if: runner.os == 'Linux'
+        run: SYMBIOTE_TEST_PRESENCE_SECONDS=5 SYMBIOTE_RELAY_SAMPLE_SECONDS=11 scripts/check-phase9.sh
+      - name: Check idle traffic by device across three relayed deployments
+        if: runner.os == 'Linux'
+        run: SYMBIOTE_SOAK_GATEWAYS=3 SYMBIOTE_SOAK_SECONDS=12 SYMBIOTE_TEST_PRESENCE_SECONDS=5 scripts/check-phase954.sh
+      - name: Rehearse host selection and reviewed edits on one and three Linux nodes
+        if: runner.os == 'Linux'
+        run: scripts/check-phase7.sh
+      - name: Review a terminal run in mobile Chromium
+        if: runner.os == 'Linux'
+        run: scripts/check-web.sh
+      - run: cargo build --locked -p symbioted --no-default-features --features gateway
+      - run: cargo build --locked -p symbioted --no-default-features --features remote-worker
+      - run: cargo build --locked -p symbioted --no-default-features --features worker
+      - name: Exercise the offline TUI
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --locked -p symbiote
+          docker run --rm --network none -v "$PWD:/src:ro" -w /src \
+            python:3.13-trixie python3 scripts/check-demo.py target/debug/symbiote
+
+  windows-worker:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked -p symbioted --no-default-features --features remote-worker
+      - run: cargo test --locked -p symbioted --no-default-features --features remote-worker
+
+  linux-worker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup target add aarch64-unknown-linux-musl
+      - name: Install the cross-target archiver
+        run: |
+          if ! command -v llvm-ar >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends llvm
+          fi
+          llvm-ar --version
+      - name: Build and inspect both Linux workers
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CC_aarch64_unknown_linux_musl: clang
+          AR_aarch64_unknown_linux_musl: llvm-ar
+        run: |
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-musl; do
+            args=(-p symbioted --locked --no-default-features --features worker --target "$target")
+            cargo build --release "${args[@]}"
+            wc -c "target/$target/release/symbioted"
+            tree=$(cargo tree -e normal "${args[@]}")
+            echo "$tree"
+            if grep -Eq 'ratatui|crossterm|reqwest|rusqlite|async-openai' <<< "$tree"; then
+              exit 1
+            fi
+            args=(-p symbioted --locked --no-default-features --features remote-worker --target "$target")
+            cargo build --release "${args[@]}"
+            tree=$(cargo tree -e normal "${args[@]}")
+            if grep -Eq 'ratatui|crossterm|reqwest|rusqlite|webauthn-rs' <<< "$tree"; then
+              exit 1
+            fi
+          done

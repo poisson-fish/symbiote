@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#11363c">
+<title>Symbiote · Shared gateway</title>
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/signin.js"></script>
+</head>
+<body>
+<header><nav>
+  <strong class="brand"><img width="38" height="38" src="/icon-192.png" alt="">Symbiote</strong>
+  <span id="actor"></span><button hidden id="signout">Sign out</button>
+</nav></header>
+<main>
+  <p id="status" role="status"></p>
+  <form hidden id="signin" class="card">
+    <small>Private gateway</small>
+    <h1>Sign in to Symbiote</h1>
+    <p>Review a run or pair a terminal with your passkey.</p>
+    <label>Account<input name="user" required autocomplete="username" autocapitalize="none" spellcheck="false"></label>
+    <label>Invitation <span>Only for registration or recovery</span>
+    <input name="invite" type="password" autocomplete="off"></label>
+    <button class="primary">Continue with a passkey</button>
+  </form>
+  <div id="signed" hidden>
+    <div id="workspace" hidden>
+      <div class="row spread"><h1>Shared sessions</h1><button id="reload">Refresh</button></div>
+      <div id="filters">
+        <label>Segment<select id="segment"></select></label>
+        <label>Session<select id="sessions"></select></label>
+      </div>
+      <p id="state" role="status"></p>
+      <section id="session" hidden>
+        <div class="card target">
+          <div class="row spread"><small id="activity"></small><button hidden id="cancel">Cancel run</button></div>
+          <h2 id="worker"></h2>
+          <dl>
+            <dt>Account</dt><dd id="account"></dd>
+            <dt>Workspace</dt><dd id="root"></dd>
+            <dt>Model</dt><dd id="model"></dd>
+          </dl>
+        </div>
+        <section hidden id="review" class="card">
+          <div class="row spread"><small>Approval required</small><strong id="expiry"></strong></div>
+          <h2 id="effect"></h2>
+          <p id="limits"></p>
+          <pre id="detail"></pre>
+          <details><summary>Exact arguments and revisions</summary><pre id="args"></pre></details>
+          <div class="row choices"><button id="deny">Deny</button><button class="primary" id="allow">Approve once</button></div>
+        </section>
+        <details class="card" id="inspector">
+          <summary>Inspect worker</summary>
+          <label>Live section<select id="section"></select></label>
+          <p id="sample"></p>
+          <pre id="report"></pre>
+        </details>
+        <div class="row spread"><h2>Activity</h2><span id="count"></span></div>
+        <div id="timeline"></div>
+      </section>
+    </div>
+    <details id="pairing" class="card">
+      <summary>Pair a terminal</summary>
+      <form id="pair">
+        <label>Code from your terminal<input name="code" required autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+        <button>Review access</button>
+      </form>
+      <p id="pairStatus" role="status"></p>
+      <button hidden class="primary" id="approve">Allow this terminal</button>
+    </details>
+  </div>
+</main>
+</body>
+</html>

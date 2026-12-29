@@ -1,0 +1,399 @@
+import { createSignal, For, onMount, Show, Switch, Match } from "solid-js"
+import {
+  Archive,
+  Check,
+  Cpu,
+  Download,
+  Folder,
+  FolderPlus,
+  LogOut,
+  Monitor,
+  Pencil,
+  Pin,
+  Search,
+  Share2,
+  Terminal,
+  Trash2,
+  X,
+} from "lucide-solid"
+import { canSeeImages, titleOf, type Session, type Workspace } from "./model"
+import type { Chat } from "./chat"
+
+export type Panel = "worker" | "model" | "search" | "account" | "share" | "archive" | "space" | "session"
+export function Dialog(props: {
+  chat: Chat
+  panel: Panel
+  space?: Workspace
+  item?: Session
+  close: () => void
+  select: (s?: Session, group?: string) => void
+}) {
+  const c = props.chat,
+    item = props.item,
+    space = props.space
+  const [name, setName] = createSignal(space?.label || item?.title || "")
+  const [worker, setWorker] = createSignal(space?.worker || c.worker()?.worker || "")
+  const [role, setRole] = createSignal("view")
+  const [error, setError] = createSignal("")
+  const [busy, setBusy] = createSignal(false)
+  let dialog!: HTMLDialogElement
+  onMount(() => dialog.showModal())
+  const headings: Record<Panel, string> = {
+    model: "Gateway provider",
+    worker: "Choose worker",
+    space: space ? "Manage workspace" : "New workspace",
+    share: "Share session",
+    account: "Account",
+    archive: "Archived sessions",
+    search: "Search sessions",
+    session: "Manage session",
+  }
+  async function save(fn: () => Promise<unknown>) {
+    if (busy()) return
+    setBusy(true)
+    setError("")
+    try {
+      await fn()
+      props.close()
+    } catch (e) {
+      setError((e as Error).message)
+      setBusy(false)
+    }
+  }
+  function select(worker: string, model?: string) {
+    if (c.id() && c.worker()?.worker === worker && (model === undefined || model === c.profile()))
+      return props.close()
+    const group = c.worker()?.worker === worker ? c.group() : ""
+    if (c.id() || group !== c.group()) c.open(undefined, group, worker, model)
+    else c.choose(worker, model)
+    props.close()
+  }
+  function download() {
+    const body = c
+      .lines()
+      .map((l) => "## " + l.label + "\n\n" + l.text)
+      .join("\n\n")
+    const a = document.createElement("a")
+    a.href = URL.createObjectURL(new Blob([body], { type: "text/markdown" }))
+    a.download = "symbiote-" + c.id().slice(0, 8) + ".md"
+    a.click()
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000)
+  }
+  const results = () =>
+    c
+      .sessions()
+      .filter(
+        (s) =>
+          (props.panel !== "archive" || s.archived) &&
+          [titleOf(s), s.session, s.worker, s.profile]
+            .join(" ")
+            .toLowerCase()
+            .includes(name().trim().toLowerCase()),
+      )
+  return (
+    <dialog
+      ref={dialog}
+      class="modal"
+      onClose={props.close}
+      onClick={(e) => {
+        if (e.target === dialog) props.close()
+      }}
+    >
+      <div class="p-5">
+        <header class="mb-4 flex items-center justify-between">
+          <h2>{headings[props.panel]}</h2>
+          <button class="icon" title="Close" onClick={props.close}>
+            <X size={18} />
+          </button>
+        </header>
+        <fieldset class="space-y-3" disabled={busy()}>
+          <Switch>
+            <Match when={props.panel === "model" || props.panel === "worker"}>
+              <p class="hint">
+                {c.data()?.agent_host.origin} · {c.segment()}
+              </p>
+              <Show when={c.id()}>
+                <p class="hint">Changing the destination starts a new session. The current history stays here.</p>
+              </Show>
+              <Show when={c.text() || c.files().length}>
+                <p class="text-amber-200">
+                  Starting a new session clears your draft. Check the destination before sending.
+                </p>
+              </Show>
+              <Show
+                when={props.panel === "worker"}
+                fallback={
+                  <For each={c.worker()?.models} fallback={<p>No authorized providers on this worker.</p>}>
+                    {(model) => (
+                      <button
+                        class="option"
+                        aria-pressed={model.selector === c.profile()}
+                        onClick={() => select(c.worker()!.worker, model.selector)}
+                      >
+                        <Cpu size={18} />
+                        <div class="min-w-0 flex-1">
+                          <strong>{model.model}</strong>
+                          <p>
+                            {model.selector} via {model.provider} · {model.destination} · {model.origin}
+                          </p>
+                          <p>
+                            {model.context_tokens.toLocaleString()} tokens · {model.outbound.replace("_", " ")} ·
+                            Billing {model.billing_owner}
+                          </p>
+                          <p>
+                            {model.features
+                              .filter((f) => f !== "images" || canSeeImages(c.worker(), model))
+                              .join(" · ")}
+                          </p>
+                        </div>
+                        {model.selector === c.profile() && <Check size={16} />}
+                      </button>
+                    )}
+                  </For>
+                }
+              >
+                <For each={c.workers()} fallback={<p>No authorized workers.</p>}>
+                  {(w) => (
+                    <button
+                      class="option"
+                      disabled={!w.online || !w.models.length}
+                      aria-pressed={w.worker === c.worker()?.worker}
+                      onClick={() => select(w.worker)}
+                    >
+                      <Monitor size={18} />
+                      <div class="min-w-0 flex-1">
+                        <strong>{w.worker}</strong>
+                        <p>
+                          {w.online ? "Online" : "Offline"} · {w.models.length} profiles
+                        </p>
+                        <p>{w.tools.join(" · ")}</p>
+                      </div>
+                      {w.worker === c.worker()?.worker && <Check size={16} />}
+                    </button>
+                  )}
+                </For>
+              </Show>
+            </Match>
+            <Match when={props.panel === "search" || props.panel === "archive"}>
+              <label class="search-field">
+                <Search size={16} />
+                <input
+                  autofocus
+                  type="search"
+                  placeholder="Search title, worker or model"
+                  value={name()}
+                  onInput={(e) => setName(e.currentTarget.value)}
+                />
+              </label>
+              <For each={results()} fallback={<p class="hint">No matching sessions.</p>}>
+                {(s) => (
+                  <button class="option" onClick={() => props.select(s)}>
+                    <div>
+                      <strong>{titleOf(s)}</strong>
+                      <p>
+                        {s.worker} · {s.profile} {s.archived ? "· Archived" : ""}
+                      </p>
+                    </div>
+                  </button>
+                )}
+              </For>
+            </Match>
+            <Match when={props.panel === "space"}>
+              <form
+                class="space-y-4"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void save(async () => {
+                    if (space) await c.change({ op: "rename", id: space.id, label: name() })
+                    else {
+                      const id = await c.change({ op: "create", worker: worker(), label: name() })
+                      if (id) props.select(undefined, id)
+                    }
+                  })
+                }}
+              >
+                <label>
+                  Workspace name
+                  <input
+                    autofocus
+                    required
+                    maxLength={80}
+                    placeholder="Project name"
+                    value={name()}
+                    onInput={(e) => setName(e.currentTarget.value)}
+                  />
+                </label>
+                <label>
+                  Worker
+                  <select disabled={!!space} onChange={(e) => setWorker(e.currentTarget.value)}>
+                    <For each={c.workers()}>
+                      {(w) => (
+                        <option value={w.worker} selected={w.worker === worker()}>
+                          {w.worker}
+                        </option>
+                      )}
+                    </For>
+                  </select>
+                </label>
+                <p class="hint">
+                  Groups your sessions on this worker’s existing root. Access and files stay unchanged.
+                </p>
+                <button class="primary w-full" disabled={!name().trim() || !worker()}>
+                  <FolderPlus size={16} />
+                  {space ? "Save changes" : "Create workspace"}
+                </button>
+              </form>
+              <Show when={space}>
+                <button
+                  class="menu text-rose-300"
+                  onClick={() => {
+                    if (confirm("Remove this workspace? Sessions will stay in your history."))
+                      void save(() => c.change({ op: "remove", id: space!.id }))
+                  }}
+                >
+                  <Trash2 size={16} />
+                  Remove workspace
+                </button>
+              </Show>
+            </Match>
+            <Match when={props.panel === "session" && item}>
+              <form
+                class="flex items-end gap-2"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void save(() => c.edit(item!, { title: name().trim() || undefined }))
+                }}
+              >
+                <label class="min-w-0 flex-1">
+                  Session name
+                  <input
+                    maxLength={80}
+                    value={name()}
+                    placeholder={titleOf(item!)}
+                    onInput={(e) => setName(e.currentTarget.value)}
+                  />
+                </label>
+                <button class="btn">
+                  <Pencil size={15} />
+                  Save
+                </button>
+              </form>
+              <label>
+                Workspace
+                <select
+                  onChange={(e) =>
+                    void save(() => c.edit(item!, { workspace: e.currentTarget.value || undefined }))
+                  }
+                >
+                  <option value="">Ungrouped</option>
+                  <For each={c.spaces().filter((w) => w.worker === item!.worker)}>
+                    {(w) => (
+                      <option selected={w.id === item?.workspace} value={w.id}>
+                        {w.label}
+                      </option>
+                    )}
+                  </For>
+                </select>
+              </label>
+              <button class="menu" onClick={() => save(() => c.edit(item!, { pinned: !item?.pinned }))}>
+                <Pin size={16} />
+                {item?.pinned ? "Unpin" : "Pin"} session
+              </button>
+              <button class="menu" onClick={() => save(() => c.edit(item!, { archived: !item?.archived }))}>
+                <Archive size={16} />
+                {item?.archived ? "Restore" : "Archive"} session
+              </button>
+              <Show when={item?.session === c.id()}>
+                <button class="menu" onClick={download}>
+                  <Download size={16} />
+                  Download visible history as Markdown
+                </button>
+              </Show>
+              <p class="hint">{item?.session}</p>
+            </Match>
+            <Match when={props.panel === "share"}>
+              <form
+                class="space-y-4"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  void save(() => c.share(name().trim(), role()))
+                }}
+              >
+                <p class="hint">
+                  Share this session’s history and tool results with another account in {c.segment()}. Their
+                  worker permissions still apply.
+                </p>
+                <label>
+                  Gateway account
+                  <input
+                    required
+                    autofocus
+                    placeholder="Account name"
+                    value={name()}
+                    onInput={(e) => setName(e.currentTarget.value)}
+                  />
+                </label>
+                <label>
+                  Access
+                  <select onChange={(e) => setRole(e.currentTarget.value)}>
+                    <option value="view">Can view</option>
+                    <option value="contribute">Can contribute</option>
+                    <option value="remove">Remove access</option>
+                  </select>
+                </label>
+                <button class="primary w-full">
+                  <Share2 size={16} />
+                  Update access
+                </button>
+              </form>
+            </Match>
+            <Match when={props.panel === "account"}>
+              <p>
+                {c.account.actor} · {c.data()?.agent_host.origin || "Local preview"}
+              </p>
+              <label>
+                Segment
+                <select
+                  onChange={(e) => {
+                    c.switchSegment(e.target.value)
+                    props.close()
+                  }}
+                >
+                  <For each={c.account.segments}>{(s) => <option selected={s === c.segment()}>{s}</option>}</For>
+                </select>
+              </label>
+              <button class="menu" onClick={() => props.select()}>
+                <Folder size={16} />
+                New ungrouped session
+              </button>
+              <Show
+                when={document.getElementById("pairing")}
+                fallback={<p class="hint">This demo runs locally with sample replies. Reload to reset it.</p>}
+              >
+                <button
+                  class="menu"
+                  onClick={() => {
+                    props.close()
+                    ;(document.getElementById("pairing") as HTMLDetailsElement).open = true
+                  }}
+                >
+                  <Terminal size={16} />
+                  Pair a terminal
+                </button>
+                <button class="menu" onClick={() => document.getElementById("signout")?.click()}>
+                  <LogOut size={16} />
+                  Sign out
+                </button>
+              </Show>
+            </Match>
+          </Switch>
+        </fieldset>
+        <Show when={error()}>
+          <p role="alert" class="mt-3 text-amber-200">
+            {error()}
+          </p>
+        </Show>
+      </div>
+    </dialog>
+  )
+}

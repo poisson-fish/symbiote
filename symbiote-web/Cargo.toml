@@ -1,0 +1,13 @@
+[package]
+name = "symbiote-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+symbioted = { path = "../symbioted", default-features = false, features = ["client"] }
+serde_json.workspace = true
+anyhow.workspace = true

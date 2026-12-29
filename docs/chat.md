@@ -1,0 +1,44 @@
+# Symbiote chat
+
+The SolidJS and Tailwind chat runs on the private gateway’s existing HTTPS origin. The browser never needs a model key or a direct connection to a provider or worker. The gateway authenticates users, pins the worker root and model destination, orchestrates inference and records the event stream. The selected worker enforces its local policy and executes workspace tools.
+
+## Try the interface
+
+With Node 24 and npm, run these commands from the Symbiote repository root.
+
+```sh
+npm --prefix web ci
+npm --prefix web run dev
+```
+
+Open the loopback address printed by Vite. The demo uses sample sessions and streams an echo of new messages. It makes no inference calls and resets on reload. Use **Explain cosine similarity** to try math, or open **Agent activity** to inspect sample tool calls.
+
+## Build the gateway
+
+```sh
+rustup target add wasm32-unknown-unknown
+npm --prefix web ci
+npm --prefix web test
+npm --prefix web run build
+cargo build --locked --release --workspace
+```
+
+Build the frontend before Cargo and rebuild both after changes. The gateway embeds the assets in `web/dist`, the passkey sign-in shell and the Rust WebAssembly client. A Rust-only build without the frontend bundle retains the review-only interface. Without the WebAssembly target, only sign-in and pairing are available.
+
+Use the [shared gateway guide](gateway.md) for certificates, enrollment and permissions. Open the gateway’s trusted HTTPS origin. Sign in with a passkey and choose a segment from the account menu. **Pair a terminal** is available there too.
+
+## Run a session
+
+The gateway root opens the most recent accessible, unarchived conversation. A link to `/#new` starts with a blank draft after sign-in. The browser consumes that fragment locally. Following the link does not send a prompt or create a session. To share a link to a blank draft, append `/#new` to the HTTPS origin configured in `gateway.json`. Each user signs in with their own account.
+
+- Pick **New session** or create a workspace with **+**. Workspaces are private groups of sessions for one enrolled worker root. Removing a group leaves its sessions and files untouched. The account menu can start an ungrouped session.
+- Choose a worker and provider below the message. Inspect the origin, billing owner, disclosure policy and capabilities before sending. Changing an existing session’s destination opens a new draft. **Enter** sends and **Shift + Enter** inserts a line break.
+- The paperclip, paste and drag-and-drop accept up to eight attachments. UTF-8 files become prompt text, including their names. The entire prompt must fit in 4,096 UTF-8 bytes. File text is stored in history and visible to authorized readers. This does not write files to the worker.
+- An [image-enabled enrolled provider and image grant](gateway.md#send-a-png-and-reuse-context) allow one PNG, JPEG or WebP per turn. The browser decodes one frame, flattens transparency onto white, scales down to the gateway dimensions if needed and strips metadata. Preview the converted image by clicking the chip. The input limit is 8 MiB and the resulting PNG must fit in 2 MiB. The provider receives it on every call in that turn. The image is absent from replay and downloads.
+- **Agent activity** shows gateway events and tool results. Thinking indicates an active turn waiting for a response. If the provider includes a leading `<think>` block in its public text, expand it separately. **Session details** shows usage and authorized worker inspection. The square button requests cancellation. A request for approval shows the live target, command or diff and expires independently of the browser.
+- **Search sessions** searches the current segment’s recent titles, worker names, model selectors and IDs. Use session options to rename, pin, archive, move within a worker or download the visible history. Sharing requires owner and manage access. Titles and workspaces stay private.
+- Assistant messages support Markdown, fenced code, tables and LaTeX with dollar or backslash delimiters. Marked supplies tokens to Solid components. KaTeX emits MathML in untrusted mode. Raw HTML, remote images, unsafe links and tool output stay inert.
+
+The gateway returns up to 256 recent sessions. The browser keeps the latest 200 activity entries after merging adjacent text fragments. Browser storage caches public assets only. No action is queued or automatically resubmitted after a disconnect. If sending was interrupted, verify the session before trying again.
+
+See the [isolated browser rehearsal](windows-and-wsl.md#browser-checks) for Chromium and WebKit checks and [licenses](../web/licenses.txt) for the bundled assets.

@@ -1,0 +1,273 @@
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js"
+import {
+  ArrowUp,
+  ChevronDown,
+  Cpu,
+  FileText,
+  Paperclip,
+  Square,
+  X,
+  Monitor,
+  LoaderCircle,
+  CircleAlert,
+} from "lucide-solid"
+import type { Chat } from "./chat"
+import { attach, limit, type Attachment } from "./model"
+
+function Chip(props: { file: Attachment; remove: () => void; disabled: boolean }) {
+  const file = props.file,
+    url = file.image ? URL.createObjectURL(file.image) : ""
+  const [expanded, setExpanded] = createSignal(false)
+  onCleanup(() => {
+    if (url) URL.revokeObjectURL(url)
+  })
+  return (
+    <>
+      <div class="flex max-w-full items-center gap-1.5 rounded-lg border border-edge bg-panel py-1 pr-1 pl-2">
+        <button
+          class="flex min-w-0 items-center gap-2 text-xs"
+          onClick={() => setExpanded(true)}
+          title="Preview attachment"
+        >
+          {url ? <img class="size-8 rounded object-cover" src={url} alt="" /> : <FileText size={16} />}
+          <span class="max-w-36 truncate">{file.name}</span>
+        </button>
+        <button class="icon" disabled={props.disabled} title={"Remove " + file.name} onClick={props.remove}>
+          <X size={14} />
+        </button>
+      </div>
+      <Show when={expanded()}>
+        <dialog
+          ref={(el) => queueMicrotask(() => el.isConnected && el.showModal())}
+          onClose={() => setExpanded(false)}
+          class="modal p-5"
+        >
+          <div class="mb-4 flex items-center justify-between">
+            <h2>{file.name}</h2>
+            <button class="icon" title="Close" onClick={() => setExpanded(false)}>
+              <X size={16} />
+            </button>
+          </div>
+          {url ? <img class="w-full" src={url} alt={file.name} /> : <pre class="output">{file.text}</pre>}
+        </dialog>
+      </Show>
+    </>
+  )
+}
+export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") => void }) {
+  const c = props.chat
+  let input!: HTMLInputElement, field!: HTMLTextAreaElement
+  const [reading, setReading] = createSignal(false)
+  const [dragging, setDragging] = createSignal(false)
+  async function add(files: File[]) {
+    if (c.blocked() || reading() || !files.length) return
+    const before = c.files()
+    setReading(true)
+    c.setError("")
+    try {
+      if (before.length + files.length > 8) throw Error("Attach up to eight files.")
+      const next = [...before]
+      for (const file of files) {
+        const part = await attach(file, c.images())
+        if (part.image && next.some((f) => f.image)) throw Error("Attach one image per turn.")
+        next.push(part)
+      }
+      if (before === c.files() && !c.blocked()) c.setFiles(next)
+    } catch (e) {
+      if (before === c.files()) c.setError((e as Error).message)
+    } finally {
+      setReading(false)
+    }
+  }
+  createEffect(() => {
+    c.text()
+    field.style.height = "auto"
+    field.style.height = Math.min(185, field.scrollHeight) + "px"
+  })
+  return (
+    <div class="column pb-4 md:pb-6">
+      <Show when={c.error()}>
+        <div
+          role="alert"
+          class="mb-2 flex items-center gap-2 rounded-xl border border-amber-400/20 bg-amber-500/5 px-3 py-2 text-[13px] text-amber-200"
+        >
+          <CircleAlert size={16} />
+          <span id="state">{c.error()}</span>
+          <button title="Dismiss" class="icon ml-auto" onClick={() => c.setError("")}>
+            <X size={15} />
+          </button>
+        </div>
+      </Show>
+      <Show
+        when={c.ready() && (c.history() || (c.session() && !c.session()?.writable))}
+        fallback={
+          <div
+            class="composer"
+            classList={{ dragging: dragging() }}
+            onDragOver={(e) => {
+              e.preventDefault()
+              setDragging(true)
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault()
+              setDragging(false)
+              void add(Array.from(e.dataTransfer?.files || []))
+            }}
+          >
+            <Show when={c.files().length}>
+              <div class="mb-2 flex flex-wrap gap-2">
+                <For each={c.files()}>
+                  {(file) => (
+                    <Chip
+                      file={file}
+                      disabled={c.sending() || reading()}
+                      remove={() => c.setFiles(c.files().filter((f) => f !== file))}
+                    />
+                  )}
+                </For>
+              </div>
+              <Show when={!c.images() && c.files().some((f) => f.image)}>
+                <p class="mb-2 text-xs text-amber-200">
+                  Remove the image or choose a provider with image access.
+                </p>
+              </Show>
+              <p class="mb-2 text-xs text-muted">
+                {c.files().some((f) => f.text) ? "File text becomes part of your prompt and history. " : ""}
+                {c.files().some((f) => f.image)
+                  ? "The image goes to the provider on every model call this turn."
+                  : ""}
+              </p>
+            </Show>
+            <textarea
+              ref={field}
+              aria-label="Message"
+              id="prompt"
+              rows="1"
+              value={c.text()}
+              disabled={c.blocked()}
+              placeholder={
+                dragging() ? "Drop files here" : c.route() ? "Message Symbiote…" : "Select a worker and provider…"
+              }
+              onPaste={(e) => {
+                if (e.clipboardData?.files.length) {
+                  e.preventDefault()
+                  void add(Array.from(e.clipboardData.files))
+                }
+              }}
+              onInput={(e) => c.setText(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+                  e.preventDefault()
+                  if (!reading()) void c.send()
+                }
+              }}
+            />
+            <div class="flex items-center gap-1 pt-3">
+              <input
+                ref={input}
+                type="file"
+                hidden
+                multiple
+                onChange={(e) => {
+                  void add(Array.from(e.target.files || []))
+                  e.target.value = ""
+                }}
+              />
+              <button
+                class="icon"
+                disabled={reading() || c.blocked()}
+                title={c.images() ? "Attach text files or an image" : "Attach text files"}
+                onClick={() => input.click()}
+              >
+                <Paperclip size={18} />
+              </button>
+              <span class="mx-1 h-4 w-px bg-edge" />
+              <button
+                id="model"
+                class="choice"
+                aria-label="Choose gateway provider"
+                title={c.target() || "Choose gateway provider"}
+                disabled={!c.ready() || c.sending()}
+                onClick={() => props.pick("model")}
+              >
+                <Cpu class="text-lilac" size={16} />
+                <span class="truncate">{c.model()?.model || c.profile() || "Provider"}</span>
+                <ChevronDown size={13} />
+              </button>
+              <button
+                class="choice"
+                title="Choose worker"
+                disabled={!c.ready() || c.sending()}
+                onClick={() => props.pick("worker")}
+              >
+                <Monitor size={16} />
+                <span class="truncate">{c.worker()?.worker || "Worker"}</span>
+                <ChevronDown size={13} />
+              </button>
+              <div class="ml-auto" />
+              <Show
+                when={c.active() && c.ready()}
+                fallback={
+                  <button
+                    class="send"
+                    title="Send message"
+                    disabled={!c.sendable() || reading()}
+                    onClick={() => c.send()}
+                  >
+                    {c.sending() || reading() ? (
+                      <LoaderCircle class="animate-spin" size={18} />
+                    ) : (
+                      <ArrowUp size={20} />
+                    )}
+                  </button>
+                }
+              >
+                <button
+                  id="cancel"
+                  class="send"
+                  disabled={c.busy()}
+                  title="Cancel run"
+                  onClick={() => c.action()}
+                >
+                  <Square size={15} fill="currentColor" />
+                </button>
+              </Show>
+            </div>
+          </div>
+        }
+      >
+        <div class="btn w-full">
+          Read-only session{" "}
+          <button class="text-lilac" onClick={() => c.open()}>
+            New session
+          </button>
+        </div>
+      </Show>
+      <div class="mt-2 flex min-h-4 items-center justify-between gap-2 px-1 text-[11px] text-muted">
+        <span role="status">
+          {c.status() ||
+            (c.worker() && !c.worker()?.online
+              ? "Worker offline"
+              : !c.route()
+                ? "Select an available provider"
+                : c.model()?.origin +
+                  " · " +
+                  (c.model()?.outbound === "workspace" ? "Workspace access" : "Prompt only"))}
+        </span>
+        <Show
+          when={c.size() > 3000 || c.files().length}
+          fallback={
+            <span class="max-sm:hidden">
+              Enter to send <span class="mx-1">·</span> Shift + Enter for a new line
+            </span>
+          }
+        >
+          <span classList={{ "text-amber-300": c.size() > limit }}>
+            {c.size().toLocaleString()} / 4,096 bytes
+          </span>
+        </Show>
+      </div>
+    </div>
+  )
+}
