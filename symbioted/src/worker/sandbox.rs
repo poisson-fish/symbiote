@@ -196,19 +196,34 @@ fn bounded(
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
 
+// This probe runs a fixed command with an empty source directory. Keep
+// diagnostics local to the worker and never log a user's test command or output.
+fn probe() -> Result<()> {
+    let src = TempDir::new_in("/tmp").context("create sandbox probe directory")?;
+    let mut cmd = command(src.path()).context("prepare sandbox probe")?;
+    cmd.args([PYTHON, "-BS", "-c", "import unittest, socket; print('ok')"]);
+    let (status, text) = bounded(
+        cmd,
+        &AtomicBool::new(false),
+        Instant::now() + Duration::from_secs(3),
+    )
+    .context("run sandbox probe")?;
+    ensure!(
+        status == "exit status: 0" && text == "ok\n",
+        "{status}, output {:?}",
+        text.chars().take(512).collect::<String>()
+    );
+    Ok(())
+}
+
 pub(super) fn available() -> bool {
-    (|| -> Result<bool> {
-        let src = TempDir::new_in("/tmp")?;
-        let mut cmd = command(src.path())?;
-        cmd.args([PYTHON, "-BS", "-c", "import unittest, socket; print('ok')"]);
-        let (status, text) = bounded(
-            cmd,
-            &AtomicBool::new(false),
-            Instant::now() + Duration::from_secs(3),
-        )?;
-        Ok(status == "exit status: 0" && text == "ok\n")
-    })()
-    .unwrap_or(false)
+    let result = probe();
+    if let Err(error) = &result
+        && std::env::var("SYMBIOTE_SANDBOX_DIAGNOSTICS").as_deref() == Ok("1")
+    {
+        eprintln!("sandbox probe failed: {error:#}");
+    }
+    result.is_ok()
 }
 
 struct Snapshot {

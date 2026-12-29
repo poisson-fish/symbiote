@@ -5,6 +5,7 @@ docker build -t symbiote-shared-check - < scripts/shared.Dockerfile
 docker build -t symbiote-web-check - < scripts/web.Dockerfile
 bin=${1:-target/debug}
 docker run --rm --init --network none --add-host symbiote.test:100.64.0.42 --cap-add NET_ADMIN --security-opt seccomp=unconfined \
+  ${SYMBIOTE_CI_APPARMOR:+--security-opt=apparmor=symbiote-ci} \
   -e SYMBIOTE_WEB=1 -e SYMBIOTE_TEST_UIDS=1 -e PYTHONDONTWRITEBYTECODE=1 \
   -v "$PWD/scripts:/checks:ro" \
   -v "$PWD/$bin/symbiote:/bin-test/symbiote:ro" \

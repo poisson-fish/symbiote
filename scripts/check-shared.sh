@@ -5,6 +5,7 @@ set -eu
 docker build -t symbiote-shared-check - < scripts/shared.Dockerfile
 bin=${1:-target/debug}
 docker run --rm --init --network none --cap-add NET_ADMIN --security-opt seccomp=unconfined \
+  ${SYMBIOTE_CI_APPARMOR:+--security-opt=apparmor=symbiote-ci} \
   -e SYMBIOTE_REQUIRE_SANDBOX=1 -e SYMBIOTE_TEST_UIDS=1 -e SYMBIOTE_TEST_PROVIDER \
   -v "$PWD/scripts/check-shared.py:/checks/check-shared.py:ro" \
   -v "$PWD/scripts/gateway-state.py:/checks/gateway-state.py:ro" \

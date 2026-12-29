@@ -1,0 +1,37 @@
+# Only for disposable test containers on GitHub-hosted runners.
+# Docker still sets the capability bounding set and the network namespace.
+abi <abi/4.0>,
+profile symbiote-ci flags=(attach_disconnected,mediate_deleted) {
+  file,
+  capability,
+  network inet,
+  network inet6,
+  network netlink,
+  network unix,
+  signal (send,receive) peer=symbiote-ci,
+  signal (receive) peer=unconfined,
+  signal (receive) peer=runc,
+  ptrace (read,readby,trace,tracedby) peer=symbiote-ci,
+  deny /sys/** wklx,
+  deny /sys/kernel/security/** r,
+  deny /proc/* w,
+  deny /proc/{kcore,sysrq-trigger} rwklx,
+  deny /proc/{sys,irq,bus,fs}/** wklx,
+
+  # Bubblewrap builds a temporary root, populates it and drops the old one.
+  userns create,
+  mount options=(rw,silent,rslave) -> /,
+  mount options=(rw,silent,rprivate) -> /oldroot/,
+  mount fstype=tmpfs -> /tmp/,
+  mount fstype=tmpfs -> /newroot/{dev,build}/,
+  mount fstype=devpts -> /newroot/dev/pts/,
+  mount options=(rw,silent,rbind) -> /tmp/newroot/,
+  mount options=(rw,silent,rbind) /oldroot/proc/ -> /proc/,
+  mount options=(rw,silent,rbind) -> /newroot/**,
+  mount options=(rw,silent,bind) -> /newroot/**,
+  remount options=(ro,nosuid,nodev,bind,silent,relatime) /newroot/,
+  remount /newroot/**,
+  pivot_root /tmp/,
+  pivot_root /newroot/,
+  umount,
+}

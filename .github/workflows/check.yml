@@ -58,6 +58,14 @@ jobs:
           cargo build --locked --workspace --features symbioted/remote-provider
           SYMBIOTE_TUI=target/debug/symbiote SYMBIOTE_PROVIDER=target/debug/symbioted \
             python3 scripts/check-provider.py target/debug/symbioted -v
+      # These three fixtures need Bubblewrap mounts in a nested user namespace.
+      # Only the containers that opt in use this profile on the ephemeral VM.
+      - name: Load the test container AppArmor profile
+        id: sandbox-profile
+        if: runner.os == 'Linux'
+        run: |
+          sudo apparmor_parser -a scripts/ci-sandbox.apparmor
+          echo "SYMBIOTE_CI_APPARMOR=1" >> "$GITHUB_ENV"
       - name: Exercise isolated tests and cancellation
         if: runner.os == 'Linux'
         run: scripts/check-sandbox.sh
@@ -76,6 +84,9 @@ jobs:
       - name: Review a terminal run in mobile Chromium
         if: runner.os == 'Linux'
         run: scripts/check-web.sh
+      - name: Remove the test container AppArmor profile
+        if: always() && steps.sandbox-profile.outcome == 'success'
+        run: sudo apparmor_parser -R scripts/ci-sandbox.apparmor
       - run: cargo build --locked -p symbioted --no-default-features --features gateway
       - run: cargo build --locked -p symbioted --no-default-features --features remote-worker
       - run: cargo build --locked -p symbioted --no-default-features --features worker

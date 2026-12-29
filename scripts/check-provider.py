@@ -232,6 +232,9 @@ class TestProvider(Fixture):
         proc.stderr.close()
         proc.stdout.close()
         self.assertNotIn(KEY.encode(), logs)
+        for line in logs.splitlines():
+            if line.startswith(b"sandbox probe failed: "):
+                print(line.decode(errors="replace"), file=sys.stderr)
         self.assertEqual(code, 0, logs)
 
     def send(self, op, **fields):
@@ -581,7 +584,13 @@ class Checks(unittest.TestCase):
             argv = ["/usr/bin/python3", "-BS", "-m", "unittest", "test_fixture.Checks.test_"+case]
             self.server.replies.put(tool("test", json.dumps(dict(argv=argv))))
             run = self.submit()
-            self.assertEqual(self.receive()["kind"]["type"], "action")
+            kind = self.receive()["kind"]
+            if kind["type"] != "action":
+                # Report tool names only. Never dump the full request or authorization.
+                request = json.loads(self.server.requests[-1][0]) if self.server.requests else {}
+                tools = [t["function"]["name"] for t in request.get("tools", [])]
+                self.fail(f"Expected a test action for {case}, got {kind['type']!r}. "
+                          f"Notice {kind.get('message')!r}. Advertised tools {tools!r}")
             proposal = self.receive()
             self.assertEqual(proposal["type"], "approval", proposal)
             self.assertEqual(proposal["action"]["argv"], argv)

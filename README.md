@@ -216,6 +216,10 @@ scripts/check-phase7.sh
 scripts/check-phase9.sh
 ```
 
+If the worker omits the `test` tool, run `scripts/check-sandbox.sh` on Linux. The fixture enables `SYMBIOTE_SANDBOX_DIAGNOSTICS=1` to report failures from the worker’s sandbox probe on standard error. The probe runs a fixed Python command in an empty directory. A failed probe keeps the tool disabled.
+
+GitHub’s Linux job loads a [dedicated AppArmor profile](scripts/ci-sandbox.apparmor) for the isolated worker, shared gateway and browser test containers. It permits Bubblewrap to construct a read-only root inside its own namespace. The job removes the profile afterward. Local checks use the host’s normal Docker policy by default.
+
 The provider test reuses the separate role binaries for the [host configuration check](docs/hosts.md#check-the-configuration). It runs the same edit on one and three isolated Linux nodes with synthetic credentials. The shared rehearsal also exercises preferred hosts and subscription authorization with disposable fixtures. The [relay test](docs/relay.md#test-the-relay) forces all three connections through the relay, checks a reviewed edit, revokes devices and repeats private and standalone work with coordination down.
 
 Run `SYMBIOTE_RELAY_SAMPLE_SECONDS=240 scripts/check-phase9.sh` to [measure relay traffic](docs/relay-traffic.md) over a full idle probe interval. It measures ingress and egress separately during setup, idle operation, a reviewed edit and a worker reconnect. Use the short [fleet check](docs/relay-traffic.md#run-the-fleet-check) during development.
