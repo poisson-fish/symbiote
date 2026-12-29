@@ -10,6 +10,7 @@ docker run --rm --init --network none --cap-add NET_ADMIN --security-opt seccomp
   -v "$PWD/scripts/check-shared.py:/checks/check-shared.py:ro" \
   -v "$PWD/scripts/gateway-state.py:/checks/gateway-state.py:ro" \
   -v "$PWD/scripts/check_phase7.py:/checks/check_phase7.py:ro" \
+  -v "$PWD/scripts/terminal_screen.py:/checks/terminal_screen.py:ro" \
   -v "$PWD/scripts/check_phase8.py:/checks/check_phase8.py:ro" \
   -v "$PWD/scripts/phase7_rehearsal.py:/checks/phase7_rehearsal.py:ro" \
   -v "$PWD/scripts/check_phase6.py:/checks/check_phase6.py:ro" \

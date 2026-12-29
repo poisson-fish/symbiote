@@ -13,21 +13,7 @@ import tempfile
 import termios
 import time
 
-
-def visible_text(output):
-    # Ratatui can redraw a status line between two fragments on another
-    # row. Replay its absolute cursor writes before matching the answer.
-    screen = [[" "] * 120 for _ in range(30)]
-    row = col = 0
-    for part in re.split(r"(\x1b\[[0-9;?]*[a-zA-Z])", output.decode(errors="replace")):
-        if cursor := re.fullmatch(r"\x1b\[(\d+);(\d+)H", part):
-            row, col = (int(n) - 1 for n in cursor.groups())
-        elif part and not part.startswith("\x1b") and 0 <= row < len(screen):
-            for char in part:
-                if 0 <= col < len(screen[row]):
-                    screen[row][col] = char
-                col += 1
-    return "".join("".join(line).replace(" ", "") for line in screen).encode()
+from terminal_screen import visible_text
 
 
 def check_sockets(pid):
@@ -53,8 +39,9 @@ def check_sockets(pid):
 
 
 def exercise(binary, state, reopen):
+    rows, cols = 30, 120
     master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     proc = subprocess.Popen(
         [binary, "local", "--workspace", "./demo", "--provider", "mock"],
         env=dict(os.environ, XDG_STATE_HOME=state, TERM="xterm-256color"),
@@ -71,7 +58,7 @@ def exercise(binary, state, reopen):
             if select.select([master], [], [], 0.1)[0]:
                 output += os.read(master, 65536)
             visible = (re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]|\s", b"", output)
-                       if inspecting else visible_text(output))
+                       if inspecting else visible_text(output, rows, cols))
             if all(phrase in visible for phrase in phrases):
                 check_sockets(proc.pid)
                 return

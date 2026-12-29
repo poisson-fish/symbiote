@@ -3,13 +3,14 @@ import fcntl
 import json
 import os
 import pty
-import re
 import select
 import struct
 import subprocess
 import termios
 import threading
 import uuid
+
+from terminal_screen import visible_text
 
 
 def cli(args, success=True):
@@ -19,8 +20,9 @@ def cli(args, success=True):
 
 
 def terminal(t, args, *expected):
+    rows, cols = 32, 120
     master, slave = pty.openpty()
-    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
     proc = subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave,
                             env=dict(os.environ, TERM="xterm-256color"))
     t.procs.append(proc)
@@ -30,7 +32,7 @@ def terminal(t, args, *expected):
     def ready():
         if select.select([master], [], [], .03)[0]:
             output.extend(os.read(master, 65536))
-        text = re.sub(rb"\x1b\[[0-9;?]*[a-zA-Z]|\s", b"", output)
+        text = visible_text(output, rows, cols)
         return all(word.encode() in text for word in (*expected, "Entersend"))
 
     try:
