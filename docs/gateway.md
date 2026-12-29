@@ -8,7 +8,7 @@ For optional [web tools, attended desktop control and file transfers](operations
 
 ## Choose a connection
 
-These options require matching builds from this checkout. The published alpha.2 binaries use the [older Tailscale path](#prepare-the-private-network). For Nexus relay, the operator must also enable the HTTPS relay endpoint on Nexus.
+Use matching alpha.3 builds for the gateway, workers and desktop chat clients. Existing [Tailscale installations](#prepare-the-private-network) can keep their settings. For Nexus relay, register each device with your team at [Symbiote Nexus](https://symbiote.nexus/).
 
 | Mode | Where to use it | What to provide |
 | --- | --- | --- |

@@ -98,6 +98,11 @@ if __name__ == "__main__":
     (ROOT / "target").mkdir(exist_ok=True)
     (ROOT / "target/release-notes.txt").write_text(
         f"[Choose your download and set up a device](https://github.com/poisson-fish/symbiote/tree/{tag}#download)\n\n"
+        "Choose Local only, Local network, Nexus relay or Tailscale during "
+        f"[guided setup](https://github.com/poisson-fish/symbiote/blob/{tag}/docs/gateway.md#guided-setup). "
+        "Nexus relay connects over outbound HTTPS. Register the gateway, workers and desktop chat "
+        "clients with your [Nexus team](https://symbiote.nexus/). Local and LAN modes handle "
+        "certificates automatically. Existing Tailscale setups can keep their settings.\n\n"
         "Windows x64, Linux GNU and macOS include the gateway, chat, terminal and worker. "
         "Use the MSVC zip for Windows, or Linux GNU inside WSL 2. "
         "The four musl archives contain static workers only.\n\n"
