@@ -26,8 +26,8 @@
 <p>Run <code>tailscale ip -4</code> for the IP. Put <code>https.pem</code> and <code>https.key</code> in the private directory above. Only your account should have access.</p>
 <details><summary>Using Tailscale HTTPS?</summary>
 <p>With certificates enabled, run this inside the gateway directory. Replace HOST with your full tailnet DNS name. Certificate issuance makes this name public in certificate logs.</p>
-<code class="block">umask 077
-tailscale cert --cert-file=https.pem --key-file=https.key HOST</code>
+<code class="block"><span id="umask">umask 077
+</span>tailscale cert --cert-file=https.pem --key-file=https.key HOST</code>
 </details>
 <button class="primary">Create gateway</button>
 </form>
@@ -78,21 +78,39 @@ tailscale cert --cert-file=https.pem --key-file=https.key HOST</code>
 <label>Context tokens<input name="context_tokens" type="number" min="1025" value="8192" required></label>
 <label>Runs per day<input name="daily_runs" type="number" min="1" value="100" required></label>
 </div>
-<label class="check"><input type="checkbox" name="read">Allow the model to read workspace files and receive results. Leave off for prompts and conversation only.</label>
+<label class="check"><input type="checkbox" name="read">Allow the model to read workspace files and receive results. Leave all tools off for conversation only.</label>
+<label class="check"><input type="checkbox" name="sandbox">Allow sandbox commands and results</label>
+<label class="check"><input type="checkbox" name="host">Allow full host commands and results</label>
+<p>Commands also require matching account and worker permissions. Results are sent to this model.</p>
 <button class="primary">Add provider</button>
 </form>
 </details>
 <details id="permissions">
 <summary>Account access</summary>
 <form id="grant">
-<p>Give one account access to a worker, its session history and the chosen model. The account can read files. Write and test grants require separate approval.</p>
+<p>Give one account access to a worker, its session history and the chosen model. This grants read access. Each command setting applies to this combination only.</p>
 <div class="grid">
 <label>Account<select name="actor" required></select></label>
 <label>Segment<input name="segment" required value="lab" pattern="[A-Za-z0-9_\-]{1,48}"></label>
 <label>Worker<select name="worker" required></select></label>
 <label>Profile<select name="model" required></select></label>
 </div>
-<button class="primary">Grant read access</button>
+<div class="grid">
+<label>Agent commands<select name="execution">
+<option value="disabled">Off</option>
+<option value="sandbox">Sandbox · Docker</option>
+<option value="host">Full host · account permissions</option>
+</select></label>
+<label id="grantApproval">Command approvals<select name="approval">
+<option value="ask">Ask every time</option>
+<option value="task">Ask once per task</option>
+<option value="unattended">Unattended</option>
+</select></label>
+</div>
+<p id="grantScope" hidden></p>
+<p id="grantTrust" hidden>Unattended allows future tasks without prompting, including after a restart. Enable only for a trusted account and model.</p>
+<p>The stricter approval setting on this gateway or the worker applies. Saving Off revokes this profile’s command access. Other permissions stay in place.</p>
+<button class="primary">Save account access</button>
 </form>
 </details>
 </section>
@@ -117,13 +135,28 @@ tailscale cert --cert-file=https.pem --key-file=https.key HOST</code>
 </div>
 <label>Workspace folder<input name="workspace" required placeholder="/absolute/path/to/project"></label>
 <p id="workspaceHint">The gateway can read this folder. Choose a project directory without secrets, separate from device state. A different folder requires a fresh identity.</p>
+<div class="grid">
+<label>Agent commands<select name="execution">
+<option value="disabled">Off</option>
+<option value="sandbox">Sandbox · Docker</option>
+<option value="host">Full host · account permissions</option>
+</select></label>
+<label id="acceptApproval">Command approvals<select name="approval">
+<option value="ask">Ask every time</option>
+<option value="task">Ask once per task</option>
+<option value="unattended">Unattended</option>
+</select></label>
+</div>
+<p id="acceptScope" hidden></p>
+<p id="acceptTrust" hidden>Unattended allows future tasks without prompting, including after a restart. Enable only for a trusted account and model.</p>
+<p>One task is one user request. The gateway must also grant command access. The worker can always require more frequent approval.</p>
 <details>
-<summary>Tools and inspection</summary>
+<summary>Additional tools and inspection</summary>
 <div id="writeTools">
 <label class="check"><input type="checkbox" name="patch">Allow reviewed edits</label>
 <label class="check" id="tests"><input type="checkbox" name="test">Allow isolated Python tests</label>
 </div>
-<label class="check"><input type="checkbox" name="independent">Require separate local consent for supported actions</label>
+<label class="check"><input type="checkbox" name="independent">Require independent local consent as well. A gateway on this machine must then run under a separate account.</label>
 <h3>Device information</h3>
 <div class="grid" id="sections"></div>
 <p>The gateway must grant each additional capability separately. Saving changes cancels active work.</p>

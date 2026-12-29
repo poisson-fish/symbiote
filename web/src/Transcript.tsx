@@ -88,6 +88,9 @@ function Approval(props: { chat: Chat; review: Review }) {
     r = props.review
   const [left, setLeft] = createSignal(0)
   const labels: Record<string, string> = {
+    powershell: "Full Windows host · PowerShell",
+    shell: "Full host · /bin/sh",
+    sandbox: "Disposable sandbox · /bin/sh",
     test: "Run test command",
     patch: "Apply file patch",
     web_search: "Send search query",
@@ -130,7 +133,7 @@ function Approval(props: { chat: Chat; review: Review }) {
           Deny
         </button>
         <button class="primary" id="allow" onClick={() => c.action(true)}>
-          Approve once
+          {r.policy === "command-task" ? "Approve for this task" : "Approve once"}
         </button>
       </div>
     </section>

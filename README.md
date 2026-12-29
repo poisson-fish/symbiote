@@ -6,28 +6,30 @@ Run an agent on your own machines. The gateway manages models and access. Each w
 
 ## Download
 
-[Private alpha 0.1.0-alpha.1](https://github.com/poisson-fish/symbiote/releases/tag/v0.1.0-alpha.1) · [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/SHA256SUMS) · [Signature](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/SHA256SUMS.minisig) · [Public key](https://symbiote.nexus/.well-known/symbiote.pub) · [All releases](https://github.com/poisson-fish/symbiote/releases)
+[Private alpha 0.1.0-alpha.2](https://github.com/poisson-fish/symbiote/releases/tag/v0.1.0-alpha.2) · [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.2/SHA256SUMS) · [Signature](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.2/SHA256SUMS.minisig) · [Public key](https://symbiote.nexus/.well-known/symbiote.pub) · [All releases](https://github.com/poisson-fish/symbiote/releases)
 
 Sign in to GitHub with repository access. Choose the machine that will run the software. On Unix, `uname -m` prints the CPU. Skip the “Source code” downloads unless you plan to build from source.
 
 **Verified download from a trusted checkout** · With Python 3.10+, [Minisign](https://jedisct1.github.io/minisign/) and GitHub CLI signed in, run the following from the repository root. It downloads the native full package and checks the release signature, version, platform and SHA-256 before saving it. For static workers or another machine, add `--target` with a target such as `aarch64-unknown-linux-musl`.
 
 ```sh
-python3 scripts/download-release.py v0.1.0-alpha.1
+python3 scripts/download-release.py v0.1.0-alpha.2
 ```
 
 **Browser download** · Pick one archive and [verify it](#verify-a-browser-download) before extraction.
 
 | Machine | Download | Includes |
 | --- | --- | --- |
-| macOS | [Apple silicon](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/symbiote-0.1.0-alpha.1-aarch64-apple-darwin.tar.gz) · [Intel](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/symbiote-0.1.0-alpha.1-x86_64-apple-darwin.tar.gz) | Gateway, terminal and worker |
-| Linux with glibc or WSL 2 | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/symbiote-0.1.0-alpha.1-x86_64-unknown-linux-gnu.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/symbiote-0.1.0-alpha.1-aarch64-unknown-linux-gnu.tar.gz) | Gateway, terminal and worker |
-| Windows x64 | [Windows ZIP](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/symbiote-0.1.0-alpha.1-x86_64-pc-windows-msvc.zip) · [MinGW alternative](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/symbiote-0.1.0-alpha.1-x86_64-pc-windows-gnu.zip) | Paired terminal and read-only worker |
-| Linux static | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/worker-0.1.0-alpha.1-x86_64-unknown-linux-musl.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/worker-0.1.0-alpha.1-aarch64-unknown-linux-musl.tar.gz) · [ARMv7 hard float](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/worker-0.1.0-alpha.1-armv7-unknown-linux-musleabihf.tar.gz) · [RISC-V 64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/worker-0.1.0-alpha.1-riscv64gc-unknown-linux-musl.tar.gz) | Worker only |
+| macOS | [Apple silicon](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.2/symbiote-0.1.0-alpha.2-aarch64-apple-darwin.tar.gz) · [Intel](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.2/symbiote-0.1.0-alpha.2-x86_64-apple-darwin.tar.gz) | Gateway, terminal and worker |
+| Linux with glibc or WSL 2 | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.2/symbiote-0.1.0-alpha.2-x86_64-unknown-linux-gnu.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.2/symbiote-0.1.0-alpha.2-aarch64-unknown-linux-gnu.tar.gz) | Gateway, terminal and worker |
+| Windows x64 | [Windows ZIP](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.2/symbiote-0.1.0-alpha.2-x86_64-pc-windows-msvc.zip) · [MinGW alternative](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.2/symbiote-0.1.0-alpha.2-x86_64-pc-windows-gnu.zip) | Native gateway, PowerShell worker and terminal |
+| Linux static | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.2/worker-0.1.0-alpha.2-x86_64-unknown-linux-musl.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.2/worker-0.1.0-alpha.2-aarch64-unknown-linux-musl.tar.gz) · [ARMv7 hard float](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.2/worker-0.1.0-alpha.2-armv7-unknown-linux-musleabihf.tar.gz) · [RISC-V 64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.2/worker-0.1.0-alpha.2-riscv64gc-unknown-linux-musl.tar.gz) | Worker only |
+
+Both Windows ZIPs include the [native gateway](docs/windows-and-wsl.md#host-a-native-gateway). Use the MSVC build by default. Host PowerShell works without WSL. The optional disposable sandbox requires Docker with Linux containers.
 
 ### Verify a browser download
 
-1. Save [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/SHA256SUMS) and [SHA256SUMS.minisig](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/SHA256SUMS.minisig) next to your archive. Save the [independently hosted public key](https://symbiote.nexus/.well-known/symbiote.pub) as `symbiote.pub`. Keep this key for upgrades.
+1. Save [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.2/SHA256SUMS) and [SHA256SUMS.minisig](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.2/SHA256SUMS.minisig) next to your archive. Save the [independently hosted public key](https://symbiote.nexus/.well-known/symbiote.pub) as `symbiote.pub`. Keep this key for upgrades.
 2. In that folder, run `minisign -V -p symbiote.pub -m SHA256SUMS`. Stop on any error.
 3. Run `shasum -a 256 FILE` on macOS, `sha256sum FILE` on Linux or `Get-FileHash FILE -Algorithm SHA256` in PowerShell. Replace `FILE` with the archive name. Extract only when the digest matches the entry for the exact version and platform.
 
@@ -40,14 +42,17 @@ Extract the verified archive into a private folder outside your projects. From t
 | Role | Command |
 | --- | --- |
 | Gateway on macOS or Linux | `./symbioted shared setup-gateway ~/.symbiote-gateway` |
+| Gateway on Windows x64 (preview) | `.\symbioted.exe shared setup-gateway "$HOME\.symbiote-gateway"` |
 | Worker on macOS or Linux | `./symbiote-worker shared setup-worker ~/.symbiote-worker` |
 | Worker on Windows | `.\symbiote-worker.exe shared setup-worker "$HOME\.symbiote-worker"` |
 
 The gateway needs a private Tailscale address and a trusted HTTPS certificate. Choose a model on the gateway and one folder on each worker. Exchange the request and approval in the two setup pages, compare their checks, then grant account access. [Follow the setup walkthrough](docs/gateway.md#guided-setup).
 
+Preview builds support [agent commands](docs/gateway.md#agent-commands) on shared workers. Choose a disposable Docker sandbox or full host access through Windows PowerShell or `/bin/sh`. Commands start disabled. You can ask every time, approve a task, or authorize unattended commands for a specific account, worker and model. Full host commands can access everything the worker account can, including Symbiote state.
+
 ## More ways to use Symbiote
 
-Symbiote runs a standalone agent on Linux and macOS. Try the offline build-log demo, [connect a model](#connect-a-model), [review a change](#review-an-action) or [inspect the worker](#inspect-a-worker). The default scripted model needs no credentials. Standalone mode opens no network listener.
+Symbiote runs a standalone agent on Linux, macOS and the Windows x64 preview. Try the offline build-log demo, [connect a model](#connect-a-model), [review a change](#review-an-action) or [inspect the worker](#inspect-a-worker). The default scripted model needs no credentials. Standalone mode opens no network listener.
 
 The [shared gateway](docs/gateway.md) adds passkey sign-in, paired terminals, scoped sessions and outbound workers. Start with the [isolated demo](docs/gateway.md#verify) or [set up a private network](docs/gateway.md#prepare-the-private-network).
 
@@ -56,7 +61,7 @@ The [shared gateway](docs/gateway.md) adds passkey sign-in, paired terminals, sc
 | Start a session, attach files or review a change in the browser | [Web chat](docs/chat.md) |
 | Choose a worker, model provider or agent host | [Paired hosts and model preferences](docs/hosts.md) |
 | Install a service, transfer files or restore a backup | [Deployment and recovery](docs/operations.md) |
-| Connect a Windows or WSL 2 worker | [Windows and WSL 2](docs/windows-and-wsl.md) |
+| Host a Windows gateway or connect a Windows or WSL 2 worker | [Windows and WSL 2](docs/windows-and-wsl.md) |
 | Pair a phone, manage prompt revisions or start a Linux shell | [Optional features](docs/optional-features.md) |
 | Connect through an outbound-only private network | [Self-hosted relay](docs/relay.md) |
 
@@ -79,7 +84,7 @@ Type **Which test failed?** and press Enter. The mock follows the same script fo
 
 ### Where chats are saved
 
-The TUI and child gateway exchange versioned JSON over an inherited Unix socket pair. There is no listener or service to install. The gateway saves prompts, tool calls, excerpts, streamed text and usage in `$XDG_STATE_HOME/symbiote/sessions.sqlite3`, falling back to `~/.local/state/symbiote/sessions.sqlite3`. Use `--state-dir PATH` for a different private directory (mode 0700) outside the workspace. History is plaintext. Keep secrets outside the workspace.
+The TUI and child gateway exchange versioned JSON over an inherited Unix socket pair or anonymous Windows pipes. There is no listener or service to install. The gateway saves prompts, tool calls, excerpts, streamed text and usage in `$XDG_STATE_HOME/symbiote/sessions.sqlite3`, falling back to `~/.local/state/symbiote/sessions.sqlite3`. The Windows preview uses `%LOCALAPPDATA%\Symbiote\sessions.sqlite3`. Use `--state-dir PATH` for a different owner-only directory outside the workspace. History is plaintext. Keep secrets outside the workspace.
 
 If a session is already open, return to that terminal or start another chat with `--new`. If a gateway stops mid-turn, reopening marks the unfinished run as interrupted. It does not resubmit the turn.
 
@@ -223,7 +228,7 @@ Standalone mode has one worker named `local`. [Shared mode](docs/gateway.md#give
 
 ## What the worker can read
 
-The owner selects one directory, identified as `local`. The worker resolves each component relative to an open directory descriptor. It rejects traversal, absolute paths, hidden entries, symlinks, multiply linked files, special files, other devices and [protected names](symbioted/src/worker.rs). Filename checks cannot identify secrets inside otherwise permitted files.
+The owner selects one directory, identified as `local`. The worker resolves each component relative to an open directory descriptor. It rejects traversal, absolute paths, hidden entries, symlinks, multiply linked files, special files, other devices and [protected names](symbioted/src/worker.rs). Filename checks cannot identify secrets inside otherwise permitted files. These limits apply to file tools and sandbox snapshots. Full host commands use the worker account’s permissions.
 
 | Operation | Bound |
 | --- | --- |

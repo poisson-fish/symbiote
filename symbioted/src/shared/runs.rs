@@ -34,6 +34,7 @@ pub(super) struct Live {
     prompt: super::prompts::Pin,
     cancel: AtomicBool,
     pending: Mutex<Option<Pending>>,
+    task_approved: AtomicBool,
     rights: Rights,
     peer: Peer,
     remote: Option<Arc<super::provider::Remote>>,
@@ -46,6 +47,10 @@ impl Tools for Live {
     }
     fn prompt_layers(&self) -> String {
         self.prompt.layers()
+    }
+    fn command_tool(&self, name: &str) -> bool {
+        self.peer.tools.iter().any(|t| t == name)
+            && state::command_access(&self.rights, name, &self.scope.profile).is_some()
     }
     fn gateway_tool(&self, name: &str) -> bool {
         if name == "edit_prompt" {
@@ -160,6 +165,7 @@ pub(super) fn submit(
         prompt: prompt.context("missing prompt pin")?,
         cancel: AtomicBool::default(),
         pending: Mutex::default(),
+        task_approved: AtomicBool::default(),
         rights,
         peer,
         remote,
@@ -292,7 +298,14 @@ impl Live {
             } else {
                 ensure!(self.peer.tools.iter().any(|s| s == t.name()), "unavailable");
             }
-            if t.effect() != Effect::Read {
+            if command_kind(t.name()).is_some() {
+                let grant = state::command_access(&self.rights, t.name(), &self.scope.profile)
+                    .context("no command grant")?;
+                ensure!(
+                    state::command_access(&current, t.name(), &self.scope.profile) == Some(grant),
+                    "command grant changed"
+                );
+            } else if t.effect() != Effect::Read {
                 ensure!(
                     current.contains(t.name())
                         && current.contains("approve")
@@ -387,6 +400,9 @@ impl Live {
             call,
             if approve { "approved" } else { "denied" },
         )?;
+        if granted && p.action.approval == ApprovalMode::Task {
+            self.task_approved.store(true, Ordering::Release);
+        }
         guard.take();
         ensure!(granted == approve, "expired");
         Ok(())
@@ -397,14 +413,20 @@ impl Live {
             self.check(Some(&a.tool))?.contains("approve"),
             "no approval grant"
         );
+        let automatic = a.approval == ApprovalMode::Unattended
+            || (a.approval == ApprovalMode::Task && self.task_approved.load(Ordering::Acquire));
+        let source = if automatic { "-automatic" } else { "" };
         db.execute(
             "INSERT INTO approvals(call,run,actor,target,tool,args_sha256,revision,policy,proposed_ms,expires_ms)
              VALUES(?,?,?,?,?,?,?,?,?,?)",
             params![
                 call.to_string(),self.run.to_string(),a.actor,a.worker,a.tool.name(),
-                digest(serde_json::to_vec(a)?),review.revision,format!("{}-{}",a.policy,review.policy),
+                digest(serde_json::to_vec(a)?),review.revision,format!("{}-{}{source}",a.policy,review.policy),
                 now() as i64,a.expires as i64
             ])?;
+        if automatic {
+            return Store::shared(db, self.scope.id).decide(self.run, call, "approved");
+        }
         *self.pending.lock().unwrap() = Some(Pending {
             call,
             action: a.clone(),
@@ -466,6 +488,9 @@ impl Live {
             run: self.run.into(),
             call: call.into(),
             tool: tool.clone(),
+            approval: state::command_access(&self.rights, tool.name(), &self.scope.profile)
+                .unwrap_or_default()
+                .min(self.peer.approval),
             policy: self.peer.policy.clone(),
             expires: now()
                 + deadline
@@ -512,7 +537,8 @@ impl Live {
                 return Ok(ToolResult::Denied);
             };
             ensure!(
-                review.detail.len() <= 8192
+                (command_kind(tool.name()).is_none() || review.policy == action.approval.policy())
+                    && review.detail.len() <= 8192
                     && review.revision.len() <= 128
                     && review.policy.len() <= 128,
                 "invalid review"

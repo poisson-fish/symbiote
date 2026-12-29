@@ -29,9 +29,22 @@ use pipe::confirm;
 use tokio::time::{interval, sleep, timeout};
 use tokio_rustls::rustls::ClientConfig;
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Execution {
+    #[default]
+    Disabled,
+    Sandbox,
+    Host,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Policy {
+    #[serde(default)]
+    execution: Execution,
+    #[serde(default)]
+    approval: ApprovalMode,
     #[serde(default)]
     transfer: bool,
     #[serde(default)]
@@ -118,6 +131,18 @@ impl Node {
             tools.push("test".into());
             tools.push("range".into())
         }
+        if policy.execution != Execution::Disabled {
+            let shell = match policy.execution {
+                Execution::Host if cfg!(windows) => "powershell",
+                Execution::Host => "shell",
+                Execution::Sandbox => "sandbox",
+                Execution::Disabled => unreachable!(),
+            };
+            tools.push(shell.into());
+            if !tools.iter().any(|s| s == "range") {
+                tools.push("range".into());
+            }
+        }
         #[cfg(target_os = "linux")]
         if policy.terminal && worker.supports(Effect::Execute) && worker.terminal_available() {
             tools.push("terminal".into());
@@ -146,10 +171,40 @@ impl Node {
                 && self.tools.iter().any(|s| s == a.tool.name()),
             "unavailable"
         );
+        if command_kind(a.tool.name()).is_some() {
+            ensure!(
+                a.approval <= self.policy.approval
+                    && !self.dir.join("execution.stop").try_exists()?,
+                "command permission denied"
+            );
+        } else {
+            ensure!(a.approval.ask(), "unexpected command policy");
+        }
         a.tool.validate()?;
         Ok(ToolRequest {
             workspace: WORKSPACE.to_owned(),
             action: a.tool.clone(),
+        })
+    }
+    fn command_review(&self, a: &Action, snapshot: &[u8]) -> Result<Review> {
+        let scope = if a.tool.name() == "sandbox" {
+            "Disposable Debian /bin/sh. Changes to the filtered copy are discarded. No host mounts or external network."
+        } else {
+            "Full host access as the worker account. Commands can access files outside this workspace, the network, credentials and Symbiote settings."
+        };
+        let approval = match a.approval {
+            ApprovalMode::Ask => "Approve this command once.",
+            ApprovalMode::Task => {
+                "Approving also allows subsequent commands on this worker until this user request finishes."
+            }
+            ApprovalMode::Unattended => "Unattended command grant.",
+        };
+        Ok(Review {
+            revision: digest(serde_json::to_vec(&(a, &self.root, digest(snapshot)))?),
+            policy: a.approval.policy().into(),
+            detail: format!(
+                "{scope} {approval} Up to 60 seconds and 64 KiB of output per command."
+            ),
         })
     }
     fn run(&self, job: Job, stop: &AtomicBool, _io: &stream::Stream) -> Result<Answer> {
@@ -289,6 +344,12 @@ impl Node {
             Job::Lookup { call } => Ok(lookup(&journal, call).unwrap_or(Answer::Unknown)),
             Job::Review { action } => {
                 let request = self.request(&action)?;
+                if command_kind(action.tool.name()).is_some() {
+                    let data = self.worker.command_input(&request.action)?;
+                    return Ok(Answer::Review {
+                        review: self.command_review(&action, data.bytes())?,
+                    });
+                }
                 let Decision::Approval(review) = self.worker.decide(&request) else {
                     bail!("denied")
                 };
@@ -298,6 +359,31 @@ impl Node {
                 let request = self.request(&action)?;
                 let deadline = Instant::now()
                     + Duration::from_millis(action.expires.saturating_sub(now()).min(60_000));
+                if command_kind(action.tool.name()).is_some() {
+                    let expected = review.context("missing command review")?;
+                    let data = self.worker.command_input(&request.action)?;
+                    ensure!(
+                        expected == self.command_review(&action, data.bytes())?,
+                        "changed command"
+                    );
+                    if self.policy.independent {
+                        confirm(&self.dir, &action, &expected, stop, deadline)?;
+                    }
+                    return once(&journal, action.call, || {
+                        self.worker
+                            .run_command(&self.policy.workspace, data, deadline, || {
+                                self.current()
+                                    && !stop.load(Ordering::Acquire)
+                                    && now() < action.expires
+                                    && self
+                                        .dir
+                                        .join("execution.stop")
+                                        .try_exists()
+                                        .is_ok_and(|stopped| !stopped)
+                            })
+                            .unwrap_or(ToolResult::Denied)
+                    });
+                }
                 match (&review, self.worker.decide(&request)) {
                     (None, Decision::Allow) if action.tool.effect() == Effect::Read => {
                         #[cfg(windows)]
@@ -527,6 +613,7 @@ async fn session(
             presence_seconds,
             invite: invite.clone(),
             tools: node.tools.clone(),
+            approval: node.policy.approval,
             policy: node.revision.clone(),
             workspace: node.root.clone(),
         },
@@ -537,14 +624,11 @@ async fn session(
     };
     // This detects an accidental same-account deployment. A malicious
     // gateway is contained only by separate OS accounts and private IPC.
-    #[cfg(windows)]
-    let _ = local_uid;
-    #[cfg(unix)]
     if (node.policy.independent || node.tools.iter().any(|t| t == "terminal"))
         && let Some(uid) = local_uid
     {
         ensure!(
-            uid != 0 && uid != rustix::process::geteuid().as_raw(),
+            uid != 0 && uid != local_account_id()?,
             "independent consent requires separate non-root service accounts"
         );
     }
@@ -639,6 +723,122 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
 mod tests {
     use super::*;
 
+    fn fixture(dir: &Path, execution: &str) -> Result<(Node, Action)> {
+        let state = private_dir(&dir.join("state"))?;
+        let workspace = dir.join("project with spaces");
+        fs::create_dir(&workspace)?;
+        let data = serde_json::to_vec(&serde_json::json!({
+            "gateway":"100.64.0.1:9443","fingerprint":"fixture","worker":"desk","workspace":workspace,
+            "execution":execution,"approval":"task"
+        }))?;
+        create(&state.join("worker.json"), &data)?;
+        let node = Node::load(&state, None)?;
+        #[cfg(windows)]
+        let tool = Tool::PowerShell {
+            script: "$v = 'hello 世界'\nSet-Content -Path result -Value done\nWrite-Output $v"
+                .into(),
+        };
+        #[cfg(unix)]
+        let tool = Tool::Shell {
+            script: "echo done > result\nprintf 'hello 世界'".into(),
+        };
+        let action = Action {
+            worker: "desk".into(),
+            actor: "ari".into(),
+            client: "local".into(),
+            segment: "lab".into(),
+            session: Uuid::new_v4(),
+            run: Uuid::new_v4(),
+            call: Uuid::new_v4(),
+            tool,
+            approval: ApprovalMode::Task,
+            policy: node.revision.clone(),
+            expires: now() + 30000,
+        };
+        Ok((node, action))
+    }
+
+    #[test]
+    fn commands_require_matching_mode_review_and_live_single_use_grant() -> Result<()> {
+        for mode in ["disabled", "sandbox"] {
+            let tmp = tempfile::tempdir()?;
+            let (node, action) = fixture(tmp.path(), mode)?;
+            assert!(node.request(&action).is_err());
+        }
+        let tmp = tempfile::tempdir()?;
+        let (node, action) = fixture(tmp.path(), "host")?;
+        let run = |job| node.run(job, &AtomicBool::default(), &stream::Stream::default());
+        let path = node.policy.workspace.join("result");
+        assert!(
+            run(Job::Execute {
+                action: action.clone(),
+                review: None
+            })
+            .is_err()
+        );
+        let mut elevated = action.clone();
+        elevated.approval = ApprovalMode::Unattended;
+        assert!(node.request(&elevated).is_err());
+        let Answer::Review { review } = run(Job::Review {
+            action: action.clone(),
+        })?
+        else {
+            panic!()
+        };
+        assert_eq!(review.policy, "command-task");
+        let job = |action| Job::Execute {
+            action,
+            review: Some(review.clone()),
+        };
+        let mut edited = action.clone();
+        edited.approval = ApprovalMode::Ask;
+        assert!(run(job(edited)).is_err());
+        create(&node.dir.join("execution.stop"), b"")?;
+        assert!(run(job(action.clone())).is_err());
+        fs::remove_file(node.dir.join("execution.stop"))?;
+        assert!(!path.exists());
+        let Answer::Result {
+            result: ToolResult::Output { text, status, .. },
+        } = run(job(action.clone()))?
+        else {
+            panic!()
+        };
+        assert_eq!(status, "exit 0", "{text}");
+        assert_eq!(text.trim(), "hello 世界");
+        assert!(path.is_file());
+        assert!(run(job(action)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn sandbox_review_pins_filtered_contents() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (node, mut action) = fixture(tmp.path(), "sandbox")?;
+        action.tool = Tool::Sandbox {
+            script: "cat example".into(),
+        };
+        let data = || node.worker.command_input(&action.tool);
+        let copy = data()?;
+        fs::write(node.policy.workspace.join(".env"), "excluded")?;
+        fs::write(node.policy.workspace.join("credential.txt"), "excluded")?;
+        assert_eq!(copy, data()?);
+        let review = node.command_review(&action, copy.bytes())?;
+        fs::write(node.policy.workspace.join("example"), "included")?;
+        assert_ne!(review, node.command_review(&action, data()?.bytes())?);
+        assert!(
+            node.run(
+                Job::Execute {
+                    action,
+                    review: Some(review)
+                },
+                &AtomicBool::default(),
+                &stream::Stream::default()
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     #[tokio::test(start_paused = true)]
     async fn only_the_current_live_lease_can_be_extended() {
         assert_eq!(LEASE, Duration::from_secs(2));
@@ -683,6 +883,7 @@ mod tests {
         )?;
         let node = Arc::new(Node::load(&state, None)?);
         let action = Action {
+            approval: ApprovalMode::Ask,
             worker: "desk".into(),
             actor: "ari".into(),
             client: "test".into(),

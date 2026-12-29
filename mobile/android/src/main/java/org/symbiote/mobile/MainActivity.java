@@ -32,7 +32,7 @@ public final class MainActivity extends Activity {
     private SharedPreferences store;
     private LinearLayout root, pairing, paired, sessions, chat, review;
     private TextView code, identity, target, transcript, details;
-    private Button send, cancel, file;
+    private Button send, cancel, file, approve;
     private EditText origin, segment, message;
     private JSONObject proposal;
 
@@ -130,7 +130,7 @@ public final class MainActivity extends Activity {
         review = group(chat);
         label(review, "Review this action").setTextSize(21);
         details = label(review, "");
-        button(review, "Approve once", () -> decide(true));
+        approve = button(review, "Approve once", () -> decide(true));
         button(review, "Deny", () -> decide(false));
         message = field(chat, "Message");
         send = button(chat, "Send", () -> {
@@ -187,6 +187,8 @@ public final class MainActivity extends Activity {
         show(cancel, v.optBoolean("active"));
         proposal = v.optJSONObject("review");
         show(review, proposal != null);
+        approve.setText(proposal != null && "command-task".equals(proposal.optString("policy"))
+                ? "Approve for this task" : "Approve once");
         details.setText(proposal == null ? ""
                                          : proposal.getString("tool") + " · "
                     + proposal.getString("limits") + "\n" + proposal.getString("detail") + "\n"

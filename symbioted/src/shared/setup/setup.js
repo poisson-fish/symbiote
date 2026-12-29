@@ -89,10 +89,38 @@ function ownerInvite({invite,owner}) {
   copy("invitation", "invitation for " + owner, invite)
 }
 
+function commandOptions(form) {
+  const execution = field(form,"execution").value
+  const active = execution !== "disabled"
+  show(form+"Approval",active)
+  show(form+"Scope",active)
+  show(form+"Trust",active && field(form,"approval").value === "unattended")
+  text(form+"Scope",execution === "sandbox"
+    ? "Runs /bin/sh on a disposable copy without external networking. The worker needs Docker with Linux containers. On the worker, run docker pull debian:bookworm-slim once. Changes are discarded."
+    : "Runs Windows PowerShell or /bin/sh with the worker account’s access to all its files, network, credentials and Symbiote settings. A command can change these settings.")
+}
+
+function loadGrant() {
+  const saved = info.commands?.find(item => ["actor","segment","worker","model"].every(key =>
+    item[key] === field("grant",key).value))
+  field("grant","execution").value = saved?.execution || "disabled"
+  field("grant","approval").value = saved?.approval || "ask"
+  commandOptions("grant")
+}
+for (const form of ["accept","grant"]) {
+  for (const key of ["execution","approval"]) field(form,key).onchange = () => {
+    if (key === "execution") field(form,"approval").value = "ask"
+    commandOptions(form)
+  }
+  commandOptions(form)
+}
+for (const key of ["segment","worker","model"]) field("grant",key).oninput = loadGrant
+
 function models() {
   const actor = field("grant","actor").value
   options(field("grant","model"), Object.keys(info.profiles || {}).filter(id =>
     !info.profiles[id].owner || info.profiles[id].owner === actor))
+  loadGrant()
 }
 
 async function refresh() {
@@ -131,6 +159,9 @@ async function refresh() {
     text("policyTitle",workerName + " · Workspace")
     field("accept","workspace").value = info.policy.workspace
     field("accept","workspace").readOnly = true
+    field("accept","execution").value = info.policy.execution || "disabled"
+    field("accept","approval").value = info.policy.approval || "ask"
+    commandOptions("accept")
     for (const key of ["patch","test","independent"]) field("accept",key).checked = !!info.policy[key]
     for (const check of el("sections").querySelectorAll("input")) check.checked = info.policy.sections?.includes(check.value)
     show("incoming",false)
@@ -167,10 +198,11 @@ on("relay",async data => {
   message("Relay saved. Enroll both public link identities before connecting.")
 })
 on("profile",async data => {
+  const features = ["read","sandbox","host"].filter(key => data[key])
   const profile = {
     model:data.model, destination:data.destination, endpoint:data.endpoint,
     context_tokens:Number(data.context_tokens),
-    outbound:data.read ? "workspace" : "prompt_only", features:data.read ? ["read"] : []
+    outbound:features.length ? "workspace" : "prompt_only", features
   }
   if (data.secret_file) profile.secret_file = data.secret_file
   if (data.destination === "tailnet") profile.tailnet_ip = data.tailnet_ip
@@ -181,6 +213,7 @@ on("profile",async data => {
   field("grant","actor").value = data.owner
   models()
   field("grant","model").value = data.id
+  loadGrant()
   el("profiles").open = false
   el("permissions").open = true
   message("Profile saved. Grant access for each worker that should use it.")
@@ -193,7 +226,8 @@ field("profile","destination").onchange = () => {
 field("grant","actor").onchange = models
 on("grant", async data => {
   await call("grant",data)
-  message("Granted " + data.actor + " read access to " + data.worker + " with " + data.model + " in " + data.segment + ".")
+  await refresh()
+  message("Saved " + data.actor + " access to " + data.worker + " with " + data.model + " in " + data.segment + ". Agent commands · " + data.execution + ".")
 })
 
 async function request(data) {
@@ -223,6 +257,7 @@ for (const id of ["approve","accept"]) {
   on(id, async data => {
     const policy = {
       sections:new FormData(el("accept")).getAll("sections"),
+      execution:data.execution,approval:data.approval,
       independent:!!data.independent,patch:!!data.patch,test:!!data.test
     }
     if (!gateway && el("incoming").hidden) {
@@ -255,6 +290,7 @@ for (const id of ["approve","accept"]) {
       show("reply")
       await refresh()
       field("grant","worker").value = name
+      loadGrant()
       el("permissions").open = true
       el("reply").scrollIntoView({block:"nearest"})
     } else {
@@ -287,8 +323,15 @@ try {
   session = await call("claim")
   token = session.token
   text("title",session.role === "gateway" ? "Gateway setup" : "Worker setup")
-  text("sub","Private state · " + session.dir)
-  show("writeTools",session.platform !== "windows")
+  const windows = session.platform === "windows"
+  const dir = windows && session.dir.startsWith("\\\\?\\") ? session.dir.slice(4) : session.dir
+  text("sub","Private state · " + dir)
+  show("umask",!windows)
+  if (windows) {
+    field("profile","secret_file").placeholder = dir + "\\model.key"
+    field("accept","workspace").placeholder = "C:\\Projects\\example"
+  }
+  show("writeTools",!windows)
   show("tests",session.platform === "linux")
   for (const section of ["system","gpus","software","network","tasks"]) {
     const label = document.createElement("label")

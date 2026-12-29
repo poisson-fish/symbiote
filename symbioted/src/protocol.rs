@@ -67,6 +67,16 @@ pub enum Tool {
         before: String,
         after: String,
     },
+    #[serde(rename = "powershell")]
+    PowerShell {
+        script: String,
+    },
+    Shell {
+        script: String,
+    },
+    Sandbox {
+        script: String,
+    },
     Test {
         argv: Vec<String>,
     },
@@ -124,6 +134,9 @@ impl Tool {
     pub fn path(&self) -> &str {
         match self {
             Self::EditPrompt { .. }
+            | Self::PowerShell { .. }
+            | Self::Shell { .. }
+            | Self::Sandbox { .. }
             | Self::Test { .. }
             | Self::Range { .. }
             | Self::WebSearch { .. }
@@ -207,6 +220,16 @@ impl Tool {
                     && !after.contains('\0'),
                 "invalid replacement"
             ),
+            Self::PowerShell { script } | Self::Shell { script } | Self::Sandbox { script } => {
+                ensure!(
+                !script.trim().is_empty()
+                    && script.len() <= 4096
+                    && script.chars().all(|c| matches!(c, '\n' | '\t')
+                        || (!c.is_control()
+                            && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))),
+                "invalid command"
+            )
+            }
             Self::Test { argv } => {
                 ensure!(
                     (1..=16).contains(&argv.len())
@@ -283,7 +306,14 @@ impl ToolResult {
                 | (Tool::Search { .. }, Self::Search { .. })
                 | (Tool::Read { .. }, Self::Read { .. })
                 | (Tool::Patch { .. }, Self::Applied)
-                | (Tool::Test { .. } | Tool::Range { .. }, Self::Output { .. })
+                | (
+                    Tool::Test { .. }
+                        | Tool::PowerShell { .. }
+                        | Tool::Shell { .. }
+                        | Tool::Sandbox { .. }
+                        | Tool::Range { .. },
+                    Self::Output { .. }
+                )
                 | (Tool::EditPrompt { .. }, Self::PromptEdit { .. })
                 | (Tool::WebSearch { .. }, Self::UntrustedSearch { .. })
                 | (
@@ -299,6 +329,10 @@ pub trait Tools: Send + Sync {
 
     fn prompt_layers(&self) -> String {
         String::new()
+    }
+
+    fn command_tool(&self, _name: &str) -> bool {
+        false
     }
 
     fn gateway_tool(&self, _name: &str) -> bool {

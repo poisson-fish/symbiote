@@ -1,4 +1,4 @@
-//! Small Win32 boundary for the worker. No raw handles or ACL pointers leave this crate.
+//! Small Win32 boundary for private state and worker access. No raw handles or ACL pointers leave this crate.
 #![cfg(windows)]
 
 use anyhow::{Result, ensure};
@@ -164,11 +164,9 @@ impl User {
         // SAFETY: only current() constructs a User and the buffer never moves.
         unsafe { (*self.0.as_ptr().cast::<TOKEN_USER>()).User.Sid }
     }
-    fn descriptor(&self, inherit: bool) -> Result<Local> {
+    fn sid_string(&self) -> Result<String> {
         let mut text = null_mut();
-        let mut descriptor = null_mut();
-        // SAFETY: both conversion functions return owned LocalAlloc buffers.
-        // The SID string is NUL-terminated on success.
+        // SAFETY: the conversion returns an owned, NUL-terminated LocalAlloc buffer.
         unsafe {
             check(ConvertSidToStringSidW(self.sid(), &mut text))?;
             let _guard = Local(text.cast());
@@ -176,7 +174,14 @@ impl User {
             while *text.add(len) != 0 {
                 len += 1;
             }
-            let sid = String::from_utf16(std::slice::from_raw_parts(text, len))?;
+            Ok(String::from_utf16(std::slice::from_raw_parts(text, len))?)
+        }
+    }
+    fn descriptor(&self, inherit: bool) -> Result<Local> {
+        let sid = self.sid_string()?;
+        let mut descriptor = null_mut();
+        // SAFETY: the conversion reads the terminated spec and returns an owned LocalAlloc buffer.
+        unsafe {
             let flags = if inherit { "OICI" } else { "" };
             let spec = wide(Path::new(&format!("O:{sid}D:P(A;{flags};FA;;;{sid})")))?;
             check(ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -188,6 +193,10 @@ impl User {
         }
         Ok(Local(descriptor))
     }
+}
+
+pub fn current_sid() -> Result<String> {
+    User::current()?.sid_string()
 }
 
 fn attributes(sd: &Local) -> SECURITY_ATTRIBUTES {
@@ -310,4 +319,30 @@ pub fn pipe(name: &str) -> Result<tokio::net::windows::named_pipe::NamedPipeServ
             .reject_remote_clients(true)
             .create_with_security_attributes_raw(name, std::ptr::from_mut(&mut attrs).cast())?
     })
+}
+
+/// The caller holds the returned job until the command finishes or its
+/// lease ends. Never send user input to the process before assignment.
+pub fn command_job(child: &std::process::Child) -> Result<OwnedHandle> {
+    use windows_sys::Win32::System::JobObjects::*;
+    // SAFETY: the unnamed job transfers ownership to OwnedHandle. Both
+    // process and job handles stay alive throughout assignment. The kernel
+    // copies the exact-sized limits structure during SetInformation.
+    unsafe {
+        let raw = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if raw.is_null() {
+            return Err(io::Error::last_os_error().into());
+        }
+        let job = OwnedHandle::from_raw_handle(raw);
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        check(SetInformationJobObject(
+            raw,
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            std::mem::size_of_val(&limits) as u32,
+        ))?;
+        check(AssignProcessToJobObject(raw, child.as_raw_handle()))?;
+        Ok(job)
+    }
 }

@@ -10,10 +10,10 @@ client = ["dep:uuid"]
 image-client = ["dep:png"]
 setup = ["dep:http-body-util", "dep:hyper", "dep:hyper-util"]
 transport = ["dep:base64", "uuid/v4", "dep:tokio", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:futures-util", "dep:rcgen", "dep:rustix", "rustix/process", "dep:sha2", "dep:uuid"]
-remote-worker = ["setup", "symbiote-windows/tokio", "worker", "transport"]
+remote-worker = ["dep:tar", "setup", "symbiote-windows/tokio", "worker", "transport"]
 remote-provider = ["provider", "dep:png", "dep:flate2", "transport", "dep:webpki"]
-gateway = ["setup", "transport", "dep:png", "dep:flate2", "dep:h2", "dep:bytes", "dep:tokio-util", "dep:webpki", "dep:similar", "dep:serde_urlencoded", "dep:axum", "dep:webauthn-rs", "dep:rusqlite", "dep:reqwest"]
-provider = ["dep:reqwest", "dep:tokio", "dep:sha2", "dep:rustix", "rustix/process"]
+gateway = ["setup", "transport", "dep:symbiote-windows", "dep:png", "dep:flate2", "dep:h2", "dep:bytes", "dep:tokio-util", "dep:webpki", "dep:similar", "dep:serde_urlencoded", "dep:axum", "dep:webauthn-rs", "dep:rusqlite", "dep:reqwest"]
+provider = ["dep:reqwest", "dep:tokio", "dep:sha2", "dep:symbiote-windows", "dep:rustix", "rustix/process"]
 worker = ["dep:symbiote-windows", "uuid/v4", "dep:uuid", "dep:rustix", "dep:sysinfo", "dep:sha2", "dep:tempfile", "dep:similar", "rustix/process"]
 
 [dependencies]
@@ -34,6 +34,7 @@ sysinfo = { version = "0.38.4", default-features = false, features = ["system", 
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "macros", "sync", "io-util"], optional = true }
 sha2 = { version = "0.10", optional = true }
+similar = { version = "2", optional = true }
 
 axum = { version = "0.8", optional = true }
 hyper = { version = "1", features = ["http1", "server"], optional = true }
@@ -44,13 +45,12 @@ webpki = { package = "rustls-webpki", version = "0.103", optional = true }
 rcgen = { version = "0.14", optional = true }
 futures-util = { version = "0.3", features = ["sink"], optional = true }
 webauthn-rs = { version = "0.6.3", default-features = false, optional = true }
+tar = { version = "0.4", default-features = false, optional = true }
 
-[target.'cfg(target_os = "linux")'.dependencies]
 tempfile = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs"], optional = true }
-similar = { version = "2", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 symbiote-windows = { path = "../symbiote-windows", optional = true }

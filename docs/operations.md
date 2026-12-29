@@ -10,10 +10,10 @@ These packages are for evaluation. Test installation, service startup and backup
 | Linux x86-64 and ARM64 musl | Static outbound worker and user service | Same worker checks as GNU Linux | No Pi measurements or reboot check |
 | Linux RISC-V 64 and ARMv7 hard float musl | Static outbound worker and user service | Reads, inspection, patches, transfers. No test runner on these architectures | Cross-build only, hardware unverified |
 | macOS Apple silicon and Intel | Gateway, terminal, separate outbound worker, LaunchAgent, attended helper | Reads, inspection, patches, transfers, gateway search and retrieval. Attended helper needs macOS 14+ | Shared gateway tested. Service installation unverified |
-| Windows x86-64 | Paired terminal, outbound worker, user logon task | Reads and granted inspection. Windows ACL checks, protected consent pipe | Cross-build only, runtime unverified |
+| Windows x86-64 | [Shared gateway preview](windows-and-wsl.md#host-a-native-gateway), standalone and paired terminal, outbound worker, user logon tasks | Gateway chat and pairing. Worker reads, granted inspection, optional host PowerShell and Docker sandbox. Windows ACL checks, protected consent pipe | Cross-build only, runtime unverified |
 | WSL 2 | Linux package inside distro | Distro filesystem, interop and namespace checks apply | [Distro setup](windows-and-wsl.md#enroll-two-workers) unverified |
 
-Optional tools default to off. A build or an advertised tool does not establish support on an untested machine. Each worker retains its own filesystem policy. Use dedicated accounts and keep state, executables, service definitions and secrets outside all workspaces.
+Optional tools default to off. A build or an advertised tool does not establish support on an untested machine. See [agent commands](gateway.md#agent-commands) for optional host or sandbox execution on shared workers. Use an ordinary account and keep state, executables, service definitions and secrets outside workspaces. Full host commands have access to all resources available to the worker account.
 
 ## Gateway web tools
 
@@ -83,7 +83,7 @@ Transfers and desktop actions use the paired terminal endpoint `POST /v1/device`
 
 ## Build and install
 
-For [prebuilt downloads](../README.md#download), verify the signed checksums before extraction. To build a full gateway bundle, first run `npm --prefix web ci && npm --prefix web run build`. Run from the repository root with the Rust targets installed and Python 3.10 or newer. The package builder uses locked dependencies. Build full bundles natively or configure the target compiler and linker. Use Swift on macOS and LLVM Clang with llvm-ar for musl. Windows needs the Rust MSVC or MinGW toolchain. The static builds use rust-lld and link the outbound TLS client and filesystem journal.
+For [prebuilt downloads](../README.md#download), verify the signed checksums before extraction. To build a full gateway bundle, first run `rustup target add wasm32-unknown-unknown`, `npm --prefix web ci` and `npm --prefix web run build`. Run from the repository root with the Rust targets installed and Python 3.10 or newer. The package builder uses locked dependencies. Build full bundles natively or configure the target compiler and linker. Use Swift on macOS and LLVM Clang with llvm-ar for musl. Windows needs the Rust MSVC or MinGW toolchain. The static builds use rust-lld and link the outbound TLS client and filesystem journal.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -100,7 +100,7 @@ done
 
 Use `--worker-only` for a standalone outbound worker package on any listed full target. Musl always packages only that worker. Archives in `target/packages` have a SHA-256 sidecar and an internal file manifest. Compare the digest with a trusted copy before extraction. Use `sha256sum -c ARCHIVE.sha256` on Linux, `shasum -a 256 -c ARCHIVE.sha256` on macOS or `Get-FileHash ARCHIVE -Algorithm SHA256` on Windows. Local sidecars detect corruption. Published releases also include a Minisign signature over the full checksum file.
 
-Extract to a private, versioned installation directory. Run `symbiote` from there or put that directory on the PATH. Follow the [shared guide](gateway.md) to prepare state. For worker commands in the guide substitute the packaged `symbiote-worker` for `symbioted`. The worker package needs no model or search key. Keep the TUI credential under its owner's account. The Windows terminal supports shared mode only.
+Extract to a private, versioned installation directory. Run `symbiote` from there or put that directory on the PATH. Follow the [shared guide](gateway.md) to prepare state. For worker commands in the guide substitute the packaged `symbiote-worker` for `symbioted`. The worker package needs no model or search key. Keep the TUI credential under its owner's account.
 
 Linux uses systemd user units. macOS uses a LaunchAgent in the user's GUI session. Run each role under its designated account from the install directory. Install starts the service and registers it for future logins. For Linux startup at boot arrange user lingering for the dedicated account. Use `worker` with its state path in place of `gateway` and `$G` for an outbound service.
 
@@ -112,14 +112,14 @@ python3 service.py start gateway
 python3 service.py remove gateway
 ```
 
-On Windows use the worker owner's ordinary PowerShell session. The scheduled task runs with that user's limited token at logon. Retain the owner-only ACL on the state directory and credentials.
+On Windows use the role owner's ordinary PowerShell session after guided setup. The scheduled task runs with that user's limited token at logon. Retain the owner-only ACL on the state directory and credentials. For the worker, omit `-Role gateway` and use its own state directory. The tasks use direct connections.
 
 ```powershell
-.\service.ps1 install -State "$env:LOCALAPPDATA\SymbioteWorker"
-.\service.ps1 restart
-.\service.ps1 stop
-.\service.ps1 start
-.\service.ps1 remove
+.\service.ps1 install -Role gateway -State "$HOME\.symbiote-gateway"
+.\service.ps1 restart -Role gateway
+.\service.ps1 stop -Role gateway
+.\service.ps1 start -Role gateway
+.\service.ps1 remove -Role gateway
 ```
 
 Removal unregisters the service and leaves state untouched. Remove the install directory separately. To upgrade, first [verify the new release](../README.md#download) with the existing trusted key. Use the exact new tag with `scripts/download-release.py` from a trusted checkout or check the signature and SHA-256 manually. Stop the service, back up the gateway and retain the previous package. Install the new version against the same state, preserving worker identities, journals and roots. Upgrade the gateway before enabling new worker capabilities. Reinstall the prior package with its matching snapshot to roll back incompatible state changes.
@@ -138,6 +138,8 @@ python3 scripts/publish-release.py RUN_ID --sign-and-publish "KEY_PATH"
 Tags with a prerelease suffix stay marked as prereleases. After publication, check the released assets using the saved verification key. Stop on an unexpected key change. Resolve it through an independent trusted channel before accepting new downloads.
 
 ## Retention and recovery
+
+The `gateway-state.py` maintenance tool uses Unix file locks and is excluded from Windows bundles.
 
 Install the `age` command on the gateway. Keep the decryption identity offline and separate from the encrypted backup. Use a private identity file with mode 0600. Run maintenance under the gateway account with its daemon stopped and no concurrent administration. The tool takes the daemon lock. In a source checkout the tool is under `scripts/`.
 

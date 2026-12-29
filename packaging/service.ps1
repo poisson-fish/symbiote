@@ -1,19 +1,22 @@
-# A per-user logon task preserves the Windows worker's owner identity and local consent UI.
+# Run each role at logon under its owner's limited token.
 param(
     [Parameter(Mandatory)][ValidateSet('install','start','stop','restart','remove')][string]$Action,
-    [string]$State
+    [string]$State,
+    [ValidateSet('worker','gateway')][string]$Role = 'worker'
 )
 $ErrorActionPreference = 'Stop'
 $Owner = [Security.Principal.WindowsIdentity]::GetCurrent()
-$Name = 'Symbiote-worker-' + $Owner.User.Value
-$Executable = Join-Path $PSScriptRoot 'symbiote-worker.exe'
+$Name = "Symbiote-$Role-" + $Owner.User.Value
+$Binary = if ($Role -eq 'gateway') { 'symbioted.exe' } else { 'symbiote-worker.exe' }
+$Verb = if ($Role -eq 'gateway') { 'serve' } else { 'connect' }
+$Executable = Join-Path $PSScriptRoot $Binary
 if ($Action -eq 'install') {
     if (-not $State -or -not (Test-Path -LiteralPath $Executable -PathType Leaf)) {
-        throw 'Install requires the worker package and a private state directory.'
+        throw "Install requires $Binary and a private state directory."
     }
     $Directory = Get-Item -LiteralPath $State
     if (-not $Directory.PSIsContainer -or $Directory.FullName.Contains('"')) { throw 'Invalid state directory.' }
-    $Command = New-ScheduledTaskAction -Execute $Executable -Argument ('shared connect "' + $Directory.FullName + '"')
+    $Command = New-ScheduledTaskAction -Execute $Executable -Argument ('shared ' + $Verb + ' "' + $Directory.FullName + '"')
     $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $Owner.Name
     $Principal = New-ScheduledTaskPrincipal -UserId $Owner.Name -LogonType Interactive -RunLevel Limited
     $Settings = New-ScheduledTaskSettingsSet -RestartInterval (New-TimeSpan -Minutes 1) -RestartCount 5 -ExecutionTimeLimit ([TimeSpan]::Zero)

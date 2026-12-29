@@ -1,7 +1,7 @@
 #![cfg(feature = "gateway")]
 use anyhow::{Context, Result};
 use std::io::BufReader;
-use std::os::unix::net::UnixStream;
+mod common;
 use std::sync::{
     Arc, Barrier,
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -110,7 +110,7 @@ fn consent_is_one_use_and_fails_closed() -> Result<()> {
             endpoint: fake.clone(),
             access: Access::default(),
         };
-        let (client, server) = UnixStream::pair()?;
+        let (client, server) = common::pair()?;
         client.set_read_timeout(Some(Duration::from_secs(4)))?;
         let gateway = thread::spawn(move || {
             gateway::serve(

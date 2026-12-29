@@ -13,10 +13,13 @@ fn policy(dir: &Path, input: &Value, mut policy: Value) -> Result<Value> {
     for key in ["patch", "test", "independent"] {
         policy[key] = json!(input[key].as_bool().context("Check worker permissions")?);
     }
+    for (key, default) in [("execution", "disabled"), ("approval", "ask")] {
+        policy[key] = input.get(key).cloned().unwrap_or(json!(default));
+    }
     if cfg!(windows) {
         ensure!(
             policy["patch"] == false && policy["test"] == false,
-            "Windows workers are read-only"
+            "The patch and Linux test tools are unavailable on Windows"
         );
     }
     policy["sections"] = json!(
@@ -40,7 +43,7 @@ fn request(dir: &Path, worker: &str) -> Result<Value> {
         &WorkerRequest {
             worker: worker.into(),
             certificate: URL.encode(cert(&dir.join("identity.pem"))?),
-            link: URL.encode(cert(&dir.join("link/identity.pem"))?),
+            link: URL.encode(cert(&dir.join("link").join("identity.pem"))?),
         },
     )
 }

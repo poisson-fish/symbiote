@@ -1,5 +1,7 @@
 //! Every lookup starts at the owner's open directory. Never reopen a checked
 //! path by name from the process working directory.
+#[cfg(feature = "remote-worker")]
+mod command;
 mod inspect;
 #[cfg(unix)]
 mod patch;
@@ -140,6 +142,12 @@ impl Worker {
         Ok(file)
     }
 
+    #[cfg(windows)]
+    fn child(&self, dir: &File, name: &str) -> Result<File> {
+        ensure!(permitted(name), "protected path");
+        symbiote_windows::child(dir, name)
+    }
+
     #[cfg(unix)]
     fn resolve(&self, path: &str) -> Result<File> {
         let mut dir = self.root.try_clone()?;
@@ -156,8 +164,7 @@ impl Worker {
         let mut pinned = vec![self.root.try_clone()?];
         if path != "." {
             for name in path.split('/') {
-                ensure!(permitted(name), "protected path");
-                pinned.push(symbiote_windows::child(pinned.last().unwrap(), name)?);
+                pinned.push(self.child(pinned.last().unwrap(), name)?);
             }
         }
         Ok(pinned)
@@ -180,9 +187,7 @@ impl Worker {
         ))
     }
 
-    fn list(&self, dir: &File) -> Result<ToolResult> {
-        let mut entries = Vec::new();
-        let mut truncated = false;
+    fn names(dir: &File) -> Result<impl Iterator<Item = Result<Option<String>>> + '_> {
         #[cfg(unix)]
         let names = Dir::read_from(dir)?.map(|entry| {
             Ok::<_, anyhow::Error>(entry?.file_name().to_str().ok().map(str::to_owned))
@@ -190,7 +195,13 @@ impl Worker {
         #[cfg(windows)]
         let names = std::fs::read_dir(symbiote_windows::location(dir)?)?
             .map(|entry| Ok::<_, anyhow::Error>(entry?.file_name().into_string().ok()));
-        for (index, name) in names.enumerate() {
+        Ok(names)
+    }
+
+    fn list(&self, dir: &File) -> Result<ToolResult> {
+        let mut entries = Vec::new();
+        let mut truncated = false;
+        for (index, name) in Self::names(dir)?.enumerate() {
             if index >= LIST_LIMIT {
                 truncated = true;
                 break;
@@ -199,10 +210,7 @@ impl Worker {
             if !permitted(&name) {
                 continue;
             }
-            #[cfg(unix)]
             let entry = self.child(dir, &name);
-            #[cfg(windows)]
-            let entry = symbiote_windows::child(dir, &name);
             if let Ok(child) = entry {
                 let suffix = if child.metadata()?.is_dir() { "/" } else { "" };
                 entries.push(format!("{name}{suffix}"));

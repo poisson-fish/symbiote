@@ -34,6 +34,7 @@ const DISCOVER: u8 = 1;
 // Operations 2, 3 and 6 used one gateway socket per device. Never fall
 // back silently to an earlier transport on a failed assignment.
 const DIAL: u8 = 7;
+#[cfg(any(unix, feature = "remote-worker", feature = "remote-provider"))]
 const MEMBER_DIAL: u8 = 9;
 #[cfg(feature = "gateway")]
 const HOST: u8 = 8;
@@ -61,6 +62,7 @@ pub(super) fn private_address(address: SocketAddrV4) -> Result<()> {
 }
 
 type Outer = TlsStream<TcpStream>;
+#[cfg(any(unix, feature = "remote-worker", feature = "remote-provider"))]
 type Tunnel = TlsStream<Outer>;
 
 struct Destination {
@@ -120,6 +122,7 @@ pub(super) struct Link {
     #[cfg(feature = "remote-worker")]
     pub(super) dir: PathBuf,
     address: SocketAddrV4,
+    #[cfg(any(unix, feature = "remote-worker", feature = "remote-provider"))]
     grant_file: Option<PathBuf>,
     relay: Destination,
     agent: Option<Destination>,
@@ -147,6 +150,7 @@ impl Link {
             Some(Destination::load(&dir, "agent.pem", route.agent, DEVICE)?)
         };
         Ok(Self {
+            #[cfg(any(unix, feature = "remote-worker", feature = "remote-provider"))]
             grant_file: route.member_grant.then(|| dir.join("member.grant")),
             presence_seconds: route.presence_seconds,
             #[cfg(feature = "remote-worker")]
@@ -181,6 +185,7 @@ impl Link {
         Ok(())
     }
 
+    #[cfg(any(unix, feature = "remote-worker", feature = "remote-provider"))]
     pub(super) async fn dial(&self) -> Result<Tunnel> {
         let agent = self.agent.as_ref().context("expected a device link")?;
         // Read a fresh one-use credential for each initiated stream. Never
@@ -204,7 +209,7 @@ impl Link {
 
 // Terminal HTTPS (including the original hostname and credentials) passes
 // through a private local socket. No TCP proxy or destination argument.
-#[cfg(feature = "gateway")]
+#[cfg(all(feature = "gateway", unix))]
 async fn terminal(dir: &Path, link: Link) -> Result<()> {
     use std::os::unix::fs::FileTypeExt;
     use tokio::{net::UnixListener, sync::Semaphore};
@@ -243,7 +248,9 @@ pub(super) fn cli(dir: &Path, cmd: &str, rest: &[&str]) -> Result<()> {
             let link = Link::load(dir.to_str().context("invalid path")?, false)?;
             runtime()?.block_on(async { timeout(SETUP, link.discover()).await? })
         }
-        #[cfg(feature = "gateway")]
+        #[cfg(all(feature = "gateway", windows))]
+        ("relay-client", []) => bail!("relay-client requires a Unix terminal socket"),
+        #[cfg(all(feature = "gateway", unix))]
         ("relay-client", []) => {
             let link = Link::load(dir.to_str().context("invalid path")?, false)?;
             runtime()?.block_on(terminal(dir, link))

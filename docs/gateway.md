@@ -1,23 +1,23 @@
 # Shared gateway
 
-Shared mode is opt-in. Run a Linux or macOS gateway and one outbound worker process per workspace. See [Windows and WSL 2](windows-and-wsl.md#enroll-two-workers) for the platform-specific setup and limitations. A session selects one segment, worker root and model destination. Reopening it keeps that selection. Use a fresh session for another workspace or segment. Start a turn in the terminal or the [browser chat](chat.md). Both use the same gateway session and worker authorization.
+Shared mode is opt-in. Run a Linux, macOS or native Windows x64 gateway and one outbound worker process per workspace. See [Windows and WSL 2](windows-and-wsl.md) for the platform-specific setup and limitations. A session selects one segment, worker root and model destination. Reopening it keeps that selection. Use a fresh session for another workspace or segment. Start a turn in the terminal or the [browser chat](chat.md). Both use the same gateway session and worker authorization.
 
 For a disposable rehearsal with no account setup, see [Verify](#verify). The instructions below describe a persistent deployment. Use only machines and directories you are authorized to share.
 
-For optional [web tools, attended desktop control and file transfers](operations.md), enable only the corresponding grants and settings. [Installation and recovery](operations.md#build-and-install) cover the user services and the packaged worker binary. Windows supports the paired terminal with a separate Unix gateway.
+For optional [web tools, attended desktop control and file transfers](operations.md), enable only the corresponding grants and settings. [Installation and recovery](operations.md#build-and-install) cover the user services and the packaged worker binary.
 
 For outbound-only connections, see the [private relay guide](relay.md). It covers separate customer approval, terminal pairing, mixed or relay-only gateway operation and revocation. The default commands below use direct Tailscale routes.
 
 ## Guided setup
 
-Use the [same release](../README.md#download) on both machines. The commands below run from the extracted folders. Keep state, binaries, key files and service definitions outside the folder you share. Use dedicated non-root accounts. Co-hosted gateways and workers need different OS users for independent consent.
+Use the [same release](../README.md#download) or source revision on both machines. For the Windows preview, see [Host a native gateway](windows-and-wsl.md#host-a-native-gateway). The commands below run from the extracted folders. Keep state, binaries, key files and service definitions outside the folder you share. Use an ordinary account. The gateway and worker can share it with separate state directories. Independent local consent and Linux interactive terminals require separate accounts when co-hosted.
 
-1. **Prepare the gateway.** Check the [private network](#prepare-the-private-network). Use `tailscale ip -4` and a DNS name your browser can reach. Allow browsers to reach HTTPS and workers to reach TCP 9443 only over the private network. Run `./symbioted shared setup-gateway ~/.symbiote-gateway`.
-2. **Open the printed link on that computer.** It works once and setup closes after 15 minutes. Put a browser-trusted chain in `~/.symbiote-gateway/https.pem` and its private key in `https.key` with mode 0600. The form includes an example [Tailscale certificate command](https://tailscale.com/docs/reference/tailscale-cli#cert). File certificates need renewal. Enter the owner name, IP and exact chat address such as `https://gateway.example.test:8443`. Create the gateway. Keep the one-time invitation for passkey registration.
+1. **Prepare the gateway.** Check the [private network](#prepare-the-private-network). Use `tailscale ip -4` and a DNS name your browser can reach. Allow browsers to reach HTTPS and workers to reach TCP 9443 only over the private network. Run `./symbioted shared setup-gateway ~/.symbiote-gateway` or, in PowerShell, `.\symbioted.exe shared setup-gateway "$HOME\.symbiote-gateway"`.
+2. **Open the printed link on that computer.** It works once and setup closes after 15 minutes. Put a browser-trusted chain in `~/.symbiote-gateway/https.pem` and its private key in `https.key` with mode 0600 on Unix or an owner-only ACL on Windows. The form includes an example [Tailscale certificate command](https://tailscale.com/docs/reference/tailscale-cli#cert). File certificates need renewal. Enter the owner name, IP and exact chat address such as `https://gateway.example.test:8443`. Create the gateway. Keep the one-time invitation for passkey registration.
 3. **Choose a model.** Start with the offline `mock` or use **Model providers** to add an OpenAI-compatible endpoint, model ID, owner and daily limit. For authentication give the absolute path of an owner-only key file. Leave file access off for text-only use. Stop the gateway before adding profiles. [Advanced profile settings](../README.md#connect-a-model) remain available.
 4. **Prepare the worker.** Run `./symbiote-worker shared setup-worker ~/.symbiote-worker` or, in Windows PowerShell, `.\symbiote-worker.exe shared setup-worker "$HOME\.symbiote-worker"`. Open its own local link, name the worker and copy the request to **Pair a worker** on the gateway. Review it. Compare all SHA-256 groups directly with the other machine or over an independent trusted channel. Approve only an exact match.
 5. **Return the private approval.** Paste it on the worker. Enter the absolute project folder, leave optional tools off, and compare the approval check with the gateway. Pair and start within ten minutes. For an expired invitation, use **Renew expired approval** and submit the request again. Each new approval invalidates the previous invitation.
-6. **Grant access and start.** On the gateway, select **Account access**, the account, segment, worker and profile. Grant read access. Start the gateway and the worker. Keep both terminals running. Open the HTTPS chat address and enter the owner account and invitation to register a passkey. Start a new session with the chosen worker and model. Reload after the worker connects if it is missing.
+6. **Grant access and start.** On the gateway, select **Account access**, the account, segment, worker and profile. Leave agent commands off for read access, or [configure commands](#agent-commands). Select **Save account access**. Start the gateway and the worker. Keep both terminals running. Open the HTTPS chat address and enter the owner account and invitation to register a passkey. Start a new session with the chosen worker and model. Reload after the worker connects if it is missing.
 
 For later starts use `./symbioted shared serve ~/.symbiote-gateway` and `./symbiote-worker shared connect ~/.symbiote-worker`. Rerun setup to change worker permissions, refresh an unclaimed owner invitation or add another worker. A worker keeps a fixed root. For a second project repeat worker setup with a different name and fresh state directory. Access to edits, tests and inspection requires [additional grants](#give-each-client-a-scope).
 
@@ -50,7 +50,7 @@ For [browser chat](chat.md#build-the-gateway), run `npm --prefix web ci`, `npm -
 
 ## Start the gateway
 
-Use a dedicated non-root service account. All administration uses local filesystem access under that account. Keep service state, model secrets, browser credentials and paired client files outside every exported workspace. Use directories with mode 0700 and files with mode 0600. The database, journal and history are plaintext.
+Use a dedicated non-root service account. All administration uses local filesystem access under that account. Keep service state, model secrets, browser credentials and paired client files outside every exported workspace. On Unix, use directories with mode 0700 and files with mode 0600. On Windows, let setup create the owner-only directory. The database, journal and history are plaintext.
 
 ```sh
 umask 077
@@ -83,7 +83,7 @@ For a gateway using only enrolled providers, omit `profiles` from `gateway.json`
 
 ## Enroll a worker
 
-On the worker, use a different non-root account from any co-hosted gateway. Independent consent relies on the OS protecting the worker's files and socket from the gateway. A same-address, same-account deployment fails the independent-consent check. A malicious gateway's claims about its UID cannot establish isolation.
+To enable optional independent consent, use a different non-root account from any co-hosted gateway. Independent consent relies on the OS protecting the worker's files and socket from the gateway. A same-address, same-account deployment fails the independent-consent check. The check uses the Unix UID or a short identifier derived from the Windows account SID. A malicious gateway's account claims cannot establish isolation.
 
 ```sh
 umask 077
@@ -108,15 +108,50 @@ Save the invitation alone in `$W/invite` on the worker. It is deleted after the 
   "sections": ["system"],
   "patch": false,
   "test": false,
+  "execution": "disabled",
+  "approval": "ask",
   "independent": false
 }
 ```
 
-Start `symbioted shared connect "$W"`. The worker checks the gateway certificate and initiates an outbound mutual TLS WebSocket. It exports one root and no inspection sections by default. The local [path policy](../README.md#what-the-worker-can-read) always applies. Keep protected material out of the tree. Changes to the policy file end the connection and cancel the current job. Replace the file atomically. If the new settings are invalid, correct them and restart the worker.
+Start `symbioted shared connect "$W"`. The worker checks the gateway certificate and initiates an outbound mutual TLS WebSocket. It exports one root and no inspection sections by default. The local [path policy](../README.md#what-the-worker-can-read) applies to workspace tools and the sandbox snapshot. Full host commands have the worker account’s filesystem access. Keep protected material out of the tree. Changes to the policy file end the connection and cancel the current job. Replace the file atomically. If the new settings are invalid, correct them and restart the worker.
 
 Every patch or test needs gateway approval. Set `independent` to true to require a second decision for every such action. While the worker is awaiting consent, run `symbioted shared consent "$W"` **on that worker**. Inspect the actor, target, exact request and diff or command. Type `YES` once to allow it. All other answers, a missed deadline and a lost connection veto it. A compromised gateway can exercise any delegated access within the worker's limits. Only enable the tools you intend to delegate.
 
 Repeat enrollment with a new directory, identity, name and invitation for another worker. For key rotation, generate a fresh identity in a separate private directory. Use `symbioted shared rotate "$G" alpha NEW_CERT NEW_FINGERPRINT`, stop the old worker, replace its two identity files and install the new invitation. Keep its journal and root. Rotation closes the old connection. Use `symbioted shared unpair "$G" alpha` to remove the identity and its grants. Re-enrollment starts a new binding.
+
+## Agent commands
+
+This preview adds one command tool to an enrolled worker. Use matching builds on the client, gateway, worker and any remote provider. The default is **Off**. The offline mock and standalone mode do not run agent commands.
+
+| Worker setting | Tool available to the model | Where changes go |
+| --- | --- | --- |
+| Off | No shell | Existing read tools and any independently granted tools keep their own rules |
+| Sandbox | `sandbox` runs `/bin/sh` in a disposable Debian container | Only the temporary copy, discarded after each command |
+| Full host | `powershell` on Windows or `shell` using `/bin/sh` on macOS and Linux | The actual machine, starting in the workspace |
+
+**Full host grants the worker account’s access.** One script can run multiple programs, reach the network, and read or change files outside the workspace, including credentials and security settings owned by that account. Output enters chat history and is sent to the chosen model. Keep command access off for untrusted models or accounts. Approvals control when a script starts. They cannot undo its effects or protect same-account state from that script.
+
+1. In **Model providers** on the gateway, create a profile with the appropriate command feature. For an existing profile use `"outbound":"workspace"` and add `"host"` or `"sandbox"` to `features` in `profiles.json`. Restart after file changes and open a new chat. The model must support tool calls.
+2. In worker setup choose **Agent commands** and **Command approvals**. Save permissions. When editing `worker.json` directly, set `execution` to `disabled`, `sandbox` or `host` and `approval` to `ask`, `task` or `unattended`. Changing worker policy disconnects the worker and cancels active work.
+3. In gateway **Account access** select the account, segment, worker and model. Choose the same command mode and the approval level, then save. Select **Off** there to revoke commands for this combination. Other grants, including history and output access, remain unchanged.
+
+The stricter approval setting wins. **Ask every time** shows the script before each command. **Ask once per task** shows the first script and authorizes further commands in that user request only. The next message needs a new approval, even in the same chat. **Unattended** persists across restarts and requires both sides to opt in. All three keep the per-call approval record and worker receipt. The policy field records automatic decisions with an `-automatic` suffix. Commands never waive independent local consent, patch, test, web or interactive terminal approvals.
+
+For command-line administration, this example adds reviewed host commands to an existing account and then removes the grant. Replace `ask-host:chat` with `task-sandbox:chat` for sandbox commands approved once per task. Use `unattended` as the first component only for trusted automation. The suffix is the profile selector. A new command grant replaces the previous one for that account, segment, worker and selector.
+
+```sh
+symbioted shared grant "$G" ari lab alpha model-chat,output,approve,ask-host:chat
+symbioted shared revoke "$G" ari lab alpha ask-host:chat
+```
+
+Each call starts a fresh non-interactive shell. Use at most 4,096 UTF-8 bytes of script, with LF line endings. The action deadline is at most 60 seconds including review. Combined output is capped at 64 KiB with a short preview and paged retrieval. Cancel from chat, revoke the grant or create `execution.stop` in the worker state directory to interrupt commands. Remove the file to permit commands again. A full host program can outlive its shell by starting independent work, and cancellation cannot roll back completed writes.
+
+### Docker sandbox
+
+Install a local Docker engine running Linux containers. Run `docker pull debian:bookworm-slim` on that machine once and keep the image current. The worker uses the standard Docker Desktop executable and local named pipe on Windows or `/usr/bin/docker` or `/usr/local/bin/docker` with `/var/run/docker.sock` on Unix. It never pulls automatically, uses a remote context or falls back to host execution. On Windows the sandbox runs Linux shell scripts. Native host PowerShell needs neither Docker nor WSL.
+
+The worker streams a filtered workspace copy to `/work` over stdin. A change in the snapshot invalidates the review. Hidden files, protected names and links are omitted. Keep secrets out of the workspace. Limits are 16 MiB of source, 4,096 directory entries and depth below 24. The guest runs as UID 65534 with no external network, host mounts or Docker socket. It has a read-only image, temporary storage, one CPU, 256 MiB of memory and a 64-process limit. For a local integration test run `cargo test --locked -p symbioted --lib disposable_container -- --ignored`.
 
 ## Enroll a provider
 

@@ -107,6 +107,9 @@ impl Session {
                     // Show the actual typed vector, separate from the
                     // worker-supplied description of its execution limits.
                     let (limits, detail) = match &action {
+                        Tool::PowerShell { script }
+                        | Tool::Shell { script }
+                        | Tool::Sandbox { script } => (plain(&review.detail), plain(script)),
                         Tool::Test { argv } => {
                             let compact = serde_json::to_string(argv)?;
                             let limits = review

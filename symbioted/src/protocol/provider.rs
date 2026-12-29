@@ -75,6 +75,8 @@ pub enum Feature {
     Read,
     Patch,
     Test,
+    Host,
+    Sandbox,
     Usage,
     WebSearch,
     FetchPage,

@@ -69,7 +69,7 @@ def verify(target, directory):
         files = manifest["files"]
         expected = {"symbiote-worker.exe" if windows else "symbiote-worker"}
         if not worker:
-            expected.update(["symbiote.exe"] if windows else ["symbiote", "symbioted"])
+            expected.update(["symbiote.exe", "symbioted.exe"] if windows else ["symbiote", "symbioted"])
         if "darwin" in target:
             expected.add("symbiote-attended")
         contents = expected | set(DOCUMENTS) | {"web/licenses.txt", "service.ps1" if windows else "service.py"}
@@ -98,15 +98,23 @@ if __name__ == "__main__":
     (ROOT / "target").mkdir(exist_ok=True)
     (ROOT / "target/release-notes.txt").write_text(
         f"[Choose your download and set up a device](https://github.com/poisson-fish/symbiote/tree/{tag}#download)\n\n"
-        "Linux GNU and macOS include the gateway, chat, terminal and worker. "
+        "Windows x64, Linux GNU and macOS include the gateway, chat, terminal and worker. "
         "Use the MSVC zip for Windows, or Linux GNU inside WSL 2. "
         "The four musl archives contain static workers only.\n\n"
+        "Shared workers support optional [agent commands]"
+        f"(https://github.com/poisson-fish/symbiote/blob/{tag}/docs/gateway.md#agent-commands). "
+        "Commands start disabled. Choose a disposable Docker sandbox or the worker account’s "
+        "full PowerShell or Unix shell access. Review each script, approve a single task, "
+        "or explicitly grant unattended execution. Full host commands can access credentials "
+        "and change the account’s Symbiote settings.\n\n"
         "Before extracting, save the [public key](https://symbiote.nexus/.well-known/symbiote.pub) "
         "as `symbiote.pub` alongside `SHA256SUMS` and `SHA256SUMS.minisig`. "
         "Run `minisign -V -p symbiote.pub -m SHA256SUMS`, then compare the SHA-256 "
         "of your exact archive with its entry. Stop if either check fails.\n\n"
         "Run `./symbioted shared setup-gateway ~/.symbiote-gateway` or "
         "`./symbiote-worker shared setup-worker ~/.symbiote-worker` on the respective machine. "
+        'In Windows PowerShell run `.\\symbioted.exe shared setup-gateway "$HOME\\.symbiote-gateway"` '
+        'or `.\\symbiote-worker.exe shared setup-worker "$HOME\\.symbiote-worker"`. '
         "Use the one-time link printed locally. Never share this link.\n\n"
         "Experimental builds without Apple Developer ID, notarization or Windows Authenticode. "
         "Cross-builds do not establish hardware support.\n")

@@ -46,6 +46,9 @@ def setup(stack, role, path):
     post("claim", 403, request_origin="https://example.test")
     post("claim", 403, host="example.test")
     session = post("claim")
+    assert session["role"] == role
+    if os.name == "nt":
+        assert session["platform"] == "windows"
     post("claim", 403)
     post("info", 403)
     secret = session["token"]
@@ -68,6 +71,19 @@ def exercise(root, stack):
     g("profile", 400, id="chat", owner="ari", daily_runs=5, profile=profile)
     assert not (gateway / "profiles.json").exists()
     profile["endpoint"] = "http://127.0.0.1:11434/v1"
+    # Exercise a credential path with spaces, including the owner and link checks.
+    key = gateway / "model key"
+    # Reuse the explicitly private ACL even if the Windows test runner is elevated.
+    fixture = gateway / "fixture"
+    run("identity", fixture, "unused.test")
+    (fixture / "identity.key").rename(key)
+    key.write_text("fixture", encoding="ascii")
+    alias = gateway / "alias"
+    os.link(key, alias)
+    profile["secret_file"] = str(key)
+    g("profile", 400, id="chat", owner="ari", daily_runs=5, profile=profile)
+    alias.unlink()
+    profile.update(outbound="workspace",features=["read","host","sandbox"])
     g("profile", id="chat", owner="ari", daily_runs=5, profile=profile)
     g("profile", 400, id="chat", owner="ari", daily_runs=5, profile=profile)
 
@@ -93,7 +109,23 @@ def exercise(root, stack):
     w("accept", workspace=str(files), **reply, **policy)
     w("policy", workspace=str(root), **policy)
     assert w("info")["policy"]["workspace"] == str(files)
-    g("grant", actor="ari", segment="lab", model="chat", worker="alpha")
+    assert w("info")["policy"]["execution"] == "disabled"
+    w("policy", 400, execution="invalid", **policy)
+    w("policy", 400, execution="host", approval="anything", **policy)
+    w("policy", execution="sandbox", approval="ask", **policy)
+    assert w("info")["policy"]["execution"] == "sandbox"
+    w("policy", execution="host", approval="task", **policy)
+    assert w("info")["policy"]["approval"] == "task"
+    access = dict(actor="ari", segment="lab", model="chat", worker="alpha")
+    g("grant", **access)
+    assert not g("info")["commands"]
+    g("grant", 400, execution="host", approval="unattended,manage", **access)
+    for execution, approval in [("host","unattended"), ("sandbox","task"), ("host","ask")]:
+        change = dict(access, execution=execution, approval=approval)
+        g("grant", **change)
+        assert g("info")["commands"] == [change]
+    g("grant", execution="disabled", **access)
+    assert not g("info")["commands"]
 
     agent = g("info")["link"]["pin"]
     run("relay-register", relay, gateway / "link/identity.pem", agent)
@@ -111,6 +143,7 @@ def exercise(root, stack):
 
 
 if __name__ == "__main__":
-    os.umask(0o077)
+    if os.name != "nt":
+        os.umask(0o077)
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         exercise(Path(tmp), stack)

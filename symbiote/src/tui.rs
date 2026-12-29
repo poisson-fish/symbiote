@@ -22,6 +22,7 @@ struct Approval {
     run: RunId,
     call: CallId,
     details: String,
+    task: bool,
     scroll: u16,
 }
 
@@ -90,6 +91,13 @@ impl Chat {
                 );
                 let target = match &action {
                     Tool::Patch { path, .. } => format!("Replace file  {}", literal(path)),
+                    Tool::PowerShell { script }
+                    | Tool::Shell { script }
+                    | Tool::Sandbox { script } => format!(
+                        "{}  {}",
+                        action.name(),
+                        literal(&serde_json::to_string(script)?)
+                    ),
                     Tool::Test { argv } => {
                         format!("Run tests  {}", literal(&serde_json::to_string(argv)?))
                     }
@@ -117,6 +125,7 @@ impl Chat {
                     run,
                     call,
                     details,
+                    task: review.policy == "command-task",
                     scroll: 0,
                 });
                 self.inspector.visible = false;
@@ -164,6 +173,9 @@ impl Chat {
                                 format!("Read     {path}  ·  lines {start}–{}", start + count - 1)
                             }
                             Tool::Patch { .. }
+                            | Tool::PowerShell { .. }
+                            | Tool::Shell { .. }
+                            | Tool::Sandbox { .. }
                             | Tool::Test { .. }
                             | Tool::WebSearch { .. }
                             | Tool::FetchPage { .. }
@@ -303,7 +315,12 @@ impl Chat {
             review.scroll = review.scroll.min(max);
             frame.render_widget(text.scroll((review.scroll, 0)), body);
             frame.render_widget(
-                " Ctrl+Y approve once    N deny    Esc cancel    PgUp/PgDn scroll".fg(ACCENT),
+                if review.task {
+                    " Ctrl+Y approve for this task    N deny    Esc cancel    PgUp/PgDn scroll"
+                } else {
+                    " Ctrl+Y approve once    N deny    Esc cancel    PgUp/PgDn scroll"
+                }
+                .fg(ACCENT),
                 keys,
             );
             return;

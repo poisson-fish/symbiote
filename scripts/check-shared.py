@@ -314,6 +314,8 @@ def make_node(worker, independent=False, gateway_port=None):
     private(node / "invite", invitation)
     private(node / "worker.json", dict(worker=worker, gateway=f"{IP}:{gateway_port or ws}", fingerprint=gateway_pin,
                                        workspace=str(work), patch=True, test=True,
+                                       execution="host" if worker == "alpha" else "disabled",
+                                       approval="unattended" if worker == "alpha" else "ask",
                                        independent=independent, terminal=SEPARATE and worker=="alpha", sections=["system"]))
     service_files(node, 1000)
     service_files(work, 1000)
@@ -339,7 +341,7 @@ def setup():
     assert subprocess.run([BIN, "shared", "serve", gateway], stderr=subprocess.PIPE, timeout=3).returncode
     private(gateway / "gateway.json", cfg)
     profile = dict(destination="local", endpoint=f"http://127.0.0.1:{provider.server_port}/v1",
-                   model="fixture", features=["read", "patch", "test"], outbound="workspace",
+                   model="fixture", features=["read", "patch", "test", "host"], outbound="workspace",
                    context_tokens=8192)
     private(gateway / "model.key", "test-key")
     private(gateway / "profiles.json", dict(fixture=profile, short=dict(profile, limits=dict(seconds=2)), mine=dict(profile, secret_file=str(gateway / "model.key"))))
@@ -565,6 +567,9 @@ def effects(personal):
     decide(personal, a)
     until(sock.exists)
     until(lambda: not sock.exists())
+    # Closing the consent socket precedes the gateway's final journal write.
+    # Wait for that turn to finish before opening another session.
+    assert collect(personal, a["session"])[-1]["kind"]["reason"] != "complete"
     assert (root / "beta-src/example").read_text() == "original\n"
     print("PASS  stale revisions, one-use patch, local veto and unattended confirmation expiry", flush=True)
 
@@ -606,6 +611,69 @@ def interrupt(personal, profile="fixture"):
     assert len(requests) == before + 2
     assert admin("outcomes").count(action["call"] + " beta applied") == 1
     print("PASS  lost gateway, standalone isolation, stale approval and reconciliation after a write", flush=True)
+
+
+def commands():
+    marker = root / "alpha-src/command-log"
+    tool = ("shell", dict(script="echo first >> command-log; printf 'command result'"))
+    def grant(mode):
+        admin("grant", "ari", "lab", "alpha", mode + "-host:fixture")
+
+    assert "shell" not in discover(ari)["workers"][0]["tools"]
+    grant("ask")
+    assert "shell" in discover(ari)["workers"][0]["tools"]
+    assert "shell" not in discover(sam)["workers"][0]["tools"]
+    s = chat(sam, profile="fixture")
+    replies.put(tool)
+    submit(sam, s)
+    assert collect(sam, s)[-1]["kind"]["reason"] == "failed"
+    assert "shell" not in {t["function"]["name"] for t in requests[-1][0]["tools"]}
+    a = propose(ari, tool=tool)
+    assert a["review"]["policy"] == "command-ask"
+    decide(ari, a, False)
+    assert collect(ari, a["session"])[-1]["kind"]["reason"] == "paused"
+    assert not marker.exists()
+
+    grant("task")
+    a = propose(ari, tool=tool)
+    assert a["review"]["policy"] == "command-task"
+    replies.put(("shell", dict(script="echo second >> command-log")))
+    replies.put("finished task")
+    decide(ari, a)
+    first = collect(ari, a["session"])
+    assert first[-1]["kind"]["reason"] == "complete", first
+    assert "command result" in str(first)
+    assert marker.read_text() == "first\nsecond\n"
+    replies.put(tool)
+    submit(ari, a["session"])
+    again = collect(ari, a["session"], first[-1]["sequence"], stop="approval")[-1]
+    assert again["run"] != a["run"]
+    decide(ari, again, False)
+    collect(ari, a["session"], first[-1]["sequence"])
+
+    grant("unattended")
+    s = chat(ari, profile="fixture")
+    replies.put(tool)
+    replies.put("unattended complete")
+    submit(ari, s)
+    assert collect(ari, s)[-1]["kind"]["reason"] == "complete"
+    assert marker.read_text() == "first\nsecond\nfirst\n"
+    with sqlite3.connect(gateway / "shared.sqlite3") as db:
+        automatic = db.execute("SELECT policy FROM approvals WHERE tool='shell' AND decision='approved' AND policy LIKE '%-automatic'").fetchall()
+        assert len(automatic) == 2, automatic
+
+    # Revocation while a child is running cancels its lease and descendants.
+    s = chat(ari, profile="fixture")
+    replies.put(("shell", dict(script="echo started >> command-log; sleep 3; echo too-late >> command-log")))
+    submit(ari, s)
+    until(lambda: "started" in marker.read_text())
+    admin("revoke", "ari", "lab", "alpha", "unattended-host:fixture")
+    assert collect(ari, s)[-1]["kind"]["reason"] != "complete"
+    assert "shell" not in discover(ari)["workers"][0]["tools"]
+    time.sleep(3.1)
+    assert "too-late" not in marker.read_text()
+    marker.unlink()
+    print("PASS  host commands, account scopes, single and per-task approvals, unattended audit and live revocation", flush=True)
 
 
 def runner():
@@ -726,6 +794,7 @@ def run():
         check_phase6.prompts(sys.modules[__name__])
         check_phase6.phones(sys.modules[__name__])
         check_phase6.terminals(sys.modules[__name__])
+    commands()
     permissions(personal)
     effects(personal)
     if SEPARATE:

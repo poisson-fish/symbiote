@@ -2,7 +2,7 @@
 
 You can run one coordinator and relay for several gateways. Every device, including the gateway, opens an **outbound** connection. The terminal, provider and worker can choose their routes independently. Direct [Tailscale](gateway.md#prepare-the-private-network) and [standalone](../README.md#try-it) commands keep their defaults.
 
-The relay supports a Unix terminal, Linux or macOS gateway and the existing outbound roles. Keep it on a private network. There is no hosted account, public listener, arbitrary TCP forwarding, automatic route selection or push notification service. The browser and native phone apps still need their usual private routes.
+The relay supports a Unix terminal, a Linux, macOS or [Windows x64 gateway](windows-and-wsl.md#host-a-native-gateway) and the existing outbound roles. Keep it on a private network. There is no hosted account, public listener, arbitrary TCP forwarding, automatic route selection or push notification service. The browser and native phone apps still need their usual private routes.
 
 ## Trust model
 
@@ -19,7 +19,7 @@ Keep the coordinator under a separate service account from customer roles. A com
 
 ## Set up a private relay
 
-Use a build with the `gateway` feature for the relay, gateway and Unix terminal helper. The single-role `remote-worker` and `remote-provider` builds include their own outbound link support. For a combined build run `cargo build --locked --release --workspace --features symbioted/remote-provider`. Use the same revision everywhere.
+Use a build with the `gateway` feature for the relay, gateway and Unix terminal helper. The single-role `remote-worker` and `remote-provider` builds include their own outbound link support. For a combined Unix build run `cargo build --locked --release --workspace --features symbioted/remote-provider`. Use the same revision everywhere.
 
 Prepare the [gateway](gateway.md#start-the-gateway), [worker](gateway.md#enroll-a-worker) and [provider](gateway.md#enroll-a-provider) as usual. The examples use their existing state paths `$G`, `$W` and `$P`. Keep the stable HTTPS origin, certificate and agent identity. For initial browser sign-in and pairing, keep the direct private listener available. To try the entire flow offline first, see [verification](#test-the-relay).
 

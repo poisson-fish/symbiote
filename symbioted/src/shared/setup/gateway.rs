@@ -19,9 +19,21 @@ pub(super) fn info(dir: &Path) -> Result<Value> {
     };
     let accounts = names("SELECT name FROM accounts ORDER BY owner DESC,name")?;
     let workers = names("SELECT name FROM workers ORDER BY name")?;
+    let mut commands = Vec::new();
+    let mut q = db.prepare(
+        "SELECT actor,segment,worker,permission FROM grants WHERE instr(permission,':')>0",
+    )?;
+    let mut rows = q.query([])?;
+    while let Some(r) = rows.next()? {
+        let permission = r.get::<_, String>(3)?;
+        if let Some((model, execution, approval)) = state::command_grant(&permission) {
+            commands.push(json!({"model":model,"execution":execution,"approval":approval,
+            "actor":r.get::<_,String>(0)?,"segment":r.get::<_,String>(1)?,"worker":r.get::<_,String>(2)?}));
+        }
+    }
     let pending = names("SELECT name FROM accounts WHERE owner AND passkey IS NULL")?;
     Ok(
-        json!({"origin":cfg["origin"],"profiles":cfg["profiles"],"accounts":accounts,"workers":workers,"pending":pending}),
+        json!({"origin":cfg["origin"],"profiles":cfg["profiles"],"accounts":accounts,"workers":workers,"pending":pending,"commands":commands}),
     )
 }
 
@@ -200,7 +212,29 @@ fn access(dir: &Path, input: &Value) -> Result<Value> {
         "Choose a profile belonging to this account"
     );
     state::init(dir)?.query_row("SELECT 1 FROM workers WHERE name=?", [worker], |_| Ok(()))?;
-    let rights = format!("member,discover,read,history,model-{model}");
+    let mut rights = format!("member,discover,read,history,model-{model}");
+    if let Some(execution) = input.get("execution") {
+        if execution == "disabled" {
+            rights.push_str(&format!(",no-commands:{model}"));
+        } else {
+            let boundary = field(input, "execution")?;
+            let approval = field(input, "approval")?;
+            let permission = format!("{approval}-{boundary}:{model}");
+            ensure!(
+                state::command_grant(&permission)
+                    .is_some_and(|(id, kind, _)| id == model && kind == boundary),
+                "Invalid command permission"
+            );
+            let profiles: Value = serde_json::from_slice(&read(&dir.join("profiles.json"))?)?;
+            ensure!(
+                profiles[model]["features"]
+                    .as_array()
+                    .is_some_and(|f| f.iter().any(|v| v == boundary)),
+                "Choose a model profile with the matching command feature"
+            );
+            rights.push_str(&format!(",approve,output,{permission}"));
+        }
+    }
     state::admin(dir, "grant", &[actor, segment, worker, &rights])?;
     Ok(json!({}))
 }
@@ -228,7 +262,7 @@ pub(super) fn command(dir: &Path, op: &str, input: &Value) -> Result<Value> {
                 digest(&der) == field(input, "pin")?.to_ascii_lowercase(),
                 "Relay fingerprint mismatch"
             );
-            let agent = cert(&dir.join("link/identity.pem"))?;
+            let agent = cert(&dir.join("link").join("identity.pem"))?;
             save_route(
                 dir,
                 &Route {

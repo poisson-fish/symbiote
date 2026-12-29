@@ -43,11 +43,11 @@ jobs:
             sudo apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64
           fi
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: contains(matrix.target, 'linux-gnu') || runner.os == 'macOS'
+        if: ${{ !contains(matrix.target, 'musl') }}
         with:
           node-version: 24
       - name: Build embedded chat
-        if: contains(matrix.target, 'linux-gnu') || runner.os == 'macOS'
+        if: ${{ !contains(matrix.target, 'musl') }}
         working-directory: web
         run: |
           rustup target add wasm32-unknown-unknown
@@ -55,6 +55,12 @@ jobs:
           npm test
           npm run build
       - run: python3 scripts/package.py ${{ matrix.target }}
+      - name: Pair using the packaged Windows gateway and worker
+        if: runner.os == 'Windows'
+        run: |
+          Expand-Archive -Path target/packages/*.zip -DestinationPath smoke
+          $bundle = (Get-ChildItem smoke -Directory).FullName
+          python scripts/check-setup.py "$bundle\symbioted.exe" "$bundle\symbiote-worker.exe"
       - name: Pair using the packaged gateway and worker
         if: contains(matrix.target, 'linux-gnu') || startsWith(matrix.target, 'aarch64-apple')
         run: |

@@ -54,6 +54,7 @@ pub(super) fn replace(dir: &Path, file: &str, value: &impl Serialize) -> Result<
     let tmp = dir.join(Uuid::new_v4().to_string());
     create(&tmp, &data)?;
     fs::rename(tmp, dir.join(file))?;
+    #[cfg(unix)]
     File::open(dir)?.sync_all()?;
     Ok(())
 }
@@ -253,7 +254,10 @@ mod tests {
         assert!(Registry::load(&dir)? == records);
         assert!(replace(&dir, "registry.json", &"a".repeat(MAX_RELAY_FILE)).is_err());
         assert!(Registry::load(&dir)? == records);
+        #[cfg(unix)]
         fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o644))?;
+        #[cfg(windows)]
+        fs::hard_link(&path, dir.join("alias"))?;
         assert!(Registry::load(&dir).is_err());
         Ok(())
     }

@@ -86,6 +86,11 @@ jobs:
         run: |
           sudo apparmor_parser -a scripts/ci-sandbox.apparmor
           echo "SYMBIOTE_CI_APPARMOR=1" >> "$GITHUB_ENV"
+      - name: Check disposable agent commands
+        if: runner.os == 'Linux'
+        run: |
+          docker pull debian:bookworm-slim
+          cargo test --locked -p symbioted --lib disposable_container -- --ignored
       - name: Exercise isolated tests and cancellation
         if: runner.os == 'Linux'
         run: scripts/check-sandbox.sh
@@ -117,7 +122,7 @@ jobs:
           docker run --rm --network none -v "$PWD:/src:ro" -w /src \
             python:3.13-trixie python3 scripts/check-demo.py target/debug/symbiote
 
-  windows-worker:
+  windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -125,6 +130,16 @@ jobs:
           persist-credentials: false
       - run: cargo build --locked -p symbioted --no-default-features --features remote-worker
       - run: cargo test --locked -p symbioted --no-default-features --features remote-worker
+      - run: cargo build --locked -p symbioted --no-default-features --features gateway
+      - run: cargo test --locked -p symbioted
+      - name: Check Windows terminal IPC
+        run: |
+          cargo build --locked -p symbiote
+          .\target\debug\symbiote.exe info --workspace demo --section system
+      - name: Pair a native gateway and worker over a disposable relay
+        run: |
+          cargo build --locked -p symbioted
+          python scripts/check-setup.py target/debug/symbioted.exe
 
   linux-worker:
     runs-on: ubuntu-latest

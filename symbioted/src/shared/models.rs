@@ -75,6 +75,8 @@ impl Model {
                 Feature::Read => "read",
                 Feature::Patch => "patch",
                 Feature::Test => "test",
+                Feature::Host => "host",
+                Feature::Sandbox => "sandbox",
                 Feature::Usage => "usage",
                 Feature::WebSearch => "web_search",
                 Feature::FetchPage => "fetch_page",

@@ -66,7 +66,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
 };
 #[cfg(windows)]
-use symbiote_windows::private_dir;
+pub(crate) use symbiote_windows::private_dir;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use tokio_tungstenite::{
@@ -105,7 +105,7 @@ fn tailnet(ip: Ipv4Addr) -> Result<()> {
     Ok(())
 }
 #[cfg(unix)]
-fn private_dir(dir: &Path) -> Result<PathBuf> {
+pub(crate) fn private_dir(dir: &Path) -> Result<PathBuf> {
     DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
     let m = fs::symlink_metadata(dir)?;
     ensure!(
@@ -156,8 +156,7 @@ fn create(path: &Path, data: &[u8]) -> Result<()> {
     File::open(path.parent().context("missing directory")?)?.sync_all()?;
     Ok(())
 }
-fn lock(dir: &Path) -> Result<File> {
-    let path = dir.join("daemon.lock");
+pub(crate) fn open_lock_file(path: &Path) -> Result<File> {
     #[cfg(unix)]
     let f = OpenOptions::new()
         .create(true)
@@ -166,10 +165,27 @@ fn lock(dir: &Path) -> Result<File> {
         .mode(0o600)
         .open(path)?;
     #[cfg(windows)]
-    let f = symbiote_windows::write_private(&path, false)?;
+    let f = symbiote_windows::write_private(path, false)?;
+    Ok(f)
+}
+fn lock(dir: &Path) -> Result<File> {
+    let f = open_lock_file(&dir.join("daemon.lock"))?;
     f.try_lock().context("daemon already running")?;
     Ok(f)
 }
+// The wire field is a u32. A collision can only refuse an independent
+// deployment. This is a same-account warning, never an authorization check.
+#[cfg(any(feature = "gateway", feature = "remote-worker"))]
+fn local_account_id() -> Result<u32> {
+    #[cfg(unix)]
+    return Ok(rustix::process::geteuid().as_raw());
+    #[cfg(windows)]
+    {
+        let hash = Sha256::digest(symbiote_windows::current_sid()?);
+        Ok(u32::from_le_bytes(hash[..4].try_into().unwrap()) | (1 << 31))
+    }
+}
+
 fn key(dir: &Path) -> Result<PrivateKeyDer<'static>> {
     Ok(PrivateKeyDer::from_pem_slice(&read(
         &dir.join("identity.key"),
@@ -198,6 +214,39 @@ fn identity(dir: &Path, host: &str) -> Result<()> {
 }
 
 #[cfg(any(feature = "gateway", feature = "remote-worker"))]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ApprovalMode {
+    #[default]
+    Ask,
+    Task,
+    Unattended,
+}
+
+#[cfg(any(feature = "gateway", feature = "remote-worker"))]
+impl ApprovalMode {
+    fn ask(&self) -> bool {
+        *self == Self::Ask
+    }
+    fn policy(self) -> &'static str {
+        match self {
+            Self::Ask => "command-ask",
+            Self::Task => "command-task",
+            Self::Unattended => "command-unattended",
+        }
+    }
+}
+
+#[cfg(any(feature = "gateway", feature = "remote-worker"))]
+fn command_kind(tool: &str) -> Option<&'static str> {
+    match tool {
+        "shell" | "powershell" => Some("host"),
+        "sandbox" => Some("sandbox"),
+        _ => None,
+    }
+}
+
+#[cfg(any(feature = "gateway", feature = "remote-worker"))]
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 struct Action {
@@ -209,6 +258,8 @@ struct Action {
     run: Uuid,
     call: Uuid,
     tool: Tool,
+    #[serde(default, skip_serializing_if = "ApprovalMode::ask")]
+    approval: ApprovalMode,
     policy: String,
     expires: u64,
 }
@@ -280,6 +331,8 @@ enum Packet {
         presence_seconds: Cadence,
         invite: Option<String>,
         tools: Vec<String>,
+        #[serde(default, skip_serializing_if = "ApprovalMode::ask")]
+        approval: ApprovalMode,
         policy: String,
         workspace: String,
     },

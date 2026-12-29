@@ -53,7 +53,10 @@ impl Tool {
                 Effect::Disclose
             }
             Self::EditPrompt { .. } | Self::Patch { .. } => Effect::Write,
-            Self::Test { .. } => Effect::Execute,
+            Self::PowerShell { .. }
+            | Self::Shell { .. }
+            | Self::Sandbox { .. }
+            | Self::Test { .. } => Effect::Execute,
             _ => Effect::Read,
         }
     }
@@ -70,6 +73,9 @@ impl Tool {
             Self::Range { .. } => "range",
             Self::Patch { .. } => "patch",
             Self::Test { .. } => "test",
+            Self::PowerShell { .. } => "powershell",
+            Self::Shell { .. } => "shell",
+            Self::Sandbox { .. } => "sandbox",
         }
     }
 }

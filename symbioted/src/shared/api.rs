@@ -634,6 +634,10 @@ async fn discover(
                             "terminal" => rights.contains("terminal"),
                             "desktop" => rights.contains("desktop"),
                             "transfer" => rights.contains("transfer") && rights.contains("approve"),
+                            "powershell" | "shell" | "sandbox" => rights
+                                .iter()
+                                .filter_map(|p| p.strip_prefix("model-"))
+                                .any(|model| state::command_access(&rights, t, model).is_some()),
                             "test" | "patch" => {
                                 rights.contains(*t)
                                     && rights.contains("output")

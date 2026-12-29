@@ -120,7 +120,8 @@ export async function start(account, expired) {
       const proposal = await fresh(signal)
       if (version !== reviewVersion) return
       const result = client({op:'review', ...proposal})
-      show('effect', ({test:'Run test command', patch:'Apply file patch', web_search:'Send search query', fetch_page:'Retrieve public page', browser:'Run isolated browser'})[result.tool])
+      show('allow',result.policy === 'command-task' ? 'Approve for this task' : 'Approve once')
+      show('effect', ({powershell:'Full Windows host · PowerShell',shell:'Full host · /bin/sh',sandbox:'Disposable sandbox · /bin/sh',test:'Run test command', patch:'Apply file patch', web_search:'Send search query', fetch_page:'Retrieve public page', browser:'Run isolated browser'})[result.tool])
       show('limits',result.limits)
       show('detail',result.detail)
       show('args',result.arguments + '\n\nRevision  ' + result.revision + '\nPolicy  ' + result.policy + '\nCall  ' + result.call)

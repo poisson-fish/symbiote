@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+symbioted = { path = "../symbioted", features = ["image-client"] }
 anyhow.workspace = true
 serde_json.workspace = true
 clap = { version = "4", features = ["derive"] }
@@ -18,9 +19,7 @@ serde.workspace = true
 sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
-symbioted = { path = "../symbioted", default-features = false, features = ["client", "image-client"] }
 symbiote-windows = { path = "../symbiote-windows" }
 
 [target.'cfg(unix)'.dependencies]
-symbioted = { path = "../symbioted", features = ["image-client"] }
 rustix = { version = "1", features = ["process", "fs"] }

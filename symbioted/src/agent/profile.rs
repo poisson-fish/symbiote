@@ -6,6 +6,7 @@ use crate::protocol::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Url};
+#[cfg(unix)]
 use rustix::fs::{Mode, OFlags, open};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,6 +14,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -60,24 +62,40 @@ impl std::fmt::Display for SignInRequired {
 impl std::error::Error for SignInRequired {}
 
 fn private_file(path: &Path, workspace: Option<&Path>, limit: u64) -> Result<Vec<u8>> {
-    let path = path.canonicalize()?;
-    ensure!(
-        workspace.is_none_or(|root| !path.starts_with(root)),
-        "configuration must be outside the workspace"
-    );
-    let file = std::fs::File::from(open(
-        path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )?);
-    let m = file.metadata()?;
-    ensure!(
-        m.is_file()
-            && m.nlink() == 1
-            && m.uid() == rustix::process::geteuid().as_raw()
-            && m.mode() & 0o077 == 0,
-        "profiles and credentials must be owner-only regular files"
-    );
+    #[cfg(windows)]
+    let file = {
+        let path = std::path::absolute(path)?;
+        let _parents = symbiote_windows::pin(path.parent().context("missing directory")?)?;
+        let file = symbiote_windows::read_private(&path)?;
+        let resolved = symbiote_windows::location(&file)?;
+        ensure!(
+            workspace.is_none_or(|root| !resolved.starts_with(root)),
+            "configuration must be outside the workspace"
+        );
+        file
+    };
+    #[cfg(unix)]
+    let file = {
+        let path = path.canonicalize()?;
+        ensure!(
+            workspace.is_none_or(|root| !path.starts_with(root)),
+            "configuration must be outside the workspace"
+        );
+        let file = std::fs::File::from(open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let m = file.metadata()?;
+        ensure!(
+            m.is_file()
+                && m.nlink() == 1
+                && m.uid() == rustix::process::geteuid().as_raw()
+                && m.mode() & 0o077 == 0,
+            "profiles and credentials must be owner-only regular files"
+        );
+        file
+    };
     let mut data = Vec::new();
     file.take(limit + 1).read_to_end(&mut data)?;
     ensure!(data.len() as u64 <= limit, "file too large");
@@ -328,6 +346,15 @@ impl PublicProfile {
         {
             names.push("test");
         }
+        for (feature, name) in [
+            (Feature::Host, "powershell"),
+            (Feature::Host, "shell"),
+            (Feature::Sandbox, "sandbox"),
+        ] {
+            if self.features.contains(&feature) && worker.is_none_or(|w| w.command_tool(name)) {
+                names.push(name);
+            }
+        }
         if self.destination == Destination::Hosted {
             for (feature, name) in [
                 (Feature::WebSearch, "web_search"),
@@ -365,7 +392,10 @@ impl PublicProfile {
         // The wire identifies fixed schemas by name. Never accept schema
         // contents, URLs or headers supplied by a caller.
         let mut allowed = self.tools(None);
-        if self.features.contains(&Feature::Test)
+        if self
+            .features
+            .iter()
+            .any(|f| matches!(f, Feature::Test | Feature::Host | Feature::Sandbox))
             && r.observations.iter().any(|o| {
                 matches!(
                     o.result,
@@ -473,8 +503,22 @@ fn schema(name: &str) -> Value {
             "Propose isolated tests. Use argv [/usr/bin/python3, -BS, -m, unittest] plus optional dotted test names. Owner approval required.",
             json!({"argv":{"type":"array","items":s}}),
         ),
+        "powershell" | "shell" | "sandbox" => (
+            match name {
+                "powershell" => {
+                    "Run Windows PowerShell on the host as the worker account. Starts in the workspace. Full account access, including network. No interactive input."
+                }
+                "shell" => {
+                    "Run /bin/sh on the host as the worker account. Starts in the workspace. Full account access, including network. No interactive input."
+                }
+                _ => {
+                    "Run /bin/sh in a disposable Debian container. Filtered workspace copy in /work, no host mounts or external network. Changes are discarded."
+                }
+            },
+            json!({"script":{"type":"string","minLength":1,"maxLength":4096}}),
+        ),
         "range" => (
-            "Read up to 300 bytes of prior test output by byte offset.",
+            "Read up to 300 bytes of prior command or test output by byte offset.",
             json!({"handle":s,"offset":{"type":"integer","minimum":0},"bytes":n}),
         ),
         _ => unreachable!(),

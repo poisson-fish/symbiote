@@ -60,6 +60,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let dir = private_dir(&tmp.path().join("state"))?;
         let a = Action {
+            approval: ApprovalMode::Ask,
             worker: "win".into(),
             actor: "ari".into(),
             client: "cli".into(),

@@ -1,7 +1,8 @@
 //! Durable, per-session event order. Keep the session lock for the lifetime of
 //! the connection so restart recovery cannot interrupt another live gateway.
-use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::protocol::{CallId, Review, ToolRequest, ToolResult};
@@ -17,6 +18,8 @@ pub struct Store {
     db: Connection,
     id: SessionId,
     _lock: Option<File>,
+    #[cfg(windows)]
+    _pinned: Vec<File>,
 }
 
 #[derive(Debug)]
@@ -35,20 +38,23 @@ fn private_dir(path: &Path, workspace: &Path) -> Result<PathBuf> {
         !ancestor.canonicalize()?.starts_with(workspace),
         "state must be outside the workspace"
     );
-    DirBuilder::new().recursive(true).mode(0o700).create(path)?;
-    let metadata = fs::symlink_metadata(path)?;
-    ensure!(
-        metadata.is_dir()
-            && metadata.uid() == rustix::process::geteuid().as_raw()
-            && metadata.mode() & 0o077 == 0,
-        "state directory must be private (0700)"
-    );
-    let state = path.canonicalize()?;
+    let state = crate::shared::private_dir(path)?;
     ensure!(
         !state.starts_with(workspace) && !workspace.starts_with(&state),
         "workspace and state must be separate"
     );
     Ok(state)
+}
+
+pub(crate) fn open_database(path: &Path) -> Result<Connection> {
+    // SQLite opens by name. On Windows first create or check the owner-only
+    // regular file and hold it against replacement until SQLite has its handle.
+    #[cfg(windows)]
+    let _file = symbiote_windows::write_private(path, false)?;
+    Ok(Connection::open_with_flags(
+        path,
+        OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?)
 }
 
 impl Store {
@@ -62,10 +68,21 @@ impl Store {
         selection: Selection,
         profile: &str,
     ) -> Result<Self> {
+        #[cfg(windows)]
+        let mut pinned = symbiote_windows::pin(workspace)?;
         let workspace = workspace.canonicalize()?;
         let metadata = workspace.metadata()?;
         ensure!(metadata.is_dir(), "expected a workspace directory");
         let state = private_dir(&std::env::current_dir()?.join(state), &workspace)?;
+        #[cfg(windows)]
+        let mut scope = format!(
+            "windows:{:?}:{}",
+            symbiote_windows::identity(pinned.last().unwrap())?,
+            workspace.display()
+        );
+        #[cfg(windows)]
+        pinned.extend(symbiote_windows::pin(&state)?);
+        #[cfg(unix)]
         let mut scope = format!(
             "{}:{}:{}",
             metadata.dev(),
@@ -75,10 +92,7 @@ impl Store {
         if !profile.is_empty() {
             scope = format!("profile:{:x}:{scope}", Sha256::digest(profile));
         }
-        let mut db = Connection::open_with_flags(
-            state.join("sessions.sqlite3"),
-            OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-        )?;
+        let mut db = open_database(&state.join("sessions.sqlite3"))?;
         db.execute_batch(include_str!("schema.sql"))?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let selected: Option<String> = match selection {
@@ -109,18 +123,15 @@ impl Store {
             )?;
             id
         };
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .mode(0o600)
-            .open(state.join(format!("{id}.lock")))?;
+        let lock = crate::shared::open_lock_file(&state.join(format!("{id}.lock")))?;
         lock.try_lock().context("session already open")?;
         tx.commit()?;
         let mut store = Self {
             db,
             id,
             _lock: Some(lock),
+            #[cfg(windows)]
+            _pinned: pinned,
         };
         if let Some(run) = active(&store.db, id)? {
             store.append(
@@ -141,6 +152,8 @@ impl Store {
             db,
             id,
             _lock: None,
+            #[cfg(windows)]
+            _pinned: Vec::new(), // shared::cli pins the state directory
         }
     }
 

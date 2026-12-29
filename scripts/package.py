@@ -69,18 +69,19 @@ def package(target, worker_only, output):
         stage = Path(tmp) / name
         stage.mkdir()
         if not worker_only:
-            if not windows and not os.environ.get("SYMBIOTE_WEB_WASM"):
+            if not os.environ.get("SYMBIOTE_WEB_WASM"):
                 libdir = subprocess.check_output(["rustc", "--target", "wasm32-unknown-unknown",
                                                   "--print", "target-libdir"], text=True).strip()
                 if not Path(libdir).is_dir():
                     raise SystemExit("Install the wasm32-unknown-unknown target first.")
-            if not windows and not Path("web/dist/app.js").is_file():
+            if not Path("web/dist/app.js").is_file():
                 raise SystemExit("Build the chat UI with npm --prefix web ci && npm --prefix web run build first.")
-            roles = [] if windows else ["-p", "symbioted", "--features", "symbioted/remote-provider"]
-            subprocess.run(build + ["-p", "symbiote"] + roles, env=env, check=True)
+            # The separate outbound provider role still requires Unix.
+            provider = [] if windows else ["--features", "symbioted/remote-provider"]
+            subprocess.run(build + ["-p", "symbiote", "-p", "symbioted"] + provider, env=env, check=True)
             shutil.copy(build_dir / ("symbiote" + suffix), stage)
+            shutil.copy(build_dir / ("symbioted" + suffix), stage)
             if not windows:
-                shutil.copy(build_dir / "symbioted", stage)
                 shutil.copy("scripts/gateway-state.py", stage)
         if static:
             subprocess.run(["scripts/build-worker.sh", target], env=env, check=True)

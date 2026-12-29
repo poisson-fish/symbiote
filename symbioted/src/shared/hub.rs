@@ -35,6 +35,7 @@ impl Request {
 #[derive(Clone)]
 pub(super) struct Peer {
     pub tools: Vec<String>,
+    pub approval: ApprovalMode,
     pub policy: String,
     pub root: String,
     tx: tokio::sync::mpsc::Sender<Request>,
@@ -180,7 +181,7 @@ impl Hub {
     ) -> Result<()> {
         // A relay hides co-location. Keep the independent-consent guard
         // conservative even when two different machines use the same UID.
-        let local_uid = (local || relayed).then(|| rustix::process::geteuid().as_raw());
+        let local_uid = (local || relayed).then(local_account_id).transpose()?;
         let mut db = open(dir)?;
         let mut roots = RootCertStore::empty();
         {
@@ -228,6 +229,7 @@ impl Hub {
             presence_seconds,
             invite,
             tools,
+            approval,
             policy,
             workspace,
         } = hello
@@ -237,12 +239,16 @@ impl Hub {
         ensure!(
             workspace.len() == 64
                 && policy.len() == 64
-                && tools.len() <= 9
+                && tools.len() <= 10
+                && tools.iter().filter(|s| command_kind(s).is_some()).count() <= 1
                 && tools.iter().all(|s| matches!(
                     s.as_str(),
                     "read"
                         | "list"
                         | "search"
+                        | "powershell"
+                        | "shell"
+                        | "sandbox"
                         | "patch"
                         | "test"
                         | "range"
@@ -257,6 +263,7 @@ impl Hub {
         let peer = Peer {
             tx,
             tools,
+            approval,
             policy,
             root: binding.clone(),
         };

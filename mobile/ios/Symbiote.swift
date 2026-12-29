@@ -206,7 +206,7 @@ private final class Direct: NSObject, URLSessionTaskDelegate {
             Section("Review this action") {
                 Text(["tool","limits","detail","arguments","revision","policy"].compactMap { p[$0] as? String }.joined(separator:"\n")).font(.body.monospaced())
                 if let expires = p["expires"] as? Double { Text(Date(timeIntervalSince1970: expires/1000), style: .time) }
-                Button("Approve once") { client.act("decide",["call":call,"approve":true]) }
+                Button((p["policy"] as? String) == "command-task" ? "Approve for this task" : "Approve once") { client.act("decide",["call":call,"approve":true]) }
                 Button("Deny", role:.destructive) { client.act("decide",["call":call,"approve":false]) }
             }
         }

@@ -1,6 +1,6 @@
 # Prompt revisions, phone clients and Linux terminals
 
-Use a [shared gateway](gateway.md) and a separately paired client. Standalone behavior and the default worker inventory stay unchanged. The examples use gateway state `$G`, worker state `$W`, paired terminal credential `$C` and shared session UUID `$S`. Keep these files outside every exported workspace and use separate non-root OS accounts for co-hosted workers and gateways.
+Use a [shared gateway](gateway.md) and a separately paired client. Standalone behavior and the default worker inventory stay unchanged. The examples use gateway state `$G`, worker state `$W`, paired terminal credential `$C` and shared session UUID `$S`. Keep these files outside every exported workspace and use separate non-root OS accounts for co-hosted workers and gateways when enabling independent consent or a Linux interactive terminal. For model-driven PowerShell and Unix shell commands, see [agent commands](gateway.md#agent-commands).
 
 | Feature | Enable | Disable or undo |
 | --- | --- | --- |

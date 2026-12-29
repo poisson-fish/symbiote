@@ -1,6 +1,6 @@
 #![cfg(all(feature = "gateway", feature = "worker"))]
 use std::io::BufReader;
-use std::os::unix::net::UnixStream;
+mod common;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -28,14 +28,14 @@ impl Provider for CountingMock {
 }
 
 struct Client {
-    socket: BufReader<UnixStream>,
+    socket: BufReader<common::Stream>,
     gateway: JoinHandle<Result<()>>,
     id: SessionId,
 }
 
 impl Client {
     fn open(dir: &Path, provider: Arc<CountingMock>, after: u64) -> Result<Self> {
-        let (client, server) = UnixStream::pair()?;
+        let (client, server) = common::pair()?;
         client.set_read_timeout(Some(Duration::from_secs(5)))?;
         let state = dir.join("state");
         let workspace = dir.join("workspace");

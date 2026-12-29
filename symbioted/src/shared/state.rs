@@ -1,7 +1,7 @@
 //! Local administration is deliberately absent from the network router.
 use super::*;
 use crate::protocol::SessionId;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
@@ -24,10 +24,7 @@ pub(super) struct Profile {
 }
 
 pub(super) fn open(dir: &Path) -> Result<Connection> {
-    let db = Connection::open_with_flags(
-        dir.join("shared.sqlite3"),
-        OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )?;
+    let db = crate::store::open_database(&dir.join("shared.sqlite3"))?;
     db.busy_timeout(Duration::from_millis(500))?;
     db.execute_batch("PRAGMA foreign_keys=ON;")?;
     Ok(db)
@@ -95,6 +92,54 @@ pub(super) fn check_peer_keys(db: &Connection, der: &CertificateDer<'_>) -> Resu
             "key already enrolled"
         );
     }
+    Ok(())
+}
+
+// A command grant is specific to a model and execution boundary. Replacing
+// one atomically prevents a stale unattended grant surviving a downgrade.
+pub(super) fn command_grant(permission: &str) -> Option<(&str, &str, ApprovalMode)> {
+    let (mode, profile) = permission.split_once(':')?;
+    let (mode, kind) = mode.split_once('-')?;
+    if !matches!(kind, "host" | "sandbox")
+        || !profile.split_once('/').map_or_else(
+            || name(profile).is_ok(),
+            |(device, id)| name(device).is_ok() && name(id).is_ok(),
+        )
+    {
+        return None;
+    }
+    let approval = match mode {
+        "ask" => ApprovalMode::Ask,
+        "task" => ApprovalMode::Task,
+        "unattended" => ApprovalMode::Unattended,
+        _ => return None,
+    };
+    Some((profile, kind, approval))
+}
+
+pub(super) fn command_access(rights: &Rights, tool: &str, profile: &str) -> Option<ApprovalMode> {
+    let kind = command_kind(tool)?;
+    if !rights.contains("approve")
+        || !rights.contains("output")
+        || !rights.contains(&format!("model-{profile}"))
+    {
+        return None;
+    }
+    rights
+        .iter()
+        .filter_map(|p| command_grant(p))
+        .find_map(|(model, boundary, mode)| (profile == model && kind == boundary).then_some(mode))
+}
+
+fn clear_commands(
+    db: &Connection,
+    actor: &str,
+    segment: &str,
+    worker: &str,
+    profile: &str,
+) -> Result<()> {
+    db.execute("DELETE FROM grants WHERE actor=? AND segment=? AND worker=? AND substr(permission,instr(permission,':'))=?",
+        params![actor,segment,worker,format!(":{profile}")])?;
     Ok(())
 }
 
@@ -178,29 +223,43 @@ pub(super) fn administer(dir: &Path, cmd: &str, rest: &[&str]) -> Result<Option<
             name(segment)?;
             name(worker)?;
             for p in permissions.split(',') {
+                if cmd == "grant"
+                    && let Some(profile) = p.strip_prefix("no-commands:")
+                {
+                    name(profile)?;
+                    clear_commands(&tx, actor, segment, worker, profile)?;
+                    continue;
+                }
+                let command = command_grant(p);
+                if cmd == "grant"
+                    && let Some((profile, _, _)) = command
+                {
+                    clear_commands(&tx, actor, segment, worker, profile)?;
+                }
                 ensure!(
-                    matches!(
-                        p,
-                        "member"
-                            | "manage"
-                            | "web_search"
-                            | "fetch_page"
-                            | "browser"
-                            | "transfer"
-                            | "desktop"
-                            | "image"
-                            | "phone-file"
-                            | "terminal"
-                            | "discover"
-                            | "read"
-                            | "patch"
-                            | "test"
-                            | "approve"
-                            | "history"
-                            | "output"
-                    ) || p
-                        .strip_prefix("inspect-")
-                        .is_some_and(|s| s.parse::<crate::metadata::Section>().is_ok())
+                    command.is_some()
+                        || matches!(
+                            p,
+                            "member"
+                                | "manage"
+                                | "web_search"
+                                | "fetch_page"
+                                | "browser"
+                                | "transfer"
+                                | "desktop"
+                                | "image"
+                                | "phone-file"
+                                | "terminal"
+                                | "discover"
+                                | "read"
+                                | "patch"
+                                | "test"
+                                | "approve"
+                                | "history"
+                                | "output"
+                        )
+                        || p.strip_prefix("inspect-")
+                            .is_some_and(|s| s.parse::<crate::metadata::Section>().is_ok())
                         || p.strip_prefix("model-").is_some_and(|s| {
                             s.split_once('/').map_or_else(
                                 || name(s).is_ok(),
