@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Build versioned archives from an explicit file list. Never copy a state directory."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +11,7 @@ import tempfile
 import zipfile
 
 from public_docs import DOCUMENTS
+from release_assets import TARGETS, sha
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,14 +23,6 @@ def workspace_version():
 
 
 VERSION = workspace_version()
-TARGETS = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu",
-           "aarch64-unknown-linux-gnu", "x86_64-pc-windows-gnu", "x86_64-pc-windows-msvc",
-           "aarch64-unknown-linux-musl", "riscv64gc-unknown-linux-musl",
-           "armv7-unknown-linux-musleabihf", "x86_64-unknown-linux-musl"]
-
-
-def sha(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
 def public_metadata(entry):

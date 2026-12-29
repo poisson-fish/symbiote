@@ -6,9 +6,17 @@ Run an agent on your own machines. The gateway manages models and access. Each w
 
 ## Download
 
-[Private alpha 0.1.0-alpha.1](https://github.com/poisson-fish/symbiote/releases/tag/v0.1.0-alpha.1) · [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/SHA256SUMS) · [All releases](https://github.com/poisson-fish/symbiote/releases)
+[Private alpha 0.1.0-alpha.1](https://github.com/poisson-fish/symbiote/releases/tag/v0.1.0-alpha.1) · [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/SHA256SUMS) · [Signature](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/SHA256SUMS.minisig) · [Public key](https://symbiote.nexus/.well-known/symbiote.pub) · [All releases](https://github.com/poisson-fish/symbiote/releases)
 
-Sign in to GitHub with repository access. Choose the machine that will run the software. On Unix, `uname -m` prints the CPU. Extract the archive into a private folder outside your projects. Skip the GitHub “Source code” downloads unless you plan to build from source.
+Sign in to GitHub with repository access. Choose the machine that will run the software. On Unix, `uname -m` prints the CPU. Skip the “Source code” downloads unless you plan to build from source.
+
+**Verified download from a trusted checkout** · With Python 3.10+, [Minisign](https://jedisct1.github.io/minisign/) and GitHub CLI signed in, run the following from the repository root. It downloads the native full package and checks the release signature, version, platform and SHA-256 before saving it. For static workers or another machine, add `--target` with a target such as `aarch64-unknown-linux-musl`.
+
+```sh
+python3 scripts/download-release.py v0.1.0-alpha.1
+```
+
+**Browser download** · Pick one archive and [verify it](#verify-a-browser-download) before extraction.
 
 | Machine | Download | Includes |
 | --- | --- | --- |
@@ -17,11 +25,17 @@ Sign in to GitHub with repository access. Choose the machine that will run the s
 | Windows x64 | [Windows ZIP](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/symbiote-0.1.0-alpha.1-x86_64-pc-windows-msvc.zip) · [MinGW alternative](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/symbiote-0.1.0-alpha.1-x86_64-pc-windows-gnu.zip) | Paired terminal and read-only worker |
 | Linux static | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/worker-0.1.0-alpha.1-x86_64-unknown-linux-musl.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/worker-0.1.0-alpha.1-aarch64-unknown-linux-musl.tar.gz) · [ARMv7 hard float](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/worker-0.1.0-alpha.1-armv7-unknown-linux-musleabihf.tar.gz) · [RISC-V 64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/worker-0.1.0-alpha.1-riscv64gc-unknown-linux-musl.tar.gz) | Worker only |
 
-Before extraction, compare the digest for your filename in SHA256SUMS using `shasum -a 256 FILE` on macOS, `sha256sum FILE` on Linux or `Get-FileHash FILE -Algorithm SHA256` in PowerShell. These experimental builds have no publisher signature or notarization. See [platform limits](docs/operations.md#capability-matrix).
+### Verify a browser download
+
+1. Save [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/SHA256SUMS) and [SHA256SUMS.minisig](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.1/SHA256SUMS.minisig) next to your archive. Save the [independently hosted public key](https://symbiote.nexus/.well-known/symbiote.pub) as `symbiote.pub`. Keep this key for upgrades.
+2. In that folder, run `minisign -V -p symbiote.pub -m SHA256SUMS`. Stop on any error.
+3. Run `shasum -a 256 FILE` on macOS, `sha256sum FILE` on Linux or `Get-FileHash FILE -Algorithm SHA256` in PowerShell. Replace `FILE` with the archive name. Extract only when the digest matches the entry for the exact version and platform.
+
+The release signature covers every archive through its checksum. The binaries lack Apple Developer ID, notarization and Windows Authenticode. See [platform limits](docs/operations.md#capability-matrix).
 
 ## Add a gateway or worker
 
-From the extracted folder, run **one command on each machine**. Open the private link printed on that machine.
+Extract the verified archive into a private folder outside your projects. From that folder, run **one command on each machine**. Open the private link printed on that machine.
 
 | Role | Command |
 | --- | --- |

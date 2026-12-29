@@ -20,6 +20,12 @@ jobs:
           persist-credentials: false
       - name: Check published documentation
         run: python3 scripts/public_docs.py
+      - name: Check release authentication
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends minisign
+          python3 scripts/test_release.py
       # Keep the role builds and browser images on the same runner. Debug
       # assertions stay enabled without symbols or incremental build caches.
       - name: Limit Rust build disk usage

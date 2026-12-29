@@ -83,7 +83,7 @@ Transfers and desktop actions use the paired terminal endpoint `POST /v1/device`
 
 ## Build and install
 
-For [prebuilt downloads](../README.md#download), skip to extraction. To build a full gateway bundle, first run `npm --prefix web ci && npm --prefix web run build`. Run from the repository root with the Rust targets installed and Python 3.10 or newer. The package builder uses locked dependencies. Build full bundles natively or configure the target compiler and linker. Use Swift on macOS and LLVM Clang with llvm-ar for musl. Windows needs the Rust MSVC or MinGW toolchain. The static builds use rust-lld and link the outbound TLS client and filesystem journal.
+For [prebuilt downloads](../README.md#download), verify the signed checksums before extraction. To build a full gateway bundle, first run `npm --prefix web ci && npm --prefix web run build`. Run from the repository root with the Rust targets installed and Python 3.10 or newer. The package builder uses locked dependencies. Build full bundles natively or configure the target compiler and linker. Use Swift on macOS and LLVM Clang with llvm-ar for musl. Windows needs the Rust MSVC or MinGW toolchain. The static builds use rust-lld and link the outbound TLS client and filesystem journal.
 
 ```sh
 rustup target add wasm32-unknown-unknown
@@ -98,7 +98,7 @@ for t in aarch64-unknown-linux-musl riscv64gc-unknown-linux-musl armv7-unknown-l
 done
 ```
 
-Use `--worker-only` for a standalone outbound worker package on any listed full target. Musl always packages only that worker. Archives in `target/packages` have a SHA-256 sidecar and an internal file manifest. Compare the digest with a trusted copy before extraction. Use `sha256sum -c ARCHIVE.sha256` on Linux, `shasum -a 256 -c ARCHIVE.sha256` on macOS or `Get-FileHash ARCHIVE -Algorithm SHA256` on Windows. For release downloads, use the matching line in SHA256SUMS. These builds have no publisher signature or notarization.
+Use `--worker-only` for a standalone outbound worker package on any listed full target. Musl always packages only that worker. Archives in `target/packages` have a SHA-256 sidecar and an internal file manifest. Compare the digest with a trusted copy before extraction. Use `sha256sum -c ARCHIVE.sha256` on Linux, `shasum -a 256 -c ARCHIVE.sha256` on macOS or `Get-FileHash ARCHIVE -Algorithm SHA256` on Windows. Local sidecars detect corruption. Published releases also include a Minisign signature over the full checksum file.
 
 Extract to a private, versioned installation directory. Run `symbiote` from there or put that directory on the PATH. Follow the [shared guide](gateway.md) to prepare state. For worker commands in the guide substitute the packaged `symbiote-worker` for `symbioted`. The worker package needs no model or search key. Keep the TUI credential under its owner's account. The Windows terminal supports shared mode only.
 
@@ -122,7 +122,20 @@ On Windows use the worker owner's ordinary PowerShell session. The scheduled tas
 .\service.ps1 remove
 ```
 
-Removal unregisters the service and leaves state untouched. Remove the install directory separately. To upgrade, stop the service, back up the gateway and retain the previous package. Install the new version against the same state, preserving worker identities, journals and roots. Upgrade the gateway before enabling new worker capabilities. Reinstall the prior package with its matching snapshot to roll back incompatible state changes.
+Removal unregisters the service and leaves state untouched. Remove the install directory separately. To upgrade, first [verify the new release](../README.md#download) with the existing trusted key. Use the exact new tag with `scripts/download-release.py` from a trusted checkout or check the signature and SHA-256 manually. Stop the service, back up the gateway and retain the previous package. Install the new version against the same state, preserving worker identities, journals and roots. Upgrade the gateway before enabling new worker capabilities. Reinstall the prior package with its matching snapshot to roll back incompatible state changes.
+
+## Publishing signed releases
+
+The [release workflow](https://github.com/poisson-fish/symbiote/actions/workflows/release.yml) has read-only repository access. Push a reviewed tag matching the workspace version. A successful tag run leaves a `release-candidate` artifact for seven days. Keep the encrypted Ed25519 key off CI and outside source checkouts. Back it up offline and keep its passphrase separately. Never put the passphrase in shell arguments, environment variables or repository secrets.
+
+On the signing machine use a clean checkout at that tag, with Cargo, Python 3.10+, GitHub CLI and Minisign installed. Review the commit, workflow and package checks. Compare `packaging/symbiote.pub` with the [Nexus key](https://symbiote.nexus/.well-known/symbiote.pub) and your saved copy. The first command checks the run and regenerates the manifest locally. The second repeats the checks, prompts for the key passphrase, verifies the signature and archives, then publishes. Replace `RUN_ID` with the numeric Actions run ID and `KEY_PATH` with the local encrypted key path.
+
+```sh
+python3 scripts/publish-release.py RUN_ID
+python3 scripts/publish-release.py RUN_ID --sign-and-publish "KEY_PATH"
+```
+
+Tags with a prerelease suffix stay marked as prereleases. After publication, check the released assets using the saved verification key. Stop on an unexpected key change. Resolve it through an independent trusted channel before accepting new downloads.
 
 ## Retention and recovery
 

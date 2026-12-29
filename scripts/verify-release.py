@@ -3,11 +3,14 @@
 import hashlib
 import json
 from pathlib import Path
+import stat
 import sys
 import tarfile
 import zipfile
 
-from package import ROOT, TARGETS, VERSION, sha
+from package import ROOT, VERSION
+from public_docs import DOCUMENTS
+from release_assets import TARGETS, archive_name, sha
 
 
 def require(condition, message):
@@ -40,16 +43,20 @@ def matches_cpu(data, target):
 def verify(target, directory):
     windows = "windows" in target
     worker = "musl" in target
-    stem = f"{'worker' if worker else 'symbiote'}-{VERSION}-{target}"
-    archive = directory / (stem + (".zip" if windows else ".tar.gz"))
+    archive = directory / archive_name("v" + VERSION, target)
+    stem = archive.name.removesuffix(".zip" if windows else ".tar.gz")
     digest = sha(archive) + "  " + archive.name
     require(Path(str(archive) + ".sha256").read_text().strip() == digest, archive.name)
     with (zipfile.ZipFile(archive) if windows else tarfile.open(archive)) as bundle:
         if windows:
+            require(all(not stat.S_ISLNK(f.external_attr >> 16) for f in bundle.infolist()),
+                    "Unexpected zip link")
             names = bundle.namelist()
             read = bundle.read
         else:
-            require(all(f.isfile() or f.isdir() for f in bundle), "Unexpected archive member")
+            folders = {stem, stem + "/docs", stem + "/web"}
+            require(all(f.isfile() or (f.isdir() and f.name in folders) for f in bundle),
+                    "Unexpected archive member")
             names = [f.name for f in bundle if f.isfile()]
 
             def read(path):
@@ -63,7 +70,12 @@ def verify(target, directory):
         expected = {"symbiote-worker.exe" if windows else "symbiote-worker"}
         if not worker:
             expected.update(["symbiote.exe"] if windows else ["symbiote", "symbioted"])
-        require(expected <= set(files), f"Missing binaries for {target}")
+        if "darwin" in target:
+            expected.add("symbiote-attended")
+        contents = expected | set(DOCUMENTS) | {"web/licenses.txt", "service.ps1" if windows else "service.py"}
+        if not windows and not worker:
+            contents.add("gateway-state.py")
+        require(set(files) == contents, f"Incorrect package file list for {target}")
         require(sorted(names) == sorted(stem + "/" + path for path in [*files, "manifest.json"]),
                 "Unexpected archive contents")
         for path, checksum in files.items():
@@ -82,16 +94,19 @@ if __name__ == "__main__":
     sums = sorted(verify(target, directory) for target in TARGETS)
     require(len(list(directory.glob("*.zip"))) + len(list(directory.glob("*.tar.gz"))) == len(sums),
             "Unexpected extra archive")
-    (directory / "SHA256SUMS").write_text("\n".join(sums) + "\n")
+    (directory / "SHA256SUMS").write_bytes(("\n".join(sums) + "\n").encode("ascii"))
     (ROOT / "target").mkdir(exist_ok=True)
     (ROOT / "target/release-notes.txt").write_text(
         f"[Choose your download and set up a device](https://github.com/poisson-fish/symbiote/tree/{tag}#download)\n\n"
         "Linux GNU and macOS include the gateway, chat, terminal and worker. "
         "Use the MSVC zip for Windows, or Linux GNU inside WSL 2. "
         "The four musl archives contain static workers only.\n\n"
+        "Before extracting, save the [public key](https://symbiote.nexus/.well-known/symbiote.pub) "
+        "as `symbiote.pub` alongside `SHA256SUMS` and `SHA256SUMS.minisig`. "
+        "Run `minisign -V -p symbiote.pub -m SHA256SUMS`, then compare the SHA-256 "
+        "of your exact archive with its entry. Stop if either check fails.\n\n"
         "Run `./symbioted shared setup-gateway ~/.symbiote-gateway` or "
         "`./symbiote-worker shared setup-worker ~/.symbiote-worker` on the respective machine. "
         "Use the one-time link printed locally. Never share this link.\n\n"
-        "Experimental builds. Verify your archive against SHA256SUMS before extracting. "
-        "These binaries have no publisher signature or notarization. "
+        "Experimental builds without Apple Developer ID, notarization or Windows Authenticode. "
         "Cross-builds do not establish hardware support.\n")
