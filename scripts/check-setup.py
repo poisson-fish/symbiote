@@ -15,6 +15,27 @@ import time
 CLI = [sys.argv[1], "shared"]
 
 
+class SetupConnection(HTTPConnection):
+    """Send a small JSON probe in one write, including its headers.
+
+    The server can reject Host or Origin before reading a body. With
+    http.client's separate writes, Windows can abort the connection as
+    the second write arrives, losing the 403 we need to verify.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.pending = bytearray()
+
+    def send(self, data):
+        self.pending.extend(data)
+
+    def getresponse(self):
+        super().send(self.pending)
+        self.pending.clear()
+        return super().getresponse()
+
+
 def run(*args):
     return subprocess.check_output(CLI + list(args), text=True).strip()
 
@@ -33,7 +54,7 @@ def setup(stack, role, path):
     secret = url.fragment
 
     def post(op, status=200, request_origin=None, host=None, **data):
-        http = HTTPConnection(url.netloc, timeout=10)
+        http = SetupConnection(url.netloc, timeout=10)
         headers = {"Host": host or url.netloc, "Content-Type": "application/json",
                    "Origin": request_origin or "http://" + url.netloc, "X-Setup": secret}
         http.request("POST", "/setup", json.dumps(dict(op=op, **data)), headers)
@@ -188,7 +209,7 @@ def direct(root, stack, network):
     assert not (worker / "invite").exists(), "worker not enrolled"
 
     def chat(host, origin):
-        conn = HTTPConnection("127.0.0.1", url.port, timeout=8)
+        conn = SetupConnection("127.0.0.1", url.port, timeout=8)
         conn.request("POST", "/auth", json.dumps(dict(op="begin", user="ari", invite=invite)),
                      {"Host":host, "Origin":origin, "Content-Type":"application/json"})
         response = conn.getresponse()
