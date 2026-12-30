@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use tokio::{io::DuplexStream, sync::mpsc, task::JoinSet, time::sleep};
 
 pub(crate) enum Incoming {
-    Browser(DuplexStream, Option<String>),
+    Browser(DuplexStream, Option<String>, Option<u64>),
     Client(DuplexStream),
     Peer(DuplexStream),
 }
@@ -87,6 +87,8 @@ async fn host(
                 }
                 // Read only the authenticated managed relay's metadata, never
                 // an identity supplied inside the client's byte stream.
+                let owner = request.headers().get("symbiote-owner-until")
+                    .and_then(|h|h.to_str().ok()).and_then(|s|s.parse().ok());
                 let principal = request.headers().get("symbiote-account")
                     .and_then(|h|h.to_str().ok()).map(str::to_owned);
                 if let Ok((stream, pin)) = mux::Stream::accept(request, reply) {
@@ -95,7 +97,7 @@ async fn host(
                     streams.spawn(async move {
                         if browser {
                             let (mut pipe, socket) = tokio::io::duplex(MAX_FRAME);
-                            if tx.try_send(Incoming::Browser(socket,principal)).is_ok() {
+                            if tx.try_send(Incoming::Browser(socket,principal,owner)).is_ok() {
                                 let mut stream = stream;
                                 let _ = tokio::io::copy_bidirectional(&mut stream, &mut pipe).await;
                             }

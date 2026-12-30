@@ -20,7 +20,7 @@ use tokio::time::{Instant, timeout_at};
 #[cfg(feature = "gateway")]
 mod client;
 #[cfg(feature = "gateway")]
-mod gateway;
+pub(super) mod gateway;
 #[cfg(feature = "remote-worker")]
 mod worker;
 

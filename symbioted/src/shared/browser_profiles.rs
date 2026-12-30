@@ -173,7 +173,7 @@ pub(super) async fn change(
     headers: HeaderMap,
     Json(input): Json<Change>,
 ) -> Result<StatusCode, StatusCode> {
-    if !app.cfg.browser_providers {
+    if app.manager.desktop || !app.cfg.browser_providers {
         return Err(StatusCode::FORBIDDEN);
     }
     let (mut db, c) = app.client(&headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
@@ -189,6 +189,27 @@ pub(super) async fn change(
     })
     .map_err(|_| StatusCode::BAD_REQUEST)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) fn managed_change(
+    app: &App,
+    db: &mut Connection,
+    client: &Client,
+    input: Change,
+    check: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
+    ensure!(
+        app.manager.desktop
+            && app.cfg.browser_providers
+            && !app.cfg.profiles.contains_key(&input.id),
+        "Provider changes disabled"
+    );
+    apply_checked(&app.dir, db, client, input, |tx| {
+        check(tx)?;
+        api::discovery(app, tx, client)
+            .map(drop)
+            .map_err(|_| anyhow::anyhow!("Discovery unavailable"))
+    })
 }
 
 fn apply_checked(

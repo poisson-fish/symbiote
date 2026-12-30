@@ -68,6 +68,7 @@ export function createChat(
     size() <= limit &&
     (images() || files().every((f) => !f.image))
   let connection: Connection, controller: AbortController | undefined, retry: number | undefined
+  let configuring = false
   let version = 0,
     reviewId = 0,
     initial = !draft && location.hash !== "#new",
@@ -445,8 +446,32 @@ export function createChat(
       if (!ready() || sending() || !data()?.provider_settings || !connection.configure)
         throw Error("Reconnect to manage providers.")
       const epoch = version
-      await connection.configure(change)
-      if (version === epoch) void reload()
+      // The gateway may broadcast our edit before the save response arrives.
+      configuring = true
+      try {
+        await connection.configure(change)
+      } finally {
+        configuring = false
+        if (version === epoch) void reload()
+      }
+    },
+    gatewayUpdated: (next: string[]) => {
+      account.segments = next
+      if (!next.includes(segment())) {
+        if (segment()) {
+          clearChat()
+          setData(undefined)
+          setLibrary(empty())
+          setId("")
+          setWorkerId("")
+          setGroup("")
+          setProfile("")
+          setFiles([])
+          setText("")
+        }
+        setSegment(next[0] || "")
+        void reload()
+      } else if (!configuring && !sending() && !active()) void reload()
     },
     refreshCurrent: () => {
       if (ready() && !sending()) void reload()

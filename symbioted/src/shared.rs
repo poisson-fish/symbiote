@@ -20,6 +20,8 @@ mod hosted;
 #[cfg(feature = "gateway")]
 mod hub;
 #[cfg(feature = "gateway")]
+mod management;
+#[cfg(feature = "gateway")]
 mod models;
 mod network;
 #[cfg(feature = "remote-worker")]
@@ -436,6 +438,8 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
         ("setup-client", []) => setup::run(&dir, setup::Role::Client),
         #[cfg(feature = "gateway")]
         ("browse", []) => runtime()?.block_on(relay::Browser::load(&dir)?.serve(&dir)),
+        #[cfg(feature = "gateway")]
+        ("desktop", []) => management::desktop(&dir),
         #[cfg(feature = "gateway")]
         ("setup-gateway", []) => setup::run(&dir, setup::Role::Gateway),
         #[cfg(feature = "remote-worker")]

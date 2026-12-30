@@ -135,6 +135,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin, T: Serialize + DeserializeOwned> Channel
 
 #[derive(Default, Clone)]
 pub(super) struct Hub {
+    pub(super) inventory: tokio::sync::watch::Sender<()>,
     pub(super) relay_leases: Arc<LeaseMetrics>,
     workers: Arc<Mutex<HashMap<String, Peer>>>,
     pub(super) providers: provider::Providers,
@@ -272,6 +273,7 @@ impl Hub {
             ensure!(!peers.contains_key(&worker), "already connected");
             peers.insert(worker.clone(), peer.clone());
         }
+        self.inventory.send_replace(());
         let registered = worker.clone();
         let result = async move {
             send(&mut ws, &Packet::Welcome { local_uid }).await?;
@@ -355,6 +357,7 @@ impl Hub {
         }
         .await;
         self.workers.lock().unwrap().remove(&registered);
+        self.inventory.send_replace(());
         result
     }
 }

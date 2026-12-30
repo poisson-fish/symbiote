@@ -1,5 +1,17 @@
 # Shared gateway
 
+## Manage a Mac in Nexus
+
+New managed installations use the Symbiote menu bar app on macOS 14 or later. Start in Nexus on that computer. Download the app, open it and confirm your team and computer in the browser. Confirm the matching code on the Mac. Use **Overview** to choose a folder, **Model providers** to configure a model and **Access** to approve browsers and manage sharing. The only local prompts are OS consent and the folder picker. A second browser can chat with a linked account and needs its own approval to manage settings.
+
+The desktop app stores its own state in `~/.symbiote-desktop`. It starts the gateway in outbound Nexus mode without a local web listener. Open at Login is optional in the menu bar. Restarting from the menu renews an incomplete ten-minute approval. The app leaves existing standalone installations alone. Never start another gateway against the same directory.
+
+The built-in worker is read only with commands off. Pause and disconnect to replace its folder. Symbiote retires private worker state and removes worker grants. Earlier sessions become unavailable. Project files stay in place. Model credentials stay on this Mac. Grant each replacement project access to providers separately.
+
+For maintainers, `python3 scripts/package-desktop.py` produces a universal ad hoc ZIP under `target/desktop` for local testing. Check the local archive with `python3 scripts/check-desktop.py target/desktop/Symbiote-local.zip`. Pass `--identity` to the packager with a Developer ID Application identity for release builds. Notarize, staple and repackage before staging the archive on Nexus. The local test package is unsuitable for distribution.
+
+## Standalone installations
+
 Shared mode is opt-in. Run a Linux, macOS or native Windows x64 gateway. The combined build can share one folder as a worker. Add separate workers for other projects or computers. See [Windows and WSL 2](windows-and-wsl.md) for the platform-specific setup and limitations. A session selects one segment, worker root and model destination. Reopening it keeps that selection. Use a fresh session for another workspace or segment. Start a turn in the terminal or the [browser chat](chat.md). Both use the same gateway session and worker authorization.
 
 For a disposable rehearsal with no account setup, see [Verify](#verify). The instructions below describe a persistent deployment. Use only machines and directories you are authorized to share.

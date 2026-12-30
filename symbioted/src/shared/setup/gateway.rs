@@ -58,7 +58,7 @@ pub(super) fn info(dir: &Path) -> Result<Value> {
     )
 }
 
-fn initialize(dir: &Path, input: &Value) -> Result<Value> {
+pub(in crate::shared) fn initialize(dir: &Path, input: &Value) -> Result<Value> {
     let _guard = lock(dir)?;
     let network: Network = match input.get("network") {
         Some(value) => serde_json::from_value(value.clone()).context("Choose a networking mode")?,
@@ -128,6 +128,11 @@ fn initialize(dir: &Path, input: &Value) -> Result<Value> {
 #[cfg(feature = "remote-worker")]
 fn local_worker(dir: &Path, input: &Value) -> Result<Value> {
     let _guard = lock(dir).context("Stop the gateway before changing the local worker")?;
+    configure_local(dir, input)
+}
+
+#[cfg(feature = "remote-worker")]
+pub(in crate::shared) fn configure_local(dir: &Path, input: &Value) -> Result<Value> {
     let mut cfg = config(dir)?;
     if input["enabled"] == false {
         cfg["local_worker"] = json!(false);

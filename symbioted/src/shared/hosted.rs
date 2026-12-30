@@ -1,4 +1,4 @@
-//! A hosted browser is a separate, chat-only protocol inside pinned TLS.
+//! Typed management and chat operations share one browser TLS channel.
 //! An untrusted routing assignment never reaches a raw HTTP or worker listener.
 use super::*;
 use axum::{
@@ -71,7 +71,12 @@ fn account_secret(db: &Connection, id: &str) -> Result<String> {
     )))
 }
 
-fn set_access(db: &Connection, origin: &str, actor: &str, principal: &str) -> Result<()> {
+pub(super) fn set_access(
+    db: &Connection,
+    origin: &str,
+    actor: &str,
+    principal: &str,
+) -> Result<()> {
     let uid: String = db.query_row("SELECT uid FROM accounts WHERE name=?", [actor], |r| {
         r.get(0)
     })?;
@@ -122,6 +127,16 @@ struct Proof {
     code: Option<String>,
 }
 
+impl Proof {
+    fn verify(&self, challenge: &[u8]) -> Result<Vec<u8>> {
+        let public = STANDARD.decode(&self.public)?;
+        signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, &public)
+            .verify(challenge, &STANDARD.decode(&self.signature)?)
+            .map_err(|_| anyhow::anyhow!("invalid proof"))?;
+        Ok(public)
+    }
+}
+
 struct Login {
     cookie: String,
     csrf: String,
@@ -136,10 +151,7 @@ fn login(
     proof: Proof,
     principal: Option<&str>,
 ) -> Result<Login> {
-    let public = STANDARD.decode(proof.public)?;
-    signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, &public)
-        .verify(challenge, &STANDARD.decode(proof.signature)?)
-        .map_err(|_| anyhow::anyhow!("invalid proof"))?;
+    let public = proof.verify(challenge)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if proof.code.is_none()
         && let Some((scope, "verified")) = principal.and_then(|p| p.rsplit_once('/'))
@@ -203,6 +215,7 @@ struct Call {
     body: Option<String>,
     revision: Option<String>,
     destination: Option<String>,
+    management: Option<management::Proof>,
 }
 
 impl Call {
@@ -292,6 +305,7 @@ pub(super) async fn serve(
     app: Arc<api::App>,
     router: Router,
     principal: Option<String>,
+    owner_until: Option<u64>,
 ) -> Result<()> {
     let link = app.dir.join("link");
     let mut cfg = ServerConfig::builder_with_provider(crypto())
@@ -314,16 +328,45 @@ pub(super) async fn serve(
     let proof = timeout(HANDSHAKE, input.next())
         .await?
         .context("closed")??;
+    let proof: Proof = serde_json::from_str(&proof)?;
     let mut db = state::open(&app.dir)?;
-    let user = match login(
-        &mut db,
-        &challenge,
-        serde_json::from_str(&proof)?,
-        principal.as_deref(),
-    ) {
+    let scope = principal
+        .as_deref()
+        .and_then(|s| s.strip_suffix("/verified"));
+    if app.manager.desktop && management::pending(&db)? {
+        ensure!(proof.code.is_none(), "No pairing codes during activation");
+        proof.verify(&challenge)?;
+        let Some((scope, fresh)) = scope.zip(owner_until).filter(|(_, t)| *t >= now()) else {
+            out.write_all(b"{\"denied\":true,\"verify\":true}\n")
+                .await?;
+            out.flush().await?;
+            let _ = timeout(Duration::from_secs(1), input.next()).await;
+            return Ok(());
+        };
+        out.write_all(b"{\"activate\":true}\n").await?;
+        out.flush().await?;
+        let consent = timeout(Duration::from_secs(60), input.next())
+            .await?
+            .context("closed")??;
+        let key = serde_json::from_str::<management::Proof>(&consent)?.verify(&challenge)?;
+        let result = tokio::select! {
+            _=input.next()=>return Ok(()),
+            result=management::activate(&app,scope,&key,fresh)=>result
+        };
+        if result.is_err() {
+            out.write_all(b"{\"denied\":true,\"cancelled\":true}\n")
+                .await?;
+            out.flush().await?;
+            let _ = timeout(Duration::from_secs(1), input.next()).await;
+            return Ok(());
+        }
+    }
+    let user = match login(&mut db, &challenge, proof, principal.as_deref()) {
         Ok(user) => user,
         Err(_) => {
-            let verify = if let Some((scope, "password")) =
+            let verify = if app.manager.desktop && management::unclaimed(&db)? {
+                true
+            } else if let Some((scope, "password")) =
                 principal.as_deref().and_then(|p| p.rsplit_once('/'))
             {
                 mapped(&db, &relay::nexus_origin()?, scope)?.is_some()
@@ -343,8 +386,20 @@ pub(super) async fn serve(
         }
     };
     let (tx, mut rx) = mpsc::channel::<Value>(8);
-    let segments = accounts::segments(&db, &user.actor)?;
-    tx.send(json!({"actor":user.actor,"segments":segments,"account":user.account}))
+    let owner = scope
+        .zip(owner_until)
+        .filter(|_| user.account && app.manager.desktop)
+        .map(|(scope, fresh)| management::Owner {
+            scope: scope.to_string(),
+            fresh,
+            client: user.id.clone(),
+            actor: user.actor.clone(),
+        });
+    let mut inventory = app.hub.inventory.subscribe();
+    let mut changes = app.manager.changes.subscribe();
+    let mut segments = accounts::segments(&db, &user.actor)?;
+    let mut events = false;
+    tx.send(json!({"actor":user.actor,"segments":segments,"account":user.account,"updates_v1":true,"management_v1":owner.is_some(),"desktop":app.manager.desktop}))
         .await?;
     let writer = async {
         while let Some(v) = rx.recv().await {
@@ -365,11 +420,22 @@ pub(super) async fn serve(
             result=&mut writer => return result,
             _=watch.tick()=>{
                 db.query_row("SELECT 1 FROM clients WHERE id=? AND expires>?",params![user.id,now() as i64],|_|Ok(()))?;
-                // A first worker may finish pairing after the browser. Reopen
-                // the session with current permissions when it becomes ready.
-                if segments.is_empty() && !accounts::segments(&db,&user.actor)?.is_empty() {
-                    return Ok(());
+                if segments.is_empty() {
+                    let next=accounts::segments(&db,&user.actor)?;
+                    if !next.is_empty(){
+                        if !events{return Ok(())}
+                        segments=next;
+                        tx.try_send(json!({"updated":true,"segments":segments}))?;
+                    }
                 }
+            }
+            Ok(())=inventory.changed(),if events && app.manager.desktop=>{
+                segments=accounts::segments(&db,&user.actor)?;
+                tx.try_send(json!({"updated":true,"segments":segments}))?;
+            }
+            Ok(())=changes.changed(),if events=>{
+                segments=accounts::segments(&db,&user.actor)?;
+                tx.try_send(json!({"updated":true,"segments":segments}))?;
             }
             Some(done)=tasks.join_next()=>{pending.remove(&done??);},
             line=input.next()=>{
@@ -383,11 +449,54 @@ pub(super) async fn serve(
                     if let Some(cancel)=pending.get(&u32::try_from(id)?) {tokio_util::sync::CancellationToken::cancel(cancel);}
                     continue;
                 }
-                let call:Call=serde_json::from_value(msg)?;
-                let id=call.id;
-                ensure!(id>last && pending.len()<8,"too many requests");
+                if msg.get("updates")==Some(&Value::Bool(true)){
+                    events=true;
+                    continue;
+                }
+                let id=u32::try_from(msg["id"].as_u64().context("missing id")?)?;
+                ensure!(id>last,"invalid order");
                 last=id;
-                let req=call.request(&user,&app.cfg.origin)?;
+                let manage=msg.get("manage");
+                if pending.len()>=if manage.is_some(){8}else{7}{
+                    tx.try_send(json!({"id":id,"status":429,"end":true}))?;
+                    continue;
+                }
+                if let Some(data)=manage{
+                    let Some(owner)=owner.clone() else{
+                        tx.try_send(json!({"id":id,"status":403,"end":true}))?;
+                        continue;
+                    };
+                    let Ok(cmd)=serde_json::from_value::<management::Command>(data.clone()) else{
+                        tx.try_send(json!({"id":id,"status":400,"end":true}))?;
+                        continue;
+                    };
+                    let cancel=tokio_util::sync::CancellationToken::new();
+                    pending.insert(id,cancel.clone());
+                    let (tx,app)=(tx.clone(),app.clone());
+                    tasks.spawn(async move{
+                        tokio::select!{
+                            biased;
+                            _=cancel.cancelled()=>(),
+                            result=management::execute(&app,&owner,&challenge,cmd)=>{
+                                let response=match result{
+                                    Ok(value)=>json!({"id":id,"status":200,"result":value,"end":true}),
+                                    Err(_)=>json!({"id":id,"status":403,"end":true})
+                                };
+                                tx.send(response).await?;
+                            }
+                        }
+                        Ok::<_,anyhow::Error>(id)
+                    });
+                    continue;
+                }
+                let call:Call=serde_json::from_value(msg)?;
+                debug_assert_eq!(id,call.id);
+                let access = owner.as_ref().zip(call.management.as_ref())
+                    .and_then(|(owner,proof)| proof.verify(&challenge).ok().map(|key| (owner.clone(),key)));
+                let mut req=call.request(&user,&app.cfg.origin)?;
+                if let Some(access) = access {
+                    req.extensions_mut().insert(access);
+                }
                 let cancel=tokio_util::sync::CancellationToken::new();
                 pending.insert(id,cancel.clone());
                 let (tx,router)=(tx.clone(),router.clone());
@@ -473,6 +582,7 @@ mod tests {
             body: body.map(|s| STANDARD.encode(s)),
             revision: None,
             destination: None,
+            management: None,
         }
     }
 

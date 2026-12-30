@@ -239,7 +239,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                   </Show>
                   <Show when={address().includes("api.openai.com")}>
                     {" "}
-                    API usage is billed separately. Link an eligible ChatGPT plan in local gateway setup.
+                    API usage is billed separately from personal ChatGPT plans.
                   </Show>
                 </p>
                 <label class="block">
@@ -319,7 +319,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                   <legend class="pr-2 font-medium">Available on</legend>
                   <For
                     each={c.workers().map((w) => w.worker)}
-                    fallback={<p>Enable a local worker in gateway setup or pair a worker first.</p>}
+                    fallback={<p>Choose a project folder on the Overview tab first.</p>}
                   >
                     {(worker) => (
                       <label class="flex items-center gap-2">

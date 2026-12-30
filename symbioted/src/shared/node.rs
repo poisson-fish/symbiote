@@ -136,7 +136,11 @@ pub(super) fn outside(workspace: &Path, path: &Path) -> Result<()> {
 // Reuse the normal authenticated worker protocol, leases and journal. No
 // listening socket, relay registration or expiring invitation is needed.
 #[cfg(feature = "gateway")]
-pub(super) async fn local(gateway: &Path, hub: &hub::Hub) -> Result<()> {
+pub(super) async fn local(
+    gateway: &Path,
+    hub: &hub::Hub,
+    enabled: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
     let dir = private_dir(&gateway.join("local-worker"))?;
     let _guard = lock(&dir)?;
     let data = read(&dir.join("worker.json"))?;
@@ -157,12 +161,19 @@ pub(super) async fn local(gateway: &Path, hub: &hub::Hub) -> Result<()> {
             join(node.clone(), ws, Cadence::default(), &mut retry).await
         };
         // Let both ends close so the hub removes its peer before any retry.
-        let (host, worker) = tokio::join!(hub.accept(gateway, a, true, false), client);
+        let worker = async {
+            tokio::select! {
+                _=enabled.changed()=>None,
+                result=client=>Some(result)
+            }
+        };
+        let (host, worker) = tokio::join!(hub.accept(gateway, a, true, false), worker);
+        let Some(worker) = worker else { return Ok(()) };
         if host.is_err() || worker.is_err() {
             eprintln!("Local worker disconnected. Verify folder identity and pairing. Retrying.");
         }
         ensure!(node.current(), "local worker policy changed");
-        sleep(retry.next()).await;
+        tokio::select! {_=enabled.changed()=>return Ok(()),_=sleep(retry.next())=>()}
     }
 }
 

@@ -41,6 +41,7 @@ use tokio_rustls::{TlsAcceptor, rustls::ServerConfig};
 pub(super) struct App {
     pub(super) host_pin: String,
     uploads: Arc<Semaphore>,
+    pub manager: management::Manager,
     pub dir: PathBuf,
     pub cfg: Config,
     pub terminals: super::terminal::Sessions,
@@ -229,6 +230,7 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
     let db = state::init(&dir)?;
     state::check_peer_keys(&db, &identity)?;
     let app = Arc::new(App {
+        manager: management::Manager::new(&db, cfg.local_worker)?,
         host_pin: digest(identity),
         uploads: Arc::new(Semaphore::new(4)),
         dir,
@@ -289,12 +291,25 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
         .with_state(app.clone());
     let slots = Arc::new(Semaphore::new(64));
     let local = async {
-        if app.cfg.local_worker {
-            #[cfg(feature = "remote-worker")]
-            if let Err(e) = node::local(&app.dir, &app.hub).await {
-                eprintln!("Local worker unavailable: {e}");
+        #[cfg(feature = "remote-worker")]
+        {
+            let mut start = app.manager.worker.subscribe();
+            loop {
+                let enabled = *start.borrow_and_update();
+                if enabled {
+                    if let Err(e) = node::local(&app.dir, &app.hub, &mut start).await {
+                        eprintln!("Local worker unavailable: {e}");
+                    } else {
+                        continue;
+                    }
+                }
+                if start.changed().await.is_err() {
+                    break;
+                }
             }
-            #[cfg(not(feature = "remote-worker"))]
+        }
+        #[cfg(not(feature = "remote-worker"))]
+        if app.cfg.local_worker {
             eprintln!("Local worker requires the full gateway build");
         }
         std::future::pending::<()>().await
@@ -369,10 +384,10 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
         };
         while let Some(socket) = incoming.recv().await {
             match socket {
-                relay::Incoming::Browser(io, principal) if network == Network::Nexus => {
+                relay::Incoming::Browser(io, principal, owner) if network == Network::Nexus => {
                     let (app, router) = (app.clone(), router.clone());
                     tokio::spawn(async move {
-                        let _ = super::hosted::serve(io, app, router, principal).await;
+                        let _ = super::hosted::serve(io, app, router, principal, owner).await;
                     });
                 }
                 relay::Incoming::Browser(..) => (),
@@ -679,6 +694,7 @@ async fn command(
 
 async fn discover(
     State(app): State<Arc<App>>,
+    access: Option<axum::Extension<(management::Owner, String)>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     let (db, c) = app.client(&headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
@@ -686,7 +702,19 @@ async fn discover(
     let db = db
         .unchecked_transaction()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    discovery(&app, &db, &c)
+    let mut result = discovery(&app, &db, &c)?;
+    if app.manager.desktop
+        && !access.is_some_and(|axum::Extension((owner, key))| {
+            owner.client == c.id && owner.allowed(&db, &key)
+        })
+    {
+        result
+            .0
+            .as_object_mut()
+            .unwrap()
+            .remove("provider_settings");
+    }
+    Ok(result)
 }
 
 pub(super) fn discovery(app: &App, db: &Connection, c: &Client) -> Result<Json<Value>, StatusCode> {

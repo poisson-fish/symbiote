@@ -94,18 +94,22 @@ impl Stream {
     }
 
     pub async fn open(sender: Sender, pin: &str) -> Result<Self> {
-        Self::open_as(sender, pin, None).await
+        Self::open_as(sender, pin, None, None).await
     }
 
     pub(super) async fn open_as(
         sender: Sender,
         pin: &str,
         principal: Option<&str>,
+        owner_until: Option<i64>,
     ) -> Result<Self> {
         let mut request = Request::post("https://device.symbiote.invalid/link").header(PIN, pin);
         if let Some(value) = principal {
             ensure!(pin == BROWSER, "unexpected browser principal");
             request = request.header("symbiote-account", value);
+            if let Some(until) = owner_until {
+                request = request.header("symbiote-owner-until", until);
+            }
         }
         let request = request.body(())?;
         let (reply, send) = sender.ready().await?.send_request(request, false)?;

@@ -121,3 +121,14 @@ CREATE TABLE IF NOT EXISTS browser_profiles (
     id TEXT PRIMARY KEY, uid TEXT NOT NULL, segment TEXT NOT NULL, config TEXT NOT NULL,
     key_id TEXT UNIQUE, version TEXT NOT NULL, binding TEXT UNIQUE NOT NULL
 );
+
+-- Keys authorize only management. Deleting the account link also revokes all
+-- of its approved browsers. Neither recovery nor re-enrollment restores them.
+CREATE TABLE IF NOT EXISTS management_keys (
+    client TEXT NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    fingerprint TEXT PRIMARY KEY, approved INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS managed_members (
+    uid TEXT PRIMARY KEY REFERENCES accounts(uid) ON DELETE CASCADE,
+    account TEXT UNIQUE NOT NULL
+);
