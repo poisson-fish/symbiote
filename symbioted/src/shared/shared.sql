@@ -12,23 +12,44 @@ CREATE TABLE IF NOT EXISTS grants (
 );
 CREATE TABLE IF NOT EXISTS workers (
     name TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, cert BLOB NOT NULL,
-    invite TEXT, expires INTEGER, workspace TEXT,
-    -- Preserve the root through key rotation. A later re-enrollment of
-    -- the same name and filesystem must never restore the old history.
+    invite TEXT, expires INTEGER,
     binding TEXT UNIQUE NOT NULL DEFAULT (lower(hex(randomblob(16))))
 );
+-- An enrollment authenticates a connection. Each advertised folder has its
+-- own immutable binding for sessions and a separate grant namespace.
+CREATE TABLE IF NOT EXISTS workspaces (
+    name TEXT PRIMARY KEY, machine TEXT NOT NULL REFERENCES workers(name) ON DELETE CASCADE,
+    binding TEXT UNIQUE NOT NULL DEFAULT (lower(hex(randomblob(16)))),
+    root TEXT NOT NULL, label TEXT NOT NULL, directory TEXT UNIQUE,
+    enabled INTEGER NOT NULL DEFAULT 1, UNIQUE(machine,root)
+);
+CREATE TRIGGER IF NOT EXISTS retire_workspace AFTER DELETE ON workspaces
+BEGIN
+    DELETE FROM grants WHERE worker=OLD.name;
+END;
+CREATE VIEW IF NOT EXISTS available_workspaces AS
+    SELECT w.* FROM workspaces w JOIN workers m ON w.machine=m.name WHERE m.invite IS NULL;
 -- An independent identity namespace. Worker permissions never join these rows.
 CREATE TABLE IF NOT EXISTS providers (
     name TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, cert BLOB NOT NULL,
     invite TEXT, expires INTEGER,
     binding TEXT UNIQUE NOT NULL DEFAULT (lower(hex(randomblob(16))))
 );
+CREATE TABLE IF NOT EXISTS machine_providers (
+    machine TEXT PRIMARY KEY REFERENCES workers(name) ON DELETE CASCADE,
+    provider TEXT UNIQUE NOT NULL REFERENCES providers(name) ON DELETE CASCADE
+);
+CREATE TRIGGER IF NOT EXISTS unlink_publisher AFTER DELETE ON machine_providers
+BEGIN
+    DELETE FROM providers WHERE name=OLD.provider;
+    DELETE FROM grants WHERE substr(permission,1,length(OLD.provider)+7)='model-'||OLD.provider||'/';
+END;
 CREATE TABLE IF NOT EXISTS provider_grants (
     provider TEXT NOT NULL REFERENCES providers(name) ON DELETE CASCADE,
     uid TEXT NOT NULL REFERENCES accounts(uid) ON DELETE CASCADE,
     PRIMARY KEY(provider,uid)
 );
--- Each worker exports one fixed root. The source of every event, extracted
+-- Each workspace exports one fixed root. The source of every event, extracted
 -- checkpoint and output is the immutable scope joined via session.
 CREATE TABLE IF NOT EXISTS scopes (
     session TEXT PRIMARY KEY REFERENCES sessions(id), owner TEXT NOT NULL,
@@ -81,15 +102,15 @@ CREATE TABLE IF NOT EXISTS prompt_reviews (
 CREATE INDEX IF NOT EXISTS prompt_inbox ON prompt_reviews(scope,decision);
 
 -- Personal organization never changes a session's immutable target or grants.
-CREATE TABLE IF NOT EXISTS chat_workspaces (
+CREATE TABLE IF NOT EXISTS collections (
     id TEXT PRIMARY KEY, actor TEXT NOT NULL REFERENCES accounts(name), segment TEXT NOT NULL,
-    worker TEXT NOT NULL REFERENCES workers(name) ON DELETE CASCADE, root TEXT NOT NULL, label TEXT NOT NULL,
-    UNIQUE(actor,segment,label)
+    worker TEXT NOT NULL REFERENCES workspaces(name) ON DELETE CASCADE, root TEXT NOT NULL, label TEXT NOT NULL,
+    UNIQUE(actor,segment,worker,label)
 );
 CREATE TABLE IF NOT EXISTS chat_views (
     session TEXT NOT NULL REFERENCES scopes(session) ON DELETE CASCADE,
     actor TEXT NOT NULL REFERENCES accounts(name), title TEXT,
-    workspace TEXT REFERENCES chat_workspaces(id) ON DELETE SET NULL,
+    collection TEXT REFERENCES collections(id) ON DELETE SET NULL,
     pinned INTEGER NOT NULL DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY(session,actor)
 );

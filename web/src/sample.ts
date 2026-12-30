@@ -1,11 +1,7 @@
 // A separate in-memory session library per demo gateway.
 import type { Account, Connect, Discovery, Library, Line, Model } from "./model"
 
-export function sample(
-  origin = "https://gateway.local",
-  names = ["dev-mac", "build-linux", "studio-pc"],
-  exampleSessions = true,
-) {
+export function sample(origin = "https://gateway.local", exampleSessions = true) {
   const account: Account = { actor: "Alex Morgan", segments: ["engineering"], csrf: "" }
   const models: Model[] = [
     {
@@ -45,8 +41,16 @@ export function sample(
   const data: Discovery = {
     agent_host: { origin, id: "preview" },
     providers: models.map((m) => ({ provider: m.provider, choices: { [m.selector]: m.selector } })),
-    workers: names.map((worker, i) => ({
+    workers: [
+      { worker: "symbiote", label: "Symbiote", machine: "dev-mac" },
+      { worker: "build-tools", label: "Build tools", machine: "build-worker" },
+      { worker: "website", label: "Website", machine: "studio-pc" },
+      { worker: "nexus", label: "Nexus", machine: "dev-mac" },
+    ].map(({ worker, label, machine }, i) => ({
+      workspace_id: worker,
       worker,
+      label,
+      machine,
       models,
       online: i !== 2,
       sections: ["system", "tasks"],
@@ -54,7 +58,7 @@ export function sample(
       tools: ["search", "read", "patch", "test"],
     })),
   }
-  const workspaces = ["Inventory", "Data pipeline", "Playground"].map((label, i) => ({
+  const collections = ["Inventory", "Data pipeline", "Playground"].map((label, i) => ({
     label,
     id: String(i + 1),
     worker: data.workers[i % 2].worker,
@@ -69,12 +73,12 @@ export function sample(
     "Update the README",
   ]
   const library: Library = {
-    workspaces,
+    collections,
     sessions: titles.map((title, i) => ({
       session: "sample-" + i,
       title,
-      workspace: workspaces[i % 3].id,
-      worker: workspaces[i % 3].worker,
+      collection: collections[i % 3].id,
+      worker: collections[i % 3].worker,
       profile: models[i % 3].selector,
       active: false,
       writable: true,
@@ -85,7 +89,7 @@ export function sample(
   const replies = [
     [
       "Can you check why the session list is slow and suggest a fix?",
-      "The bottleneck is the sort in `listSessions()`. SQLite scans every session in the workspace.\n\n**Add a composite index** to read the newest sessions in order and stop after 50 rows.\n\n```sql\nCREATE INDEX idx_sessions_workspace_updated\nON sessions (workspace_id, updated_at DESC);\n\nSELECT id, title, updated_at\nFROM sessions\nWHERE workspace_id = ?\nORDER BY updated_at DESC\nLIMIT 50;\n```\n\nRun `EXPLAIN QUERY PLAN` again to verify that SQLite uses the index without a temporary sort.",
+      "The bottleneck is the sort in `listSessions()`. SQLite scans every session in the collection.\n\n**Add a composite index** to read the newest sessions in order and stop after 50 rows.\n\n```sql\nCREATE INDEX idx_sessions_workspace_updated\nON sessions (workspace_id, updated_at DESC);\n\nSELECT id, title, updated_at\nFROM sessions\nWHERE workspace_id = ?\nORDER BY updated_at DESC\nLIMIT 50;\n```\n\nRun `EXPLAIN QUERY PLAN` again to verify that SQLite uses the index without a temporary sort.",
     ],
     [
       "What should we check during a passkey review?",
@@ -145,7 +149,7 @@ export function sample(
   }
   if (!exampleSessions) {
     library.sessions = []
-    workspaces.length = 0
+    collections.length = 0
     history.clear()
   }
   const listeners = new Set<() => void>()
@@ -172,17 +176,17 @@ export function sample(
     async change(change) {
       if (change.op === "create") {
         const id = crypto.randomUUID()
-        workspaces.push({ ...change, id })
+        collections.push({ ...change, id })
         return { id }
       }
-      if (change.op === "rename") workspaces.find((w) => w.id === change.id)!.label = change.label
+      if (change.op === "rename") collections.find((w) => w.id === change.id)!.label = change.label
       if (change.op === "remove") {
-        workspaces.splice(
-          workspaces.findIndex((w) => w.id === change.id),
+        collections.splice(
+          collections.findIndex((w) => w.id === change.id),
           1,
         )
         library.sessions.forEach((s) => {
-          if (s.workspace === change.id) delete s.workspace
+          if (s.collection === change.id) delete s.collection
         })
       }
       if (change.op === "edit")

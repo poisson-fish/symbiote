@@ -2,7 +2,7 @@ use super::*;
 use rusqlite::{OptionalExtension, params};
 
 fn config(dir: &Path) -> Result<Value> {
-    Ok(serde_json::from_slice(&read(&dir.join("gateway.json"))?)?)
+    state::config_value(dir)
 }
 
 pub(super) fn info(dir: &Path) -> Result<Value> {
@@ -29,13 +29,12 @@ pub(super) fn info(dir: &Path) -> Result<Value> {
             .collect::<rusqlite::Result<_>>()?)
     };
     let accounts = names("SELECT name FROM accounts ORDER BY owner DESC,name")?;
-    let workers = names("SELECT name FROM workers ORDER BY name")?;
-    let local = dir.join("local-worker/worker.json");
-    let policy: Value = if local.try_exists()? {
-        serde_json::from_slice(&read(&local)?)?
-    } else {
-        Value::Null
-    };
+    let targets = db.prepare(
+        "SELECT name,label,CASE WHEN directory IS NULL THEN machine END FROM workspaces
+        UNION SELECT name,name,name FROM workers WHERE invite IS NOT NULL ORDER BY 2,1")?
+        .query_map([],|r|Ok(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"machine":r.get::<_,Option<String>>(2)?})))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let local = workspaces::local_policies(dir, &db)?;
     let mut commands = Vec::new();
     let mut q = db.prepare(
         "SELECT actor,segment,worker,permission FROM grants WHERE instr(permission,':')>0",
@@ -53,8 +52,8 @@ pub(super) fn info(dir: &Path) -> Result<Value> {
         .collect::<rusqlite::Result<std::collections::HashMap<_,_>>>()?;
     let pending = names("SELECT name FROM accounts WHERE owner AND passkey IS NULL")?;
     Ok(
-        json!({"combined":cfg!(feature="remote-worker"), "local":policy, "enabled":cfg["local_worker"],
-            "chatgpt":chatgpt::info(dir), "presets":browser_profiles::presets(), "browser_providers":cfg["browser_providers"], "access":access,"network":cfg["network"],"origin":cfg["origin"],"profiles":cfg["profiles"],"accounts":accounts,"workers":workers,"pending":pending,"commands":commands}),
+        json!({"combined":cfg!(feature="remote-worker"), "workspaces":local,
+            "chatgpt":chatgpt::info(dir), "presets":browser_profiles::presets(), "browser_providers":cfg["browser_providers"], "access":access,"network":cfg["network"],"origin":cfg["origin"],"profiles":cfg["profiles"],"accounts":accounts,"targets":targets,"pending":pending,"commands":commands}),
     )
 }
 
@@ -126,87 +125,24 @@ pub(in crate::shared) fn initialize(dir: &Path, input: &Value) -> Result<Value> 
 }
 
 #[cfg(feature = "remote-worker")]
-fn local_worker(dir: &Path, input: &Value) -> Result<Value> {
-    let _guard = lock(dir).context("Stop the gateway before changing the local worker")?;
-    configure_local(dir, input)
-}
-
-#[cfg(feature = "remote-worker")]
-pub(in crate::shared) fn configure_local(dir: &Path, input: &Value) -> Result<Value> {
-    let mut cfg = config(dir)?;
-    if input["enabled"] == false {
-        cfg["local_worker"] = json!(false);
-        replace(dir, "gateway.json", &cfg)?;
-        return Ok(json!({}));
-    }
-    let local = private_dir(&dir.join("local-worker"))?;
-    let _worker = lock(&local)?;
+fn local_workspace(dir: &Path, input: &Value) -> Result<Value> {
+    let _guard = lock(dir)?;
+    let mut db = state::init(dir)?;
     let worker = field(input, "worker")?;
     name(worker)?;
-    ensure!(!worker.starts_with("phone-"), "Reserved worker name");
-    let workspace = field(input, "workspace")?;
-    let path = local.join("worker.json");
-    if path.try_exists()? {
-        let prior: Value = serde_json::from_slice(&read(&path)?)?;
+    if let Some(enabled) = input["enabled"].as_bool() {
         ensure!(
-            prior["worker"] == worker && prior["workspace"] == workspace,
-            "Use a separately paired worker for a different folder or name"
+            db.execute(
+                "UPDATE workspaces SET enabled=? WHERE name=? AND directory IS NOT NULL",
+                params![enabled, worker]
+            )? == 1,
+            "Unknown workspace"
         );
+        return Ok(json!({}));
     }
-    let policy = json!({
-        "worker": worker, "workspace": workspace, "network": cfg.get("network").cloned().unwrap_or(json!(Network::Tailscale)),
-        "gateway": format!("{}:{}",cfg["ip"].as_str().context("missing gateway IP")?, cfg["workers_port"]),
-        "fingerprint":digest(cert(&dir.join("identity.pem"))?),
-        "execution": if input["sandbox"] == true { "sandbox" } else { "disabled" },
-        "approval":"ask"
-    });
-    let root = node::local_root(&local, &serde_json::to_vec_pretty(&policy)?)?;
-    let mut db = state::init(dir)?;
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if !local.join("identity.pem").try_exists()? {
-        identity(&local, worker)?;
-    }
-    if !local.join("gateway.pem").try_exists()? {
-        create(
-            &local.join("gateway.pem"),
-            &read(&dir.join("identity.pem"))?,
-        )?;
-    }
-    uplink::client(&local, field(&policy, "fingerprint")?)?;
-    let der = cert(&local.join("identity.pem"))?;
-    let pin = digest(&der);
-    let existing: Option<(String, Option<String>)> = tx
-        .query_row(
-            "SELECT fingerprint, workspace FROM workers WHERE name=?",
-            [worker],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if let Some((old, binding)) = existing {
-        ensure!(
-            old == pin && binding.as_ref() == Some(&root),
-            "Worker name is taken or folder identity changed"
-        );
-    } else {
-        let der = state::checked_identity(&tx, dir, der, &pin, false)?;
-        tx.execute(
-            "INSERT INTO workers(name,fingerprint,cert,workspace) VALUES(?,?,?,?)",
-            params![worker, pin, der.as_ref(), root],
-        )?;
-        let owner: String =
-            tx.query_row("SELECT name FROM accounts WHERE owner", [], |r| r.get(0))?;
-        for right in ["member", "discover", "read", "history", "model-mock"] {
-            tx.execute(
-                "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,?)",
-                params![owner, worker, right],
-            )?;
-        }
-    }
-    replace(&local, "worker.json", &policy)?;
-    tx.commit()?;
-    cfg["local_worker"] = json!(true);
-    replace(dir, "gateway.json", &cfg)?;
-    Ok(json!({}))
+    let folder = Path::new(field(input, "workspace")?);
+    let id = workspaces::attach(dir, &mut db, folder, Some(worker), input["sandbox"] == true)?;
+    Ok(json!({"id":id}))
 }
 
 fn add_profile(dir: &Path, input: &Value) -> Result<Value> {
@@ -236,8 +172,7 @@ fn add_profile(dir: &Path, input: &Value) -> Result<Value> {
         .context("Invalid daily limit")?;
     profiles[id] = input["profile"].clone();
     #[cfg(feature = "remote-worker")]
-    if dir.join("local-worker/worker.json").try_exists()? {
-        let policy: Value = serde_json::from_slice(&read(&dir.join("local-worker/worker.json"))?)?;
+    for policy in workspaces::local_policies(dir, &state::init(dir)?)? {
         let path = Path::new(field(&policy, "workspace")?).canonicalize()?;
         for key in ["secret_file", "ca_file"] {
             if let Some(file) = profiles[id][key].as_str() {
@@ -302,7 +237,7 @@ pub(super) fn allow_link(dir: &Path, role: &str, link: &str, pin: &str) -> Resul
     result
 }
 
-fn approve(dir: &Path, input: &Value, preview: bool) -> Result<Value> {
+pub(in crate::shared) fn approve(dir: &Path, input: &Value, preview: bool) -> Result<Value> {
     if field(input, "code")?.trim().starts_with("sym1-client-") {
         return client::approve(dir, input, preview);
     }
@@ -319,7 +254,7 @@ fn approve(dir: &Path, input: &Value, preview: bool) -> Result<Value> {
         return Ok(json!({"worker":worker,"check":check}));
     }
     ensure!(input["check"] == check, "Verify the request on the worker");
-    let cfg: state::Config = serde_json::from_value(config(dir)?)?;
+    let cfg = state::config(dir)?;
     let mut db = state::init(dir)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let invite = state::token();
@@ -331,9 +266,16 @@ fn approve(dir: &Path, input: &Value, preview: bool) -> Result<Value> {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    if let Some((old, pending)) = prior {
+    if request.add_publisher {
+        // The owner reviews the full new provider fingerprint on both machines.
+        // No new workspace, invitation or network route is granted here.
         ensure!(
-            pending && old == pin,
+            input["publish"] == true && prior.as_ref() == Some(&(pin.clone(), false)),
+            "Approve publishing for the original machine"
+        );
+    } else if let Some((old, pending)) = &prior {
+        ensure!(
+            *pending && old == &pin,
             "Already paired or name in use. Choose another worker name"
         );
         tx.execute(
@@ -347,6 +289,40 @@ fn approve(dir: &Path, input: &Value, preview: bool) -> Result<Value> {
             params![worker, pin, der.as_ref(), digest(&invite), expires as i64],
         )?;
     }
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE name='desktop-owner')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? && prior.is_none()
+    {
+        workspaces::grant_owner(&tx, worker)?;
+    }
+    let provider_account = if input["publish"] == true {
+        let der = CertificateDer::from(URL.decode(request.provider)?);
+        let pin = digest(&der);
+        ensure!(pin != link_pin, "Provider key must be separate");
+        let current=tx.query_row("SELECT fingerprint FROM machine_providers m JOIN providers p ON p.name=m.provider WHERE m.machine=?",[worker],|r|r.get::<_,String>(0)).optional()?;
+        if let Some(current) = current {
+            ensure!(current == pin, "Provider identity changed");
+        } else {
+            let der = state::checked_identity(&tx, dir, der, &pin, true)?;
+            tx.execute(
+                "INSERT INTO providers(name,fingerprint,cert) VALUES(?,?,?)",
+                params![worker, pin, der.as_ref()],
+            )?;
+            tx.execute("INSERT INTO machine_providers VALUES(?1,?1)", [worker])?;
+        }
+        let account: String =
+            tx.query_row("SELECT uid FROM accounts WHERE owner", [], |r| r.get(0))?;
+        tx.execute(
+            "INSERT OR IGNORE INTO provider_grants VALUES(?,?)",
+            params![worker, account],
+        )?;
+        Some(account.parse()?)
+    } else {
+        tx.execute("DELETE FROM machine_providers WHERE machine=?", [worker])?;
+        None
+    };
     cfg.network.validate(cfg.ip)?;
     let mut nexus_agent = None;
     let mut route = None;
@@ -360,12 +336,13 @@ fn approve(dir: &Path, input: &Value, preview: bool) -> Result<Value> {
         );
         route = Some(self::route(dir)?);
     }
-    if nexus_agent.is_some() || route.is_some() {
+    if !request.add_publisher && (nexus_agent.is_some() || route.is_some()) {
         allow_link(dir, "peer", &link, &link_pin)?;
     }
     let value = encode(
         "approval",
         &Approval {
+            provider_account,
             network: cfg.network,
             nexus_agent,
             request: check,
@@ -386,7 +363,7 @@ fn access(dir: &Path, input: &Value) -> Result<Value> {
     let actor = field(input, "actor")?;
     let segment = field(input, "segment")?;
     name(model)?;
-    let cfg: state::Config = serde_json::from_value(config(dir)?)?;
+    let cfg = state::config(dir)?;
     let profile = cfg
         .profiles
         .get(model)
@@ -395,7 +372,11 @@ fn access(dir: &Path, input: &Value) -> Result<Value> {
         profile.owner.as_deref().is_none_or(|o| o == actor),
         "Choose a profile belonging to this account"
     );
-    state::init(dir)?.query_row("SELECT 1 FROM workers WHERE name=?", [worker], |_| Ok(()))?;
+    state::init(dir)?.query_row(
+        "SELECT 1 FROM workspaces WHERE name=?1 UNION SELECT 1 FROM workers WHERE name=?1 AND invite IS NOT NULL",
+        [worker],
+        |_| Ok(()),
+    )?;
     let mut rights = format!("member,discover,read,history,model-{model}");
     if let Some(execution) = input.get("execution") {
         if execution == "disabled" {
@@ -446,7 +427,7 @@ pub(super) fn command(dir: &Path, op: &str, input: &Value) -> Result<Value> {
         ),
         "browser" => super::super::hosted::invite(dir, field(input, "actor")?),
         #[cfg(feature = "remote-worker")]
-        "local_worker" => local_worker(dir, input),
+        "local_workspace" => local_workspace(dir, input),
         "browser_providers" => {
             let _guard =
                 lock(dir).context("Stop the gateway before changing provider management")?;
@@ -484,7 +465,7 @@ pub(super) fn command(dir: &Path, op: &str, input: &Value) -> Result<Value> {
         "approve" | "preview" => approve(dir, input, op == "preview"),
         "grant" => access(dir, input),
         "relay" => {
-            let cfg: state::Config = serde_json::from_value(config(dir)?)?;
+            let cfg = state::config(dir)?;
             ensure!(
                 cfg.network == Network::Tailscale,
                 "This network mode manages its own route"

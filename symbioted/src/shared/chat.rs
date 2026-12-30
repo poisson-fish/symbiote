@@ -34,15 +34,8 @@ pub(super) enum Change {
         title: Option<String>,
         pinned: bool,
         archived: bool,
-        workspace: Option<String>,
+        collection: Option<String>,
     },
-}
-
-fn label(s: &str) -> Result<&str> {
-    let s = s.trim();
-    ensure!((1..=80).contains(&s.chars().count()) && !s.chars().any(|c| c.is_control()
-        || matches!(c, '\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')), "invalid name");
-    Ok(s)
 }
 
 fn update(db: &Connection, c: &Client, change: Change) -> Result<Value> {
@@ -59,16 +52,16 @@ fn update(db: &Connection, c: &Client, change: Change) -> Result<Value> {
                 "denied"
             );
             let id = Uuid::new_v4().to_string();
-            ensure!(db.execute("INSERT INTO chat_workspaces SELECT ?1,?2,?3,name,binding,?4 FROM workers
-                WHERE name=?5 AND invite IS NULL AND (SELECT count(*) FROM chat_workspaces WHERE actor=?2 AND segment=?3)<64",
-                params![id,c.actor,c.segment,label(&title)?,worker])? == 1, "unavailable");
+            ensure!(db.execute("INSERT INTO collections SELECT ?1,?2,?3,name,binding,?4 FROM available_workspaces
+                WHERE name=?5 AND (SELECT count(*) FROM collections WHERE actor=?2 AND segment=?3)<64",
+                params![id,c.actor,c.segment,display_label(&title)?,worker])? == 1, "unavailable");
             return Ok(json!({"id":id}));
         }
         Change::Rename { id, label: title } => {
             ensure!(
                 db.execute(
-                    "UPDATE chat_workspaces SET label=? WHERE id=? AND actor=? AND segment=?",
-                    params![label(&title)?, id, c.actor, c.segment]
+                    "UPDATE collections SET label=? WHERE id=? AND actor=? AND segment=?",
+                    params![display_label(&title)?, id, c.actor, c.segment]
                 )? == 1,
                 "unavailable"
             );
@@ -76,7 +69,7 @@ fn update(db: &Connection, c: &Client, change: Change) -> Result<Value> {
         Change::Remove { id } => {
             ensure!(
                 db.execute(
-                    "DELETE FROM chat_workspaces WHERE id=? AND actor=? AND segment=?",
+                    "DELETE FROM collections WHERE id=? AND actor=? AND segment=?",
                     params![id, c.actor, c.segment]
                 )? == 1,
                 "unavailable"
@@ -87,15 +80,15 @@ fn update(db: &Connection, c: &Client, change: Change) -> Result<Value> {
             title,
             pinned,
             archived,
-            workspace,
+            collection,
         } => {
             let scope = Scope::load(db, c, session, false)?;
-            if let Some(id) = &workspace {
-                db.query_row("SELECT 1 FROM chat_workspaces WHERE id=? AND actor=? AND segment=? AND worker=? AND root=?",
+            if let Some(id) = &collection {
+                db.query_row("SELECT 1 FROM collections WHERE id=? AND actor=? AND segment=? AND worker=? AND root=?",
                     params![id,c.actor,c.segment,scope.worker,scope.root], |_|Ok(()))?;
             }
-            db.execute("INSERT OR REPLACE INTO chat_views(session,actor,title,pinned,archived,workspace) VALUES(?,?,?,?,?,?)",
-                params![session.to_string(),c.actor,title.as_deref().map(label).transpose()?,pinned,archived,workspace])?;
+            db.execute("INSERT OR REPLACE INTO chat_views(session,actor,title,pinned,archived,collection) VALUES(?,?,?,?,?,?)",
+                params![session.to_string(),c.actor,title.as_deref().map(display_label).transpose()?,pinned,archived,collection])?;
         }
     }
     Ok(json!({}))
@@ -116,8 +109,8 @@ pub(super) async fn change(
 }
 
 pub(super) fn list(db: &Connection, c: &Client) -> Result<Vec<Value>> {
-    let mut q = db.prepare("SELECT w.id,w.worker,w.label FROM chat_workspaces w JOIN workers p ON p.name=w.worker AND p.binding=w.root
-        WHERE w.actor=? AND w.segment=? AND p.invite IS NULL ORDER BY w.label COLLATE NOCASE")?;
+    let mut q = db.prepare("SELECT w.id,w.worker,w.label FROM collections w JOIN available_workspaces p ON p.name=w.worker AND p.binding=w.root
+        WHERE w.actor=? AND w.segment=? ORDER BY w.label COLLATE NOCASE")?;
     let mut rows = q.query(params![c.actor, c.segment])?;
     let mut items = vec![];
     while let Some(row) = rows.next()? {

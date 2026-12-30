@@ -286,6 +286,14 @@ impl Session<'_> {
             return Ok(url);
         }
         let link = self.dir.join("link");
+        if op == "directories" {
+            #[cfg(feature = "gateway")]
+            ensure!(
+                !matches!(self.role, Role::Client),
+                "Not a folder-sharing machine"
+            );
+            return directories(self.dir, input);
+        }
         if op == "start" {
             let _guard = lock(self.dir)?;
             let file = match self.role {
@@ -349,6 +357,58 @@ impl Session<'_> {
     }
 }
 
+// Only a local, authenticated setup session can enumerate folders.
+// Resolve every request from the operator's configured root, including parent navigation.
+fn directories(state: &Path, input: &Value) -> Result<Value> {
+    let base = std::env::var_os("SYMBIOTE_PICKER_ROOT")
+        .map(PathBuf::from)
+        .or_else(std::env::home_dir)
+        .context("Enter an absolute folder path")?
+        .canonicalize()?;
+    let mut current = base.clone();
+    if let Some(relative) = input["folder"].as_str() {
+        for part in Path::new(relative).components() {
+            let std::path::Component::Normal(part) = part else {
+                bail!("Invalid directory")
+            };
+            ensure!(!part.to_string_lossy().starts_with('.'), "Hidden directory");
+            current.push(part);
+            ensure!(
+                fs::symlink_metadata(&current)?.is_dir(),
+                "Invalid directory"
+            );
+        }
+    }
+    let current = current.canonicalize()?;
+    ensure!(
+        current.starts_with(&base) && !current.starts_with(state),
+        "Private directory"
+    );
+    let mut children = Vec::new();
+    for item in fs::read_dir(&current)?.flatten() {
+        if let Ok(name) = item.file_name().into_string()
+            && !name.starts_with('.')
+            && !name.chars().any(char::is_control)
+            && item.file_type().is_ok_and(|t| t.is_dir())
+            && !item.path().starts_with(state)
+        {
+            children.push(name);
+        }
+    }
+    children.sort();
+    let relative = current.strip_prefix(&base)?;
+    let offset = input["offset"].as_u64().unwrap_or(0) as usize;
+    let entries = children
+        .iter()
+        .skip(offset)
+        .take(100)
+        .map(|name| json!({"name":name,"folder":relative.join(name)}))
+        .collect::<Vec<_>>();
+    Ok(
+        json!({"path":current,"parent":relative.parent(),"folder":relative,"entries":entries,"more":offset.saturating_add(entries.len())<children.len()}),
+    )
+}
+
 fn field<'a>(input: &'a Value, key: &str) -> Result<&'a str> {
     input[key]
         .as_str()
@@ -373,6 +433,8 @@ fn pem(encoded: &str) -> Result<String> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WorkerRequest {
+    add_publisher: bool,
+    provider: String,
     worker: String,
     certificate: String,
     link: String,
@@ -389,6 +451,7 @@ struct Route {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Approval {
+    provider_account: Option<Uuid>,
     #[serde(default)]
     network: Network,
     #[serde(skip_serializing_if = "Option::is_none")]

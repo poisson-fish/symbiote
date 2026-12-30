@@ -6,13 +6,15 @@ New managed installations use the Symbiote menu bar app on macOS 14 or later. St
 
 The desktop app stores its own state in `~/.symbiote-desktop`. It starts the gateway in outbound Nexus mode without a local web listener. Open at Login is optional in the menu bar. Restarting from the menu renews an incomplete ten-minute approval. The app leaves existing standalone installations alone. Never start another gateway against the same directory.
 
-The built-in worker is read only with commands off. Pause and disconnect to replace its folder. Symbiote retires private worker state and removes worker grants. Earlier sessions become unavailable. Project files stay in place. Model credentials stay on this Mac. Grant each replacement project access to providers separately.
+Use **Overview → Add folder** for each workspace on this Mac. Re-selecting a folder keeps its identity. Search, rename, pause or resume workspaces independently. Choose the workspace in **Access** before sharing it. New folders are read only with commands off. Pause before disconnecting a folder. Disconnection retires its identity and grants and makes prior sessions unavailable. Files and access to other folders stay in place. **Pause hosting** stops new turns while keeping authorized history and management available.
+
+Choose **Link another machine** to approve its pairing request. Check the fingerprints on both machines. Enable publishing for a machine that will supply models. The model credentials remain on that machine. Finish registration in Nexus and use **Model providers** to grant workspace access.
 
 For maintainers, `python3 scripts/package-desktop.py` produces a universal ad hoc ZIP under `target/desktop` for local testing. Check the local archive with `python3 scripts/check-desktop.py target/desktop/Symbiote-local.zip`. Pass `--identity` to the packager with a Developer ID Application identity for release builds. Notarize, staple and repackage before staging the archive on Nexus. The local test package is unsuitable for distribution.
 
 ## Standalone installations
 
-Shared mode is opt-in. Run a Linux, macOS or native Windows x64 gateway. The combined build can share one folder as a worker. Add separate workers for other projects or computers. See [Windows and WSL 2](windows-and-wsl.md) for the platform-specific setup and limitations. A session selects one segment, worker root and model destination. Reopening it keeps that selection. Use a fresh session for another workspace or segment. Start a turn in the terminal or the [browser chat](chat.md). Both use the same gateway session and worker authorization.
+Shared mode is opt-in. Run a Linux, macOS or native Windows x64 gateway. The combined build hosts chats, shares workspaces and configures models. One linked machine can supply multiple folders, models or both. See [Windows and WSL 2](windows-and-wsl.md) for the platform-specific setup and limitations. A session selects one segment, worker root and model destination. Reopening it keeps that selection. Use a fresh session for another workspace or segment. Start a turn in the terminal or the [browser chat](chat.md). Both use the same gateway session and worker authorization.
 
 For a disposable rehearsal with no account setup, see [Verify](#verify). The instructions below describe a persistent deployment. Use only machines and directories you are authorized to share.
 
@@ -20,7 +22,7 @@ For optional [web tools, attended desktop control and file transfers](operations
 
 ## Choose a connection
 
-Use matching builds for the gateway, workers and desktop chat clients. Browser chat on the Nexus site requires a gateway running alpha.4 or later. Existing [Tailscale installations](#prepare-the-private-network) can keep their settings. For Nexus relay, register each device with your team at [Symbiote Nexus](https://symbiote.nexus/).
+Use matching builds for the gateway, workers and desktop chat clients. The new catalog protocol requires matching source builds. Back up state before upgrading. On first start the host converts its existing folder bindings and chat collections in place. Existing [Tailscale installations](#prepare-the-private-network) can keep their settings. For Nexus relay, register each device with your team at [Symbiote Nexus](https://symbiote.nexus/).
 
 | Mode | Where to use it | What to provide |
 | --- | --- | --- |
@@ -38,21 +40,28 @@ Use matching builds on every computer. With a combined source build, substitute 
 1. **Start gateway setup.** Run `./symbioted shared setup-gateway ~/.symbiote-gateway` or, in PowerShell, `.\symbioted.exe shared setup-gateway "$HOME\.symbiote-gateway"`. Open the printed link once on that computer. Setup closes after 15 minutes. Enter the owner, choose a connection and select **Create gateway**. Keep the owner invitation for passkey registration. For Tailscale only, [prepare the private network](#prepare-the-private-network) and install the matching HTTPS files before creating the gateway.
 2. **For Nexus relay, select Register in Nexus.** Sign in as a team owner, or send that public enrollment link to one. Register the gateway first. Compare the fingerprint with setup and confirm metering. Return to local setup. Keep your setup link, private approvals and owner invitation off Nexus.
 3. **Choose a model.** Start with the offline `mock` or [configure a provider](#configure-a-model-provider). For a folder on the gateway itself, [enable the built-in worker](#use-the-gateway-as-a-worker) and skip to step 6. Steps 4 and 5 are for separate workers.
-4. **Prepare the worker.** Run `./symbiote-worker shared setup-worker ~/.symbiote-worker` or, in Windows PowerShell, `.\symbiote-worker.exe shared setup-worker "$HOME\.symbiote-worker"`. Open its own local link, name the worker and copy the request to **Pair a worker** on the gateway. Review it. Compare all SHA-256 groups directly with the other machine or over an independent trusted channel. Approve only an exact match.
-5. **Return the private approval.** Paste it on the worker. Enter the absolute project folder, leave optional tools off, and compare the approval check with the gateway. For Nexus relay, also select **Register in Nexus** on the worker and assign it to this gateway. Pair and start within ten minutes. For an expired invitation, use **Renew expired approval** and submit the request again. Each new approval invalidates the previous invitation.
+4. **Prepare the worker.** Run `./symbiote-worker shared setup-worker ~/.symbiote-worker` or, in Windows PowerShell, `.\symbiote-worker.exe shared setup-worker "$HOME\.symbiote-worker"`. Open its own local link, name the worker and copy the request to **Pair a machine** on the gateway. Review it. Compare all SHA-256 groups directly with the other machine or over an independent trusted channel. Enable model publishing here if needed. Approve only an exact match.
+5. **Return the private approval.** Paste it on the worker. Select a directory with **Browse folders** or enter an absolute path. Confirm the workspace name to show in chat. The picker suggests the folder name. Select **Offer models only** for a machine with no shared folder. Compare the approval check with the host. For Nexus relay, also select **Register in Nexus** on the worker and assign it to this gateway. Pair and start within ten minutes. For an expired invitation, use **Renew expired approval** and submit the request again. Each new approval invalidates the previous invitation.
 6. **Grant access and start.** On the gateway, select **Account access**, the account, segment, worker and profile. Leave agent commands off for read access, or [configure commands](#agent-commands). Select **Save account access**. Start the gateway and any separate workers. Keep their terminals running. For Nexus, follow [Chat in Nexus](#chat-in-nexus). For local chat, select **Open chat** or **Open local chat** on the gateway computer. Enter the owner name and invitation to register a passkey. Use **New owner invitation** if it expired. Start a new session with the chosen worker and model. Reload after the worker connects if it is missing.
 
-For later starts use `./symbioted shared serve ~/.symbiote-gateway`. For a separate worker also run `./symbiote-worker shared connect ~/.symbiote-worker` on its computer. Rerun setup to change worker permissions, refresh an unclaimed owner invitation or add another worker. A worker keeps a fixed root. For a second project repeat worker setup with a different name and fresh state directory. Access to edits, tests and inspection requires [additional grants](#give-each-client-a-scope).
+For later starts use `./symbioted shared serve ~/.symbiote-gateway`. For a separate worker also run `./symbiote-worker shared connect ~/.symbiote-worker` on its computer. Rerun setup to change worker permissions, refresh an unclaimed owner invitation or add another worker. Keep each state directory and all credentials outside the shared roots. Access to edits, tests and inspection requires [additional grants](#give-each-client-a-scope).
 
 ### Use the gateway as a worker
 
-Use the full alpha.6 package or newer. For source builds, include both `gateway` and `remote-worker` (the default).
+Build with the default features. In local setup, expand **Workspaces on this machine**. Choose a unique name and folder for each project, then **Add workspace**. Each folder gets a private identity, policy and journal without another invitation, listener or Nexus registration. The owner receives read access and the offline mock in `lab`. Grant additional models under **Account access** or in the browser provider editor.
 
-1. Stop the gateway. Run `./symbioted shared setup-gateway ~/.symbiote-gateway` with its existing directory and open the printed link on that computer.
-2. Expand **Use this gateway as a worker**. Choose a unique name and an absolute project folder outside gateway state. Keep secrets and private configuration outside the project.
-3. Select **Enable local worker** and start the gateway. The owner can use the offline mock with read access in `lab`. Grant additional models under **Account access** or use the browser editor below.
+On a linked machine, stop the service and reopen setup. Use **Shared workspaces** to add read-only folders or disconnect them. **Browse folders** starts at the operator's home directory or `SYMBIOTE_PICKER_ROOT`. The picker runs in the local setup session. A headless operator can also run these commands from the directory containing the binary.
 
-The worker runs in the gateway process with its own identity and policy under `local-worker/`. It needs no separate invitation, Nexus registration or listener. It can run alongside paired workers. Its name and folder stay fixed. Disabling it stops access on the next start and preserves history and grants. Commands start disabled. The optional Docker sandbox requires approval, a compatible model and a command grant. Use a separate worker for independent consent or full host commands.
+```sh
+W="$HOME/.symbiote-worker"
+./symbiote-worker shared workspace-add "$W" Tools /absolute/path/to/tools
+./symbiote-worker shared workspace-list "$W"
+./symbiote-worker shared workspace-remove "$W" WORKSPACE_ID
+```
+
+The list shows the internal name, label and local path. Use the internal name with terminal `--worker` and command-line grants. Removing the last folder keeps the machine link and its model configuration. Reconnect to publish the changed inventory. Removing a folder revokes its grants and hides its chats. Parent and child workspaces cannot overlap.
+
+On a previously paired machine, choose **Request model publishing**, compare the new check with the host and have the owner approve publishing. This leaves folder grants unchanged. A linked machine approved to publish models can use its local **Model providers** form. Give each profile a unique name, select its destination and review whether it can receive workspace outputs. Save the key there. After connecting, open **Model providers** on the host and grant the published profile access to specific workspaces. Folder access and model authorization are independent.
 
 ### Configure a model provider
 
@@ -82,7 +91,7 @@ Use a gateway and Nexus site with browser chat support. You can type while chat 
 
 1. In Nexus, open **Settings → Account → Sign-in and security**. Add a passkey or set up an authenticator app and save its recovery code. If your operator enables Google or GitHub, you can also link your existing login there.
 2. On the gateway computer, select **Register in Nexus** from setup, sign in as the team owner and register the gateway to yourself. Check the fingerprint in both windows. Nexus returns your email and chat access ID to the setup window. Check which local user you will be able to chat as before selecting **Start gateway**. Clear the account checkbox if you want strict pairing instead.
-3. Select **Open Nexus chat** or return to the already open Nexus tab. From another device, sign in with your passkey, a linked provider or your password and authenticator code. Open the gateway under **Machines**. Signing in again after the 30-day session expires uses the same account link.
+3. Select **Open Nexus chat** or return to the already open Nexus tab. From another device, sign in with your passkey, a linked provider or your password and authenticator code. Select the gateway in **Chat host**, then choose a folder under **Workspaces**. Signing in again after the 30-day session expires uses the same account link.
 
 **Sign-in options.** To link Google or GitHub from the sign-in screen, select the provider, sign in to your existing Nexus account, then review both identities before confirming. You can review and remove links in **Sign-in and security**. Keep a second method available. If you enable **Require two-factor authentication for gateway access**, Nexus requires an authenticator or single-use recovery code at sign-in even with a passkey. This applies to paired browsers too. Account tokens cannot open browser chat while it is enabled.
 
@@ -99,7 +108,7 @@ Both modes encrypt chat traffic to the gateway inside the relay. Nexus sees rout
 For **Local network** or an optional **Nexus relay** desktop client, use the full Symbiote build on the computer running the browser.
 
 1. Run `./symbioted shared setup-client ~/.symbiote-client` or `.\symbioted.exe shared setup-client "$HOME\.symbiote-client"` in PowerShell. Open its private setup link.
-2. In gateway setup, open **Pair a worker or chat client**. Compare the request check with the client and approve. Return the approval to the client and compare the check again. A chat client shares no project folder.
+2. In gateway setup, open **Pair a machine or chat client**. Compare the request check with the client and approve. Return the approval to the client and compare the check again. A chat client shares no project folder.
 3. For Nexus, register this client with the same gateway in Nexus. Start the client and choose **Open chat**. Use a gateway passkey or an unclaimed gateway invitation. A Nexus sign-in never grants account access by itself.
 4. Later, run `./symbioted shared browse ~/.symbiote-client`. Keep the helper running. For a paired terminal, use the printed chat link as `--origin` and omit `--ip`. Native phone clients still require direct HTTPS.
 
@@ -188,6 +197,7 @@ Save the invitation alone in `$W/invite` on the worker. It is deleted after the 
   "gateway": "100.64.0.42:9443",
   "fingerprint": "GATEWAY_FINGERPRINT",
   "worker": "alpha",
+  "label": "Example",
   "workspace": "/srv/example",
   "sections": ["system"],
   "patch": false,
@@ -198,7 +208,7 @@ Save the invitation alone in `$W/invite` on the worker. It is deleted after the 
 }
 ```
 
-Start `symbioted shared connect "$W"`. The worker checks the gateway certificate and initiates an outbound mutual TLS WebSocket. It exports one root and no inspection sections by default. The local [path policy](../README.md#what-the-worker-can-read) applies to workspace tools and the sandbox snapshot. Full host commands have the worker account’s filesystem access. Keep protected material out of the tree. Changes to the policy file end the connection and cancel the current job. Replace the file atomically. If the new settings are invalid, correct them and restart the worker.
+Start `symbioted shared connect "$W"`. The worker checks the gateway certificate and initiates an outbound mutual TLS WebSocket. It advertises the configured workspaces and offers no inspection sections by default. If a folder is unavailable at connect time, its existing history and grants stay in place. Reconnect after restoring the folder. The local [path policy](../README.md#what-the-worker-can-read) applies to workspace tools and the sandbox snapshot. Full host commands have the worker account’s filesystem access. Keep protected material out of the tree. Changes to the policy file end the connection and cancel the current job. Replace the file atomically. If the new settings are invalid, correct them and restart the worker.
 
 Every patch or test needs gateway approval. Set `independent` to true to require a second decision for every such action. While the worker is awaiting consent, run `symbioted shared consent "$W"` **on that worker**. Inspect the actor, target, exact request and diff or command. Type `YES` once to allow it. All other answers, a missed deadline and a lost connection veto it. A compromised gateway can exercise any delegated access within the worker's limits. Only enable the tools you intend to delegate.
 
@@ -484,16 +494,16 @@ Terminals use their paired bearer credential over HTTPS. Browsers use the one-ho
 
 | Endpoint | Contract |
 | --- | --- |
-| `GET /v1/discover` | Actor, segment, `agent_host` with origin and opaque account-scoped ID, `providers` with direct or enrolled status and opaque selector choices, and `workers` with availability, models, inspection grants and tools. Each worker lists only its own granted models. Provider presence does not test the model endpoint or vendor sign-in. |
+| `GET /v1/discover` | Actor, segment, `agent_host` with origin and opaque account-scoped ID, `providers` with direct or enrolled status and opaque selector choices, and `workers` with availability, models, inspection grants and tools. Each folder entry includes its immutable `workspace_id`, display label, linked machine name, enabled state and granted models. When `next` is present, request `?after=` with its URL-encoded value until it is absent. Provider presence does not test the model endpoint or vendor sign-in. |
 | `GET /v1/sessions` | Up to 256 recent owned or shared sessions in this segment, filtered through the same source checks as replay. Browser responses include authorized previews, access flags and personal organization. |
-| `POST /v1/organize` | Browser only. Create, rename or remove a personal workspace, or edit a session’s title, pin, archive and workspace. Grouping requires the same account, segment, worker and root. |
+| `POST /v1/organize` | Browser only. Create, rename or remove a personal collection, or edit a session’s title, pin, archive and collection. Grouping requires the same account, segment, worker and root. |
 | `GET /v1/pending?session=UUID` | Fresh approval frame for the initiating account only, after comparing the worker's current review to the original. |
 | `GET /v1/sync?session=UUID&after=N` | Up to 64 ordered event frames, followed by a ready frame when caught up. A pending call ID prompts a fresh review. |
 | `POST /v1/prompt` | Session and owner action for [personal prompt revisions](optional-features.md#personal-prompt-revisions). The owner always comes from the current client. |
 | `POST /v1/phone` | Paired foreground file enrollment, lease polling, single completion, disablement or one read by a second client. |
 | `POST /v1/terminal` | Paired shell preview, explicit consent, ordered exchanges and stop. Terminal IDs are independent of agent approvals. |
 | `POST /v1/image` | Paired bearer client or signed-in browser with CSRF and segment headers. Use `application/octet-stream` with `X-Symbiote-Destination` set to the discovered choice. Send one bounded newline-terminated versioned `submit` frame immediately followed by one metadata-free PNG. Existing submit ID deduplication applies. |
-| `POST /v1/command` | One newline-terminated [versioned frame](../symbioted/src/protocol.rs) containing a [command](../symbioted/src/protocol/chat.rs). Open with `?worker=alpha&profile=mock` or `?worker=alpha&profile=gpu%2Fchat` for new or latest selection. Omit worker and profile on ID opens. An optional `agent` on open must match the current host and account scope. A saved model preference sends its `choice` alongside `agent`, worker and profile for new or latest selection. The server compares these values after authentication and still checks all grants. Subsequent commands take no target parameters. |
+| `POST /v1/command` | One newline-terminated [versioned frame](../symbioted/src/protocol.rs) containing a [command](../symbioted/src/protocol/chat.rs). Open with `?worker=alpha&profile=mock` or `?worker=alpha&profile=gpu%2Fchat` for new or latest selection. Browsers also send the discovered `workspace_id` for new and latest selection. Omit the workspace and profile on ID opens. An optional `agent` on open must match the current host and account scope. A saved model preference sends its `choice` alongside `agent`, worker and profile for new or latest selection. The server compares these values after authentication and still checks all grants. Subsequent commands take no target parameters. |
 | `GET /v1/events?session=UUID&after=N` | SSE carries versioned replies. Read `X-Symbiote-Target` on every connection and hide prompt entry when `X-Symbiote-History-Only` is `1`. Only durable events advance the sequence. Resume via `after` or `Last-Event-ID`. Streams rotate after 60 seconds. Add `&export=true` to stop at the end of saved history. |
 | `GET /v1/artifact?session=UUID&sequence=N` | Authorized bounded tool result for one event. |
 | `POST /v1/device` | [Typed paired-terminal requests](../symbioted/src/protocol/device.rs) for a transfer preview, decision, attended request or attendance renewal. No browser access. |

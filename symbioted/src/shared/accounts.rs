@@ -130,10 +130,12 @@ pub(super) fn verified(db: &Connection, headers: &HeaderMap) -> Result<(String, 
 
 pub(super) fn segments(db: &Connection, actor: &str) -> Result<Vec<String>> {
     let mut q = db.prepare(
-                    "SELECT DISTINCT g.segment FROM grants g JOIN workers w ON g.worker=w.name
-                     WHERE g.actor=? AND g.permission='member' AND w.invite IS NULL
+                    "SELECT DISTINCT g.segment FROM grants g JOIN available_workspaces w ON g.worker=w.name
+                     WHERE g.actor=? AND g.permission='member'
                      AND EXISTS(SELECT 1 FROM grants d WHERE d.actor=g.actor AND d.segment=g.segment
-                     AND d.worker=g.worker AND d.permission='discover') ORDER BY g.segment LIMIT 256")?;
+                     AND d.worker=g.worker AND d.permission='discover')
+                     UNION SELECT 'lab' FROM accounts WHERE name=?1 AND owner AND EXISTS(SELECT 1 FROM settings WHERE name='desktop-owner')
+                     ORDER BY 1 LIMIT 256")?;
     let segments = q
         .query_map([actor], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

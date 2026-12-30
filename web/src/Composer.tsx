@@ -7,7 +7,7 @@ import {
   Paperclip,
   Square,
   X,
-  Monitor,
+  Folder,
   LoaderCircle,
   CircleAlert,
 } from "lucide-solid"
@@ -153,7 +153,7 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
                     ? "Write a draft…"
                     : c.route()
                       ? "Message Symbiote…"
-                      : "Select a worker and provider…"
+                      : "Select a workspace and model…"
               }
               onPaste={(e) => {
                 if (e.clipboardData?.files.length) {
@@ -192,8 +192,8 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
               <button
                 id="model"
                 class="choice"
-                aria-label="Choose gateway provider"
-                title={c.target() || "Choose gateway provider"}
+                aria-label="Choose model provider"
+                title={c.target() || "Choose model provider"}
                 disabled={!c.ready() || c.sending()}
                 onClick={() => props.pick("model")}
               >
@@ -203,12 +203,12 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
               </button>
               <button
                 class="choice"
-                title="Choose worker"
+                title="Choose workspace"
                 disabled={!c.ready() || c.sending()}
                 onClick={() => props.pick("worker")}
               >
-                <Monitor size={16} />
-                <span class="truncate">{c.worker()?.worker || "Worker"}</span>
+                <Folder size={16} />
+                <span class="truncate">{c.workspaceName(c.worker()?.worker)}</span>
                 <ChevronDown size={13} />
               </button>
               <div class="ml-auto" />
@@ -261,13 +261,17 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
         </Show>
         <span role="status">
           {c.status() ||
-            (c.worker() && !c.worker()?.online
-              ? "Worker offline"
-              : !c.route()
-                ? "Select an available provider"
-                : c.model()?.origin +
-                  " · " +
-                  (c.model()?.outbound === "workspace" ? "Workspace access" : "Prompt only"))}
+            (c.data()?.hosting === false
+              ? "Chat hosting paused"
+              : c.worker()?.enabled === false
+                ? "Workspace paused"
+                : c.worker() && !c.worker()?.online
+                  ? "Workspace offline"
+                  : !c.route()
+                    ? "Select an available provider"
+                    : c.model()?.origin +
+                      " · " +
+                      (c.model()?.outbound === "workspace" ? "Workspace access" : "Prompt only"))}
         </span>
         <Show
           when={c.size() > 3000 || c.files().length}

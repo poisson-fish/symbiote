@@ -25,7 +25,7 @@ if arguments.count > 1 {
         prompt.messageText = "Allow this browser to manage Symbiote?"
         prompt.informativeText = """
         Check that Nexus shows \(value) under your own account and team. \
-        This browser will be able to manage models and share your project with team members. \
+        This browser will be able to manage models and share selected workspaces with team members. \
         Cancel if you did not start this request.
         """
         prompt.addButton(withTitle: "Cancel").keyEquivalent = "\r"
@@ -34,7 +34,7 @@ if arguments.count > 1 {
         print("allow")
     case "folder":
         let panel = NSOpenPanel()
-        panel.message = "Select a project for Symbiote to read. Commands are disabled. Browser \(value)."
+        panel.message = "Choose a folder to add as a workspace. Commands are disabled. Browser \(value)."
         panel.prompt = "Share read only"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
@@ -99,7 +99,7 @@ if arguments.count > 1 {
                 guard let self, self.gateway === child else { return }
                 self.gateway = nil
                 self.lifetime = nil
-                self.show("The gateway stopped. Choose Open Nexus to try again. Make sure only one copy of Symbiote is running.")
+                self.show("The chat host stopped. Choose Open Nexus to try again. Make sure only one copy of Symbiote is running.")
             }
         }
         do {

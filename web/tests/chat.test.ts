@@ -31,6 +31,7 @@ const model: Model = {
   outbound: "workspace",
 }
 const worker: Worker = {
+  workspace_id: "binding",
   worker: "alpha",
   online: true,
   models: [model],
@@ -46,8 +47,16 @@ const data: Discovery = {
 
 test("a new session requires an online authorized pair and an exact gateway choice", () => {
   const route = routeFor(data, worker, model)!
-  assert.deepEqual(route, { worker: "alpha", agent: "host", profile: "gpu/vision", choice: "pinned" })
+  assert.deepEqual(route, {
+    workspace_id: "binding",
+    worker: "alpha",
+    agent: "host",
+    profile: "gpu/vision",
+    choice: "pinned",
+  })
   assert.equal(new URLSearchParams(query(route)).get("profile"), model.selector)
+  assert.equal(routeFor({ ...data, hosting: false }, worker, model), undefined)
+  assert.equal(routeFor(data, { ...worker, enabled: false }, model), undefined)
   assert.equal(routeFor(data, { ...worker, online: false }, model), undefined)
   assert.equal(routeFor(data, { ...worker, models: [] }, model), undefined)
   assert.equal(routeFor({ ...data, providers: [] }, worker, model), undefined)
@@ -95,14 +104,14 @@ test("view edits do not send target or permission changes", () => {
     active: false,
     manage: false,
     preview: "First\u202e line",
-    workspace: "1",
+    collection: "1",
   }
   assert.equal(titleOf(s), "First line")
   assert.deepEqual(updateView(s, { pinned: true, title: "Mine" }), {
     op: "edit",
     session: "id",
     title: "Mine",
-    workspace: "1",
+    collection: "1",
     pinned: true,
     archived: false,
   })
@@ -172,4 +181,33 @@ test("scheduled feed renewal keeps the cursor, checks the target again and only 
   )
   assert.deepEqual(urls, ["/v1/events?session=session&after=0", "/v1/events?session=session&after=9"])
   assert.deepEqual(frames.at(-1), { clearReview: true, clearReport: true })
+})
+
+test("workspace discovery combines bounded pages from the same host", async (t) => {
+  for (const [key, value] of [
+    ["document", { hidden: false }],
+    ["navigator", { onLine: true }],
+  ] as const) {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, key)
+    Object.defineProperty(globalThis, key, { configurable: true, value })
+    t.after(() => {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else Reflect.deleteProperty(globalThis, key)
+    })
+  }
+  const connect = chatConnection(
+    { actor: "ari", csrf: "csrf", segments: ["lab"] },
+    () => assert.fail(),
+    <T>() => ({ after: 0 }) as T,
+    async (url) => {
+      if (url === "/v1/discover") return Response.json({ ...data, next: "alpha" })
+      assert.equal(url, "/v1/discover?after=alpha")
+      return Response.json({ ...data, workers: [{ ...worker, worker: "beta", workspace_id: "other" }] })
+    },
+  )
+  const list = await connect("lab", new AbortController().signal).discover()
+  assert.deepEqual(
+    list.workers.map((w) => w.workspace_id),
+    ["binding", "other"],
+  )
 })

@@ -16,6 +16,10 @@ export interface Model {
   billing_owner: string
 }
 export interface Worker {
+  workspace_id: string
+  label?: string
+  machine?: string
+  enabled?: boolean
   worker: string
   online: boolean
   models: Model[]
@@ -40,7 +44,12 @@ export interface ManagedProfile {
   }
 }
 export interface Discovery {
-  provider_settings?: { presets: [string, string][]; profiles: ManagedProfile[] }
+  hosting?: boolean
+  provider_settings?: {
+    publications?: Array<{ model: Model; version: string; workspaces: string[] }>
+    presets: [string, string][]
+    profiles: ManagedProfile[]
+  }
   agent_host: { id: string; origin: string }
   workers: Worker[]
   providers: { provider: string; choices: Record<string, string> }[]
@@ -56,22 +65,22 @@ export interface Session {
   preview?: string
   pinned?: boolean
   archived?: boolean
-  workspace?: string
+  collection?: string
 }
-export interface Workspace {
+export interface Collection {
   id: string
   label: string
   worker: string
 }
 export interface Library {
   sessions: Session[]
-  workspaces: Workspace[]
+  collections: Collection[]
 }
 export type Change =
   | { op: "create"; worker: string; label: string }
   | { op: "rename"; id: string; label: string }
   | { op: "remove"; id: string }
-  | { op: "edit"; session: string; title?: string; pinned: boolean; archived: boolean; workspace?: string }
+  | { op: "edit"; session: string; title?: string; pinned: boolean; archived: boolean; collection?: string }
 export interface Usage {
   reported_input_tokens?: number
   reported_output_tokens?: number
@@ -108,6 +117,7 @@ export type Frame = Partial<Line> & {
   history?: boolean
 }
 export interface Route {
+  workspace_id: string
   agent: string
   worker: string
   profile: string
@@ -139,15 +149,30 @@ export const canSeeImages = (worker?: Worker, model?: Model) =>
     model.features.includes("images")
   )
 export function routeFor(data?: Discovery, worker?: Worker, model?: Model): Route | undefined {
-  if (!data || !worker?.online || !model || !worker.models.includes(model)) return
+  if (
+    !data ||
+    data.hosting === false ||
+    worker?.enabled === false ||
+    !worker?.online ||
+    !model ||
+    !worker.models.includes(model)
+  )
+    return
   const choice = data.providers.find(
     (p) => p.provider === model.provider && Object.hasOwn(p.choices, model.selector),
   )?.choices[model.selector]
-  if (choice) return { agent: data.agent_host.id, worker: worker.worker, profile: model.selector, choice }
+  if (choice)
+    return {
+      agent: data.agent_host.id,
+      workspace_id: worker.workspace_id,
+      worker: worker.worker,
+      profile: model.selector,
+      choice,
+    }
 }
 export function updateView(item: Session, changes: Partial<Session>): Change {
-  const { session, title, pinned, archived, workspace } = { ...item, ...changes }
-  return { op: "edit", session, title, pinned: !!pinned, archived: !!archived, workspace }
+  const { session, title, pinned, archived, collection } = { ...item, ...changes }
+  return { op: "edit", session, title, pinned: !!pinned, archived: !!archived, collection }
 }
 export function append(lines: Line[], next: Line): Line[] {
   const last = lines.at(-1)

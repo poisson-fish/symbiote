@@ -20,6 +20,55 @@ async function call(op, data = {}) {
   return value
 }
 
+const picker = el("folderPicker")
+for (const form of ["localPolicy", "accept", "extraFolder"]) {
+  const input = field(form, "workspace")
+  const browse = document.createElement("button")
+  browse.type = "button"
+  browse.textContent = "Browse folders"
+  browse.id = form + "Browse"
+  input.closest("label").after(browse)
+  const open = async (folder = "", offset = 0) => {
+    try {
+      const page = await call("directories", { folder, offset })
+      const list = el("directories")
+      const action = (caption, path, start = 0) => {
+        const item = document.createElement("button")
+        item.textContent = caption
+        item.onclick = () => open(path, start)
+        list.append(item)
+      }
+      text("currentFolder", page.path)
+      list.replaceChildren()
+      list.scrollTop = 0
+      if (offset) action("Previous folders", folder, offset - 100)
+      for (const entry of page.entries) action(entry.name, entry.folder)
+      if (page.more) action("More folders", folder, offset + 100)
+      if (!list.childElementCount) list.textContent = "No subfolders"
+      show("upFolder", page.parent !== null)
+      el("upFolder").onclick = () => open(page.parent)
+      el("cancelFolder").onclick = () => picker.close()
+      el("selectFolder").onclick = () => {
+        input.value = page.path
+        if (form !== "localPolicy") {
+          const name = field(form, "label")
+          if (!name.value || name.value === name.dataset.suggested) {
+            const folder = page.path.split(/[\/]/).pop()
+            name.value = name.dataset.suggested = folder.length <= 80 ? folder : ""
+          }
+        }
+        picker.close()
+        input.focus()
+      }
+      if (!picker.open) picker.showModal()
+    } catch (error) {
+      picker.close()
+      message(error.message, "error")
+    }
+  }
+  browse.onclick = () => open()
+}
+
 function message(value, kind = "notice") {
   show("error", false)
   show("notice", false)
@@ -107,6 +156,11 @@ function loadGrant() {
   field("grant","approval").value = saved?.approval || "ask"
   commandOptions("grant")
 }
+field("accept","models_only").onchange = event => {
+  show("initialFolder",!event.target.checked)
+  field("accept","workspace").required = !event.target.checked
+  field("accept","label").disabled = event.target.checked
+}
 for (const form of ["accept","grant"]) {
   for (const key of ["execution","approval"]) field(form,key).onchange = () => {
     if (key === "execution") field(form,"approval").value = "ask"
@@ -134,7 +188,7 @@ function chooseNetwork() {
   field("initialize","lan").disabled = mode !== "lan"
   text("networkHint",{
     nexus:"Sign in and register each device with Nexus after setup. Connections are outbound and encrypted end to end. No router changes are needed.",
-    local:"Chat and paired workers stay on this computer. No Nexus account is needed.",
+    local:"Chat and linked machines stay on this computer. No Nexus account is needed.",
     lan:info?.lan?.length ? "Choose a trusted network. Only paired devices can connect. No Nexus account is needed." : "No private IPv4 interface found. Connect to your LAN and reopen setup.",
     tailscale:"Use the gateway’s Tailscale address and a browser-trusted HTTPS name. Keep both ports private."
   }[mode])
@@ -179,14 +233,20 @@ async function refresh() {
   if (gateway && info.origin) {
     show("browserChat",managed)
     show("localWorker",info.combined)
-    show("disableLocal",!!info.enabled)
-    for (const key of ["workspace","worker"]) {
-      const input = field("localPolicy",key)
-      input.readOnly = !!info.local
-      if (info.local) input.value = info.local[key]
-    }
-    field("localPolicy","sandbox").checked = info.local?.execution === "sandbox"
-    button("localPolicy").textContent = info.enabled ? "Save worker settings" : "Enable local worker"
+    el("folderList").replaceChildren(...info.workspaces.map(item=>{
+      const row = document.createElement("p")
+      row.textContent = item.label + " · " + item.workspace + " "
+      const toggle = document.createElement("button")
+      toggle.textContent = item.enabled ? "Pause" : "Resume"
+      toggle.onclick = async () => {
+        try {
+          await call("local_workspace",{worker:item.worker,enabled:!item.enabled})
+          await refresh()
+        } catch (error) {message(error.message,"error")}
+      }
+      row.append(toggle)
+      return row
+    }))
     field("providerAccess","enabled").checked = !!info.browser_providers
     show("disconnectPlan",!!info.chatgpt?.connected)
     text("planStatus",info.chatgpt?.connected ? info.chatgpt.email+" · ChatGPT plan enabled" : "Sign in on this computer, then check the connection to choose your model.")
@@ -202,43 +262,94 @@ async function refresh() {
     if (managed) updateAccess()
     const chat = managed || mode === "lan"
     text("address",mode === "tailscale" ? info.origin : modes[mode])
-    text("accounts",info.accounts.length + " account(s) · " + info.workers.length + " worker(s)")
-    text("pairTitle",chat ? "Pair a worker or chat client" : "Pair a worker")
+    text("accounts",info.accounts.length + " account(s) · " + info.targets.length + " workspace(s)")
+    text("pairTitle",chat ? "Pair a machine or chat client" : "Pair a machine")
     text("pairHint","Run setup-worker " + (mode === "local" ? "on this computer" : "where your project lives") + ". Paste the request here and compare all groups directly with that device.")
     show("clientHint",chat)
     text("clientCommand",session.platform === "windows" ? '.\\symbioted.exe shared setup-client "$HOME\\.symbiote-client"' : "./symbioted shared setup-client ~/.symbiote-client")
     show("ownerInvite",info.pending.length>0)
-    show("permissions",info.workers.length>0)
+    show("permissions",info.targets.length>0)
     text("models",Object.entries(info.profiles || {}).map(([id,p]) =>
       id + " · " + (p.owner || "shared") + " · " + p.daily_runs + " runs/day").join("  /  ") || "No direct profiles")
     options(field("profile","owner"),info.accounts)
     options(field("grant","actor"),info.accounts)
-    options(field("grant","worker"),info.workers)
+    const target = field("grant","worker")
+    const selected = target.value
+    target.replaceChildren(...info.targets.map(({id,label,machine}) =>
+      new Option([label,machine!==label && machine,id!==label && id.slice(-8)].filter(Boolean).join(" · "),id)))
+    if (info.targets.some(item=>item.id===selected)) target.value = selected
     models()
   }
   if (info.policy) {
     workerName = info.policy.worker
     show("request",false)
     show("outgoing",false)
-    show("accept")
-    text("policyTitle",workerName + " · Workspace")
-    field("accept","workspace").value = info.policy.workspace
+    show("publishing",info.publishing)
+    el("publications").replaceChildren(...info.published.map(id=>{
+      const row=document.createElement("p")
+      row.textContent=info.policy.worker+"/"+id+" "
+      const remove=document.createElement("button")
+      remove.textContent="Remove"
+      remove.onclick=async()=>{
+        if(!confirm("Remove "+id+" and its saved key?"))return
+        try{await call("unpublish",{id}); await refresh()}
+        catch(error){message(error.message,"error")}
+      }
+      row.append(remove)
+      return row
+    }))
+    show("extraFolders")
+    const folders = info.policy.workspace ? [info.policy,...info.workspaces] : info.workspaces
+    const selectFolder = w => {
+      el("accept").dataset.id = w.worker
+      show("initialFolder")
+      show("accept")
+      button("accept").hidden = false
+      text("policyTitle",(w.label || workerName)+" · Permissions")
+      field("accept","workspace").value = w.workspace
+      field("accept","execution").value = w.execution || "disabled"
+      field("accept","approval").value = w.approval || "ask"
+      commandOptions("accept")
+      for (const key of ["patch","test","independent"]) field("accept",key).checked = !!w[key]
+      for (const check of el("sections").querySelectorAll("input")) check.checked = w.sections?.includes(check.value)
+    }
+    el("extraList").replaceChildren(...folders.map(w=>{
+      const row=document.createElement("p")
+      row.textContent=(w.label || w.worker)+" · "+w.workspace+" "
+      const edit=document.createElement("button")
+      edit.textContent="Permissions"
+      edit.onclick=()=>{ selectFolder(w);el("accept").scrollIntoView({block:"nearest"}) }
+      row.append(edit)
+      const remove=document.createElement("button")
+      remove.textContent="Disconnect"
+      remove.onclick=async()=>{
+        if(!confirm("Disconnect "+(w.label || w.worker)+"? Its grants and chats will be unavailable after reconnection."))return
+        try{await call("remove_folder",{id:w.worker}); await refresh()}
+        catch(error){message(error.message,"error")}
+      }
+      if (!info.pending || w!==info.policy) row.append(remove)
+      return row
+    }))
+    show("modelsOnly",false)
+    show("initialFolder",false)
+    show("accept",info.pending || !info.publishing)
+    button("accept").hidden = true
+    text("policyTitle",workerName)
     field("accept","workspace").readOnly = true
-    field("accept","execution").value = info.policy.execution || "disabled"
-    field("accept","approval").value = info.policy.approval || "ask"
-    commandOptions("accept")
-    for (const key of ["patch","test","independent"]) field("accept",key).checked = !!info.policy[key]
-    for (const check of el("sections").querySelectorAll("input")) check.checked = info.policy.sections?.includes(check.value)
+    field("accept","label").disabled = true
+    show("initialName",false)
+    show("acceptBrowse",false)
+    if (folders.length) selectFolder(folders.find(w=>w.worker===el("accept").dataset.id) || folders[0])
     show("incoming",false)
     field("accept","code").required = false
     field("accept","code").value = ""
     button("accept").textContent = "Save permissions"
     el("retry")?.remove()
-    if (info.pending) {
+    if (info.pending || !info.publishing) {
       const retry = document.createElement("button")
       retry.id = "retry"
       retry.type = "button"
-      retry.textContent = "Renew expired approval"
+      retry.textContent = info.pending ? "Renew expired approval" : "Request model publishing"
       retry.onclick = async () => {
         try {
           await request({worker:workerName})
@@ -347,17 +458,32 @@ on("relay",async data => {
   message("Relay saved. Enroll both public link identities before connecting.")
 })
 on("localPolicy",async data=>{
-  await call("local_worker",{...data,sandbox:!!data.sandbox,enabled:true})
+  await call("local_workspace",{...data,sandbox:!!data.sandbox})
+  el("localPolicy").reset()
   await refresh()
   field("grant","worker").value=data.worker
   loadGrant()
   el("profiles").open = true
-  message("Local worker enabled. Choose a provider and grant access, or start with the offline mock.")
+  message("Workspace added. Choose a provider and grant access, or start with the offline mock.")
 })
-on("disableLocal",async ()=>{
-  await call("local_worker",{enabled:false})
+field("publish","destination").onchange=()=>{
+  field("publish","key").value=""
+  field("publish","endpoint").value=field("publish","destination").value==="local"?"http://127.0.0.1:11434/v1":""
+}
+field("publish","endpoint").oninput=()=>{field("publish","key").value=""}
+on("publish",async data=>{
+  if(!confirm("Let the paired host owner use "+data.model+" at "+data.endpoint+"?"))return
+  field("publish","key").value=""
+  await call("publish",{...data,read:!!data.read})
+  el("publish").reset()
   await refresh()
-  message("Local worker disabled. Its history and account grants are preserved.")
+  message("Model saved. Start the machine and authorize the model for selected workspaces on the chat host.")
+})
+on("extraFolder",async data=>{
+  await call("add_folder",data)
+  el("extraFolder").reset()
+  await refresh()
+  message("Workspace added. Grant access on the chat host after connecting.")
 })
 on("signInPlan",async ()=>{
   const tab=window.open("about:blank","_blank")
@@ -402,7 +528,7 @@ on("planProfile",async data=>{
   field("grant","model").value="chatgpt"
   loadGrant()
   el("permissions").open=true
-  message("ChatGPT saved. Grant the owner access on the desired worker.")
+  message("ChatGPT saved. Grant the owner access in the desired workspace.")
 })
 on("providerAccess",async data=>{
   await call("browser_providers",{enabled:!!data.enabled})
@@ -447,7 +573,7 @@ on("profile",async data => {
   loadGrant()
   el("profiles").open = false
   el("permissions").open = true
-  message("Profile saved. Grant access for each worker that should use it.")
+  message("Profile saved. Grant access for each workspace that should use it.")
 })
 field("profile","destination").onchange = () => {
   const destination = field("profile","destination").value
@@ -470,6 +596,7 @@ async function request(data) {
   show("incoming")
   show("accept")
   field("accept","code").required = true
+  button("accept").hidden = false
   button("accept").textContent = "Review gateway"
   copy("workerRequest","request",result.code,result.check)
 }
@@ -482,6 +609,7 @@ for (const id of ["approve","accept","chatPair"]) {
   const source = field(id,"code")
   let reviewed
   function reset() {
+    if(gateway){show("allowPublishing",false);field("approve","publish").checked=false}
     reviewed = undefined
     box.replaceChildren()
     button(id).textContent = gateway ? "Review request" : "Review gateway"
@@ -500,31 +628,33 @@ for (const id of ["approve","accept","chatPair"]) {
       independent:!!data.independent,patch:!!data.patch,test:!!data.test
     }
     if (!gateway && !client && el("incoming").hidden) {
-      await call("policy",policy)
-      message("Worker permissions saved.")
+      await call("policy",{...policy,id:el("accept").dataset.id})
+      await refresh()
+      message("Workspace permissions saved.")
       return
     }
     if (!reviewed || reviewed.code !== data.code) {
       const preview = await call("preview",{code:data.code,worker:workerName})
       if (source.value !== data.code) return
       reviewed = {...preview,code:data.code}
+      if(gateway)show("allowPublishing",!!preview.worker)
       const label = document.createElement("label")
       label.className = "check"
       const agree = document.createElement("input")
       agree.type = "checkbox"
       agree.required = true
       fingerprint(box,preview.check)
-      const name = gateway ? (preview.client ? "the chat client" : "worker " + preview.worker)
+      const name = gateway ? (preview.client ? "the chat client" : "machine " + preview.worker)
         : "the gateway (" + modes[preview.network] + (preview.network === "tailscale" && preview.relay ? " with private relay" : "") + ")"
       label.append(agree,"I compared every group directly with " + name + " and they all match.")
       box.append(label)
-      button(id).textContent = gateway ? (preview.client ? "Approve chat client" : "Approve worker") : (client ? "Pair chat client" : "Pair worker")
+      button(id).textContent = gateway ? (preview.client ? "Approve chat client" : "Approve machine") : (client ? "Pair chat client" : "Pair machine")
       return
     }
     if (gateway) {
-      const result = await call("approve",{code:data.code,check:reviewed.check,relay:!!data.relay})
+      const result = await call("approve",{code:data.code,check:reviewed.check,relay:!!data.relay,publish:!!data.publish})
       const name = reviewed.worker
-      text("returnTitle", "Return this approval to the " + (name ? "worker" : "chat client"))
+      text("returnTitle", "Return this approval to the " + (name ? "machine" : "chat client"))
       text("replyHint","Send privately and compare the check on both machines." + (name ? " The invitation expires in 10 minutes and works once." : " Sign in with a gateway passkey after connecting."))
       show("grantHint",!!name)
       source.value = ""
@@ -546,12 +676,12 @@ for (const id of ["approve","accept","chatPair"]) {
         ? "Chat client paired. Register this client in Nexus, then start it to open chat."
         : "Chat client paired. Start the client to open chat on this computer.")
     } else {
-      await call("accept",{...policy,workspace:data.workspace,worker:workerName,code:data.code,check:reviewed.check})
+      await call("accept",{...policy,models_only:!!data.models_only,label:data.label,workspace:data.workspace,worker:workerName,code:data.code,check:reviewed.check})
       reset()
       await refresh()
       message(info.policy.network === "nexus"
-        ? "Approval saved. Register the worker in Nexus and start it within 10 minutes."
-        : "Approval saved. Start the worker within 10 minutes of approval.")
+        ? "Approval saved. Register the machine in Nexus and start it within 10 minutes."
+        : "Approval saved. Start the machine within 10 minutes of approval.")
     }
   })
 }
@@ -624,7 +754,7 @@ on("start",async data => {
 try {
   session = await call("claim")
   token = session.token
-  text("title",session.role === "gateway" ? "Gateway setup" : session.role === "client" ? "Chat client setup" : "Worker setup")
+  text("title",session.role === "gateway" ? "Chat host setup" : session.role === "client" ? "Chat client setup" : "Machine setup")
   const windows = session.platform === "windows"
   const dir = windows && session.dir.startsWith("\\\\?\\") ? session.dir.slice(4) : session.dir
   text("sub","Private state · " + dir)
@@ -647,7 +777,7 @@ try {
     el("sections").append(label)
   }
   await refresh()
-  if (session.role === "gateway" && info.origin) el(info.combined && !info.workers.length ? "localWorker" : "profiles").open = true
+  if (session.role === "gateway" && info.origin) el(info.combined && !info.targets.length ? "localWorker" : "profiles").open = true
 } catch (error) {
   text("sub","")
   message(error.message,"error")

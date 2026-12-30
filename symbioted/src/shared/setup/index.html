@@ -74,42 +74,44 @@
 <div id="browserCode"></div></details>
 </details>
 <details id="localWorker" hidden>
-<summary>Use this gateway as a worker</summary>
-<p>Share one project folder from this computer. The worker starts with the gateway, including in Nexus relay mode. No second registration is needed.</p>
+<summary>Workspaces on this machine</summary>
+<p>Share folders on this machine. Each workspace has its own permissions, history and models.</p>
+<div id="folderList"></div>
 <form id="localPolicy">
 <div class="grid">
-<label>Worker name<input name="worker" value="local" required pattern="[a-zA-Z0-9_\-]{1,48}"></label>
+<label>Workspace name<input name="worker" required pattern="[a-zA-Z0-9_\-]{1,48}"></label>
 <label>Project folder<input name="workspace" placeholder="/absolute/path/to/project" required></label>
 </div>
 <p>Choose a folder outside gateway state. The owner gets read access in <b>lab</b> with the offline mock. Grant other profiles below. The folder and name stay fixed to protect session history.</p>
 <label class="check"><input type="checkbox" name="sandbox">Allow reviewed commands on a disposable Docker copy. Requires a matching model and account grant.</label>
-<button class="primary">Enable local worker</button>
-<button type="button" id="disableLocal" hidden>Disable local worker</button>
+<button class="primary">Add workspace</button>
+
 </form>
-<small>Stop the gateway before changing this worker. Full host commands require a separate worker.</small>
+<small>Stop this service before adding or pausing workspaces. Full host commands require a linked machine.</small>
 </details>
 <details id="pairWorker">
-<summary id="pairTitle">Pair a worker</summary>
+<summary id="pairTitle">Pair a machine</summary>
 <form id="approve">
-<p id="pairHint">Run worker setup on the other machine. Compare the full SHA-256 check directly with that machine.</p>
+<p id="pairHint">Run machine setup on the other machine. Compare the full SHA-256 check directly with that machine.</p>
 <p id="clientHint" hidden>For an optional desktop client, run <code id="clientCommand"></code> there. A chat client still needs a gateway passkey. It shares no files.</p>
 <label>Pairing request<textarea name="code" required spellcheck="false" placeholder="sym1-worker-…" maxlength="12000"></textarea></label>
+<label id="allowPublishing" class="check" hidden><input name="publish" type="checkbox">Allow this machine to offer models to the chat host owner. Each workspace needs a separate model grant.</label>
 <div id="workerCheck"></div>
-<label class="check" id="relayOption" hidden><input type="checkbox" name="relay">Also authorize this worker’s relay link and send routing settings</label>
+<label class="check" id="relayOption" hidden><input type="checkbox" name="relay">Also authorize this machine’s relay link and send routing settings</label>
 <button class="primary">Review request</button>
 </form>
 <div id="reply" hidden>
-<h3 id="returnTitle">Return this approval to the worker</h3>
+<h3 id="returnTitle">Return this approval to the machine</h3>
 <p id="replyHint"></p>
 <div id="approval"></div>
-<p id="grantHint">Grant an account access below, then start the gateway and worker.</p>
+<p id="grantHint">Grant an account access below, then start both machines.</p>
 </div>
 </details>
 <details id="profiles">
 <summary>Model providers</summary>
 <form id="providerAccess">
 <label class="check"><input type="checkbox" name="enabled">Manage API providers from chat and Nexus</label>
-<p>Owner browsers can add, edit or remove their own profiles for authorized workers, including HTTPS and local loopback endpoints. Trust the browser and Nexus site before enabling. Turning this off also disables those profiles.</p>
+<p>Owner browsers can add, edit or remove their own profiles for authorized workspaces, including HTTPS and local loopback endpoints. Trust the browser and Nexus site before enabling. Turning this off also disables those profiles.</p>
 <button>Save browser access</button>
 </form>
 <details id="plan">
@@ -163,18 +165,18 @@
 <label class="check"><input type="checkbox" name="read">Allow the model to read workspace files and receive results. Leave all tools off for conversation only.</label>
 <label class="check"><input type="checkbox" name="sandbox">Allow sandbox commands and results</label>
 <label class="check"><input type="checkbox" name="host">Allow full host commands and results</label>
-<p>Commands also require matching account and worker permissions. Results are sent to this model.</p>
+<p>Commands also require matching account and workspace permissions. Results are sent to this model.</p>
 <button class="primary">Add provider</button>
 </form>
 </details>
 <details id="permissions">
 <summary>Account access</summary>
 <form id="grant">
-<p>Give one account access to a worker, its session history and the chosen model. This grants read access. Each command setting applies to this combination only.</p>
+<p>Give one account access to a workspace, its session history and the chosen model. This grants read access. Each command setting applies to this combination only.</p>
 <div class="grid">
 <label>Account<select name="actor" required></select></label>
 <label>Segment<input name="segment" required value="lab" pattern="[A-Za-z0-9_\-]{1,48}"></label>
-<label>Worker<select name="worker" required></select></label>
+<label>Workspace<select name="worker" required></select></label>
 <label>Profile<select name="model" required></select></label>
 </div>
 <div class="grid">
@@ -191,7 +193,7 @@
 </div>
 <p id="grantScope" hidden></p>
 <p id="grantTrust" hidden>Unattended allows future tasks without prompting, including after a restart. Enable only for a trusted account and model.</p>
-<p>The stricter approval setting on this gateway or the worker applies. Saving Off revokes this profile’s command access. Other permissions stay in place.</p>
+<p>The stricter approval setting on this gateway or the linked machine applies. Saving Off revokes this profile’s command access. Other permissions stay in place.</p>
 <button class="primary">Save account access</button>
 </form>
 </details>
@@ -200,7 +202,7 @@
 <section id="client" hidden>
 <form id="chatPair">
 <h2>Connect to a gateway</h2>
-<p>Copy this request to Pair a worker or chat client in gateway setup. Compare the check before approving.</p>
+<p>Copy this request to Pair a machine or chat client in gateway setup. Compare the check before approving.</p>
 <div id="clientRequest"></div>
 <label>Gateway approval<textarea name="code" required spellcheck="false" placeholder="sym1-chat-…" maxlength="12000"></textarea></label>
 <div id="chatCheck"></div>
@@ -210,24 +212,27 @@
 
 <section id="worker" hidden>
 <form id="request">
-<h2>1. Identify this worker</h2>
-<p>Each worker exports one folder. Use a new name and private state directory for each additional folder.</p>
-<label>Worker name<input name="worker" placeholder="studio" required pattern="[A-Za-z0-9_\-]{1,48}"></label>
+<h2>1. Identify this machine</h2>
+<p>Pair this machine once. Add more workspaces after pairing.</p>
+<label>Machine name<input name="worker" placeholder="studio" required pattern="[A-Za-z0-9_\-]{1,48}"></label>
 <button class="primary">Create pairing request</button>
 </form>
 <div class="card" id="outgoing" hidden>
 <h2>2. Get gateway approval</h2>
-<p>In gateway setup, open Pair a worker and paste this request. Compare the full check on both machines.</p>
+<p>In gateway setup, open Pair a machine and paste this request. Compare the full check on both machines.</p>
 <div id="workerRequest"></div>
 </div>
 <form id="accept" hidden>
-<h2 id="policyTitle">3. Connect a workspace</h2>
+<h2 id="policyTitle">3. Choose what to share</h2>
 <div id="incoming">
 <label>Private gateway approval<textarea name="code" required spellcheck="false" placeholder="sym1-approval-…" maxlength="18000"></textarea></label>
 <div id="gatewayCheck"></div>
 </div>
+<label class="check" id="modelsOnly"><input type="checkbox" name="models_only">Offer models only. The chat host must approve publishing.</label>
+<div id="initialFolder">
+<label id="initialName">Workspace name<input name="label" placeholder="Name shown in chat" maxlength="80" required></label>
 <label>Workspace folder<input name="workspace" required placeholder="/absolute/path/to/project"></label>
-<p id="workspaceHint">The gateway can read this folder. Choose a project directory without secrets, separate from device state. A different folder requires a fresh identity.</p>
+<p id="workspaceHint">The gateway can read this folder. Choose a project directory without secrets, separate from device state. Additional workspaces can be selected after pairing.</p>
 <div class="grid">
 <label>Agent commands<select name="execution">
 <option value="disabled">Off</option>
@@ -242,7 +247,7 @@
 </div>
 <p id="acceptScope" hidden></p>
 <p id="acceptTrust" hidden>Unattended allows future tasks without prompting, including after a restart. Enable only for a trusted account and model.</p>
-<p>One task is one user request. The gateway must also grant command access. The worker can always require more frequent approval.</p>
+<p>One task is one user request. The gateway must also grant command access. The linked machine can always require more frequent approval.</p>
 <details>
 <summary>Additional tools and inspection</summary>
 <div id="writeTools">
@@ -254,8 +259,35 @@
 <div class="grid" id="sections"></div>
 <p>The gateway must grant each additional capability separately. Saving changes cancels active work.</p>
 </details>
+</div>
 <button class="primary">Review gateway</button>
 </form>
+<details id="extraFolders" hidden>
+<summary>Shared workspaces</summary>
+<div id="extraList"></div>
+<form id="extraFolder">
+<label>Workspace name<input name="label" maxlength="80" required></label>
+<label>Folder on this machine<input name="workspace" placeholder="/absolute/path/to/project" required></label>
+<p>New folders start read only. Grant access on the chat host after connecting.</p>
+<button class="primary">Add workspace</button>
+</form>
+</details>
+<details id="publishing" hidden>
+<summary>Model providers</summary>
+<p>This machine keeps the credentials and calls the endpoint. Only the paired host owner can use these profiles, in the lab segment. Default quota per profile is 100 calls and one million tokens per day.</p>
+<div id="publications"></div>
+<form id="publish">
+<div class="grid">
+<label>Profile name<input name="id" pattern="[a-zA-Z0-9_\-]{1,48}" required></label>
+<label>Model ID<input name="model" required maxlength="128"></label>
+</div>
+<label>Destination<select name="destination"><option value="local">Local model</option><option value="hosted">Hosted · HTTPS</option></select></label>
+<label>Chat Completions endpoint<input type="url" name="endpoint" value="http://127.0.0.1:11434/v1" required></label>
+<label>API key<input name="key" type="password" maxlength="4096" autocomplete="new-password"></label>
+<label class="check"><input type="checkbox" name="read">Allow the model to receive workspace results</label>
+<button class="primary">Publish model</button>
+</form>
+</details>
 </section>
 
 <details hidden id="nexus">
@@ -280,5 +312,15 @@
 <button class="primary">Start</button>
 </form>
 </main>
+<dialog id="folderPicker" aria-labelledby="pickerTitle">
+<h2 id="pickerTitle">Choose a folder on this machine</h2>
+<p id="currentFolder"></p>
+<button type="button" id="upFolder">Parent folder</button>
+<div id="directories"></div>
+<div class="grid">
+<button type="button" id="cancelFolder">Cancel</button>
+<button type="button" id="selectFolder" class="primary">Choose this folder</button>
+</div>
+</dialog>
 </body>
 </html>

@@ -21,6 +21,8 @@ use tokio_rustls::{
 };
 
 struct Request {
+    workspace: String,
+    enabled: Arc<std::sync::atomic::AtomicBool>,
     job: Option<Job>,
     stream: Option<stream::Stream>,
     allowed: Box<dyn Fn() -> bool + Send>,
@@ -29,11 +31,13 @@ struct Request {
 }
 impl Request {
     fn valid(&self) -> bool {
-        Instant::now() < self.deadline && (self.allowed)()
+        self.enabled.load(Relaxed) && Instant::now() < self.deadline && (self.allowed)()
     }
 }
 #[derive(Clone)]
 pub(super) struct Peer {
+    workspace: String,
+    enabled: Arc<std::sync::atomic::AtomicBool>,
     pub tools: Vec<String>,
     pub approval: ApprovalMode,
     pub policy: String,
@@ -60,6 +64,8 @@ impl Peer {
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
             .try_send(Request {
+                workspace: self.workspace.clone(),
+                enabled: self.enabled.clone(),
                 job: Some(job),
                 stream,
                 allowed: Box::new(allowed),
@@ -138,14 +144,31 @@ pub(super) struct Hub {
     pub(super) inventory: tokio::sync::watch::Sender<()>,
     pub(super) relay_leases: Arc<LeaseMetrics>,
     workers: Arc<Mutex<HashMap<String, Peer>>>,
+    machines: Arc<Mutex<std::collections::HashSet<String>>>,
     pub(super) providers: provider::Providers,
 }
 impl Hub {
+    pub fn enable(&self, id: &str, enabled: bool) {
+        for peer in self
+            .workers
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.root == id)
+        {
+            peer.enabled.store(enabled, Relaxed);
+        }
+        self.inventory.send_replace(());
+    }
+    pub fn connected(&self, worker: &str) -> bool {
+        self.workers.lock().unwrap().contains_key(worker)
+    }
     pub fn peer(&self, worker: &str) -> Result<Peer> {
         self.workers
             .lock()
             .unwrap()
             .get(worker)
+            .filter(|p| p.enabled.load(Relaxed))
             .cloned()
             .context("offline")
     }
@@ -229,52 +252,64 @@ impl Hub {
             worker,
             presence_seconds,
             invite,
-            tools,
-            approval,
-            policy,
-            workspace,
+            workspace_count,
+            unavailable,
         } = hello
         else {
             bail!("expected hello")
         };
         ensure!(
-            workspace.len() == 64
-                && policy.len() == 64
-                && tools.len() <= 10
-                && tools.iter().filter(|s| command_kind(s).is_some()).count() <= 1
-                && tools.iter().all(|s| matches!(
-                    s.as_str(),
-                    "read"
-                        | "list"
-                        | "search"
-                        | "powershell"
-                        | "shell"
-                        | "sandbox"
-                        | "patch"
-                        | "test"
-                        | "range"
-                        | "transfer"
-                        | "desktop"
-                        | "terminal"
-                )),
-            "invalid inventory"
+            workspace_count.saturating_add(unavailable.len()) <= 256,
+            "Too many workspaces"
         );
-        let binding = enroll(&mut db, &worker, &pin, &workspace, invite)?;
-        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
-        let peer = Peer {
-            tx,
-            tools,
-            approval,
-            policy,
-            root: binding.clone(),
-        };
-        {
+        let workspaces = timeout(LEASE, async {
+            let mut items = Vec::with_capacity(workspace_count);
+            for _ in 0..workspace_count {
+                let Packet::Workspace { offer } = receive(&mut ws).await? else {
+                    bail!("Expected workspace")
+                };
+                items.push(offer);
+            }
+            Ok::<_, anyhow::Error>(items)
+        })
+        .await??;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Request>(32);
+        let (binding, registered) = {
             let mut peers = self.workers.lock().unwrap();
-            ensure!(!peers.contains_key(&worker), "already connected");
-            peers.insert(worker.clone(), peer.clone());
-        }
+            ensure!(
+                !self.machines.lock().unwrap().contains(&worker)
+                    && workspaces.iter().all(|w| !peers.contains_key(&w.name)),
+                "already connected"
+            );
+            let binding = enroll(&mut db, &worker, &pin, &workspaces, &unavailable, invite)?;
+            let mut registered = Vec::new();
+            for item in workspaces {
+                let (root, enabled): (String, bool) = db.query_row(
+                    "SELECT binding,enabled FROM workspaces WHERE machine=? AND name=?",
+                    params![worker, item.name],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                let peer = Peer {
+                    tx: tx.clone(),
+                    tools: item.tools,
+                    approval: item.approval,
+                    policy: item.policy,
+                    workspace: item.name.clone(),
+                    root,
+                    enabled: Arc::new(std::sync::atomic::AtomicBool::new(enabled)),
+                };
+                registered.push((item.name, peer));
+            }
+            self.machines.lock().unwrap().insert(worker.clone());
+            peers.extend(registered.iter().cloned());
+            (binding, registered)
+        };
         self.inventory.send_replace(());
-        let registered = worker.clone();
+        let machine = worker.clone();
+        let names = registered
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
         let result = async move {
             send(&mut ws, &Packet::Welcome { local_uid }).await?;
             let mut channel = Channel {
@@ -287,11 +322,10 @@ impl Hub {
                 },
             };
             let path = dir.to_owned();
-            let w = worker.clone();
             tokio::task::spawn_blocking(move || {
-                if reconcile(&path, &w, peer).is_err() {
+                for (w,peer) in registered {if peer.enabled.load(Relaxed) && reconcile(&path, &w, peer).is_err() {
                     eprintln!("Worker reconciliation interrupted");
-                }
+                }}
             });
             let mut tick = interval(TICK);
             let mut presence = Presence::new(presence_seconds);
@@ -325,7 +359,7 @@ impl Hub {
                         let id = Uuid::new_v4();
                         // Keep the guard but release the argument buffer once sent.
                         let job = request.job.take().context("missing job")?;
-                        channel.send(&Packet::Start { id, job: Box::new(job) }).await?;
+                        channel.send(&Packet::Start { id, workspace:request.workspace.clone(), job: Box::new(job) }).await?;
                         if relayed { self.relay_leases.starts.fetch_add(1, Relaxed); }
                         active = Some((id, request));
                     }
@@ -356,7 +390,13 @@ impl Hub {
             }
         }
         .await;
-        self.workers.lock().unwrap().remove(&registered);
+        {
+            let mut peers = self.workers.lock().unwrap();
+            self.machines.lock().unwrap().remove(&machine);
+            for name in names {
+                peers.remove(&name);
+            }
+        }
         self.inventory.send_replace(());
         result
     }
@@ -375,35 +415,108 @@ fn enroll(
     db: &mut Connection,
     worker: &str,
     pin: &str,
-    workspace: &str,
+    workspaces: &[WorkspaceOffer],
+    unavailable: &[String],
     invite: Option<String>,
 ) -> Result<String> {
+    use rusqlite::OptionalExtension;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if let Some(secret) = invite {
-        let changed = tx.execute(
-            "UPDATE workers SET workspace=?,invite=NULL,expires=NULL
-            WHERE name=? AND fingerprint=? AND invite=? AND expires>?
-            AND (workspace IS NULL OR workspace=?)",
-            params![
-                workspace,
-                worker,
-                pin,
-                digest(secret),
-                now() as i64,
-                workspace
-            ],
-        )?;
-        ensure!(changed == 1, "invalid invitation");
-    } else {
-        tx.query_row(
-            "SELECT 1 FROM workers WHERE name=? AND fingerprint=? AND workspace=? AND invite IS NULL",
-            params![worker, pin, workspace],
-            |_| Ok(()),
-        )?;
+        ensure!(tx.execute("UPDATE workers SET invite=NULL,expires=NULL WHERE name=? AND fingerprint=? AND invite=? AND expires>?",
+            params![worker,pin,digest(secret),now() as i64])?==1,"invalid invitation");
     }
-    let binding = tx.query_row("SELECT binding FROM workers WHERE name=?", [worker], |r| {
-        r.get(0)
-    })?;
+    let binding = tx.query_row(
+        "SELECT binding FROM workers WHERE name=? AND fingerprint=? AND invite IS NULL",
+        params![worker, pin],
+        |r| r.get(0),
+    )?;
+    ensure!(workspaces.len() <= 256, "invalid inventory");
+    ensure!(
+        !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspaces WHERE name=?1 AND machine<>?1)",
+            [worker],
+            |r| r.get::<_, bool>(0)
+        )?,
+        "Reserved machine name"
+    );
+    // A models-only machine consumes its invitation without retaining
+    // provisional permissions for a folder it did not offer.
+    let mut seen = std::collections::HashSet::new();
+    for id in unavailable {
+        name(id)?;
+        ensure!(seen.insert(id.as_str()), "Duplicate workspace");
+    }
+    if !seen.contains(worker) && !workspaces.iter().any(|w| w.name == worker) {
+        tx.execute("DELETE FROM grants WHERE worker=?", [worker])?;
+    }
+    for item in workspaces {
+        name(&item.name)?;
+        let label = display_label(&item.label)?;
+        ensure!(
+            seen.insert(item.name.as_str())
+                && item.root.len() == 64
+                && item.policy.len() == 64
+                && item.tools.len() <= 12
+                && item
+                    .tools
+                    .iter()
+                    .filter(|s| command_kind(s).is_some())
+                    .count()
+                    <= 1
+                && item.tools.iter().all(|s| matches!(
+                    s.as_str(),
+                    "read"
+                        | "list"
+                        | "search"
+                        | "powershell"
+                        | "shell"
+                        | "sandbox"
+                        | "patch"
+                        | "test"
+                        | "range"
+                        | "transfer"
+                        | "desktop"
+                        | "terminal"
+                )),
+            "invalid inventory"
+        );
+        let prior: Option<(String, String)> = tx
+            .query_row(
+                "SELECT machine,root FROM workspaces WHERE name=?",
+                [&item.name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((owner, root)) = prior {
+            ensure!(
+                owner == worker && root == item.root,
+                "workspace identity changed"
+            );
+        } else {
+            // Only the name approved at enrollment can consume preexisting grants.
+            if item.name != worker {
+                ensure!(item.name.starts_with("ws-") && !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM workers WHERE name=?1 UNION ALL SELECT 1 FROM grants WHERE worker=?1)",
+                    [&item.name],|r|r.get::<_,bool>(0))?,"reserved workspace");
+            }
+            tx.execute(
+                "INSERT INTO workspaces(name,machine,root,label) VALUES(?,?,?,?)",
+                params![item.name, worker, item.root, label],
+            )?;
+            if item.name != worker {
+                workspaces::grant_owner(&tx, &item.name)?;
+            }
+        }
+    }
+    let previous = tx
+        .prepare("SELECT name FROM workspaces WHERE machine=?")?
+        .query_map([worker], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in previous {
+        if !seen.contains(id.as_str()) {
+            tx.execute("DELETE FROM workspaces WHERE name=?", [id])?;
+        }
+    }
     tx.commit()?;
     Ok(binding)
 }
@@ -477,26 +590,122 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut db = state::init(&dir.path().canonicalize()?)?;
         db.execute(
-            "INSERT INTO workers(name,fingerprint,cert,invite,expires,workspace) VALUES('alpha','pin',X'00',?,0,NULL)",
+            "INSERT INTO workers(name,fingerprint,cert,invite,expires) VALUES('alpha','pin',X'00',?,0)",
             [digest("ticket")],
         )?;
+        let offer = |path: &str| {
+            [WorkspaceOffer {
+                name: "alpha".into(),
+                label: "A".into(),
+                root: digest(path),
+                policy: digest("policy"),
+                tools: vec![],
+                approval: ApprovalMode::Ask,
+            }]
+        };
         let ticket = || Some("ticket".to_owned());
-        assert!(enroll(&mut db, "alpha", "pin", "root", ticket()).is_err());
+        assert!(enroll(&mut db, "alpha", "pin", &offer("root"), &[], ticket()).is_err());
         db.execute("UPDATE workers SET expires=?", [now() as i64 + 30_000])?;
-        assert!(enroll(&mut db, "alpha", "pin", "root", None).is_err());
-        assert!(enroll(&mut db, "alpha", "other", "root", ticket()).is_err());
-        assert!(enroll(&mut db, "unknown", "pin", "root", ticket()).is_err());
-        enroll(&mut db, "alpha", "pin", "root", ticket())?;
-        assert!(enroll(&mut db, "alpha", "pin", "root", ticket()).is_err());
-        assert!(enroll(&mut db, "alpha", "pin", "new-root", None).is_err());
-        let binding = enroll(&mut db, "alpha", "pin", "root", None)?;
+        assert!(enroll(&mut db, "alpha", "pin", &offer("root"), &[], None).is_err());
+        assert!(enroll(&mut db, "alpha", "other", &offer("root"), &[], ticket()).is_err());
+        assert!(enroll(&mut db, "unknown", "pin", &offer("root"), &[], ticket()).is_err());
+        enroll(&mut db, "alpha", "pin", &offer("root"), &[], ticket())?;
+        assert!(enroll(&mut db, "alpha", "pin", &offer("root"), &[], ticket()).is_err());
+        assert!(enroll(&mut db, "alpha", "pin", &offer("new-root"), &[], None).is_err());
+        let binding = enroll(&mut db, "alpha", "pin", &offer("root"), &[], None)?;
         state::admin(&dir.path().canonicalize()?, "unpair", &["alpha"])?;
         assert!(check(&db, "alpha", "pin", &binding).is_err());
         db.execute(
-            "INSERT INTO workers(name,fingerprint,cert,workspace) VALUES('alpha','pin',X'00','root')",
+            "INSERT INTO workers(name,fingerprint,cert) VALUES('alpha','pin',X'00')",
             [],
         )?;
         assert!(check(&db, "alpha", "pin", &binding).is_err());
+        Ok(())
+    }
+    #[test]
+    fn inventory_is_atomic_and_scoped_to_the_enrolled_machine() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = state::init(&dir.path().canonicalize()?)?;
+        db.execute_batch(
+            "INSERT INTO workers(name,fingerprint,cert) VALUES('one','1',X'00'),('two','2',X'01');
+            INSERT INTO accounts(name,uid,owner) VALUES('alex','owner',1);",
+        )?;
+        let offer = |name: &str| WorkspaceOffer {
+            name: name.into(),
+            label: "Folder".into(),
+            root: digest(name),
+            tools: vec!["read".into()],
+            approval: ApprovalMode::Ask,
+            policy: digest("policy"),
+        };
+        enroll(
+            &mut db,
+            "one",
+            "1",
+            &[offer("one"), offer("ws-a")],
+            &[],
+            None,
+        )?;
+        enroll(&mut db, "two", "2", &[], &[], None)?;
+        assert!(
+            enroll(
+                &mut db,
+                "two",
+                "2",
+                &[offer("ws-b"), offer("ws-a")],
+                &[],
+                None
+            )
+            .is_err()
+        );
+        assert!(
+            enroll(
+                &mut db,
+                "one",
+                "1",
+                &[offer("ws-a"), offer("ws-a")],
+                &[],
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM workspaces", [], |r| r
+                .get::<_, i64>(0))?,
+            2
+        );
+        let binding = |db: &Connection| {
+            db.query_row(
+                "SELECT binding FROM workspaces WHERE name='ws-a'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+        };
+        let first = binding(&db)?;
+        enroll(
+            &mut db,
+            "one",
+            "1",
+            &[offer("one")],
+            &["ws-a".to_owned()],
+            None,
+        )?;
+        assert_eq!(first, binding(&db)?);
+        enroll(&mut db, "one", "1", &[offer("one")], &[], None)?;
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM grants WHERE worker='ws-a'", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        enroll(
+            &mut db,
+            "one",
+            "1",
+            &[offer("one"), offer("ws-a")],
+            &[],
+            None,
+        )?;
+        assert_ne!(first, binding(&db)?);
         Ok(())
     }
     #[test]

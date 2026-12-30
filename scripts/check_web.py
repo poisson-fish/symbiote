@@ -280,7 +280,7 @@ def exercise(h, context, page, playwright):
         "/icon-192.png", "/icon-512.png", "/mark.png", "/geist.woff2"])
     assert not page.evaluate("localStorage.length || sessionStorage.length")
     page.click('[title="Show sidebar"]')
-    page.click('[title="Create workspace"]')
+    page.click('[title="Create collection"]')
     page.fill('dialog input', "Browser checks")
     page.click('dialog .primary')
     page.click("#model")
@@ -295,11 +295,11 @@ def exercise(h, context, page, playwright):
     assert not page.locator("#timeline a").count()
     assert "alpha from text" in h.requests[-1][0]["messages"][-1]["content"]
     library = h.http("/v1/sessions", headers=headers)
-    group = library["workspaces"][0]["id"]
+    group = library["collections"][0]["id"]
     chat = library["sessions"][0]
-    assert chat["workspace"] == group and chat["profile"] == "fixture"
+    assert chat["collection"] == group and chat["profile"] == "fixture"
     personal = dict(headers, Origin=h.ORIGIN, **{"X-Symbiote-Segment": "personal"})
-    assert not h.http("/v1/sessions", headers=personal)["workspaces"]
+    assert not h.http("/v1/sessions", headers=personal)["collections"]
     h.http("/v1/organize", dict(op="remove", id=group), headers=personal, status=403)
     h.http("/v1/organize", dict(op="remove", id=group), headers=headers, status=403)
     h.http("/v1/organize", dict(op="remove", id=group), who=h.ari, status=403)

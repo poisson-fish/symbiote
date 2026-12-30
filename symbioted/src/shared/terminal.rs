@@ -67,7 +67,7 @@ fn allowed(db: &Connection, c: &Client, worker: &str, root: &str) -> Result<()> 
         "denied"
     );
     db.query_row(
-        "SELECT 1 FROM workers WHERE name=? AND binding=? AND invite IS NULL",
+        "SELECT 1 FROM available_workspaces WHERE name=? AND binding=?",
         params![worker, root],
         |_| Ok(()),
     )?;

@@ -47,3 +47,8 @@ fieldset { padding:0; margin:0; border:0; min-width:0 }
 #modes input { width:16px; height:16px; flex:none; margin:3px 0 }
 #register { margin-top:0 }
 @media(max-width:520px) { #modes { grid-template-columns:1fr } }
+
+dialog { width:min(92%,540px); color:inherit; background:#15151d; padding:24px; border-radius:16px; border:1px solid #474759 }
+dialog::backdrop { background:#08080caa }
+#directories { min-height:100px; max-height:44vh; overflow:auto; margin:14px 0 }
+#directories button { display:block; width:100%; text-align:left; overflow-wrap:anywhere; margin:3px 0 }

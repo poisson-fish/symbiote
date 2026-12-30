@@ -1,16 +1,16 @@
 # Agent hosts and model selection
 
-A terminal can use several independently paired agent hosts. Each chat stays on one host with one worker workspace and one model destination. Changing a preference affects future selection. Opening a chat by ID uses its recorded host.
+A terminal can use several independently paired agent hosts. Each chat stays on one host with one workspace and one model destination. Changing a preference affects future selection. Opening a chat by ID uses its recorded host.
 
 ## Choose the roles
 
-Each role starts with a separate command and private state directory. Use separate service accounts, keys and directories outside the exported workspace, including on one computer. A combined build provides the commands without starting any service.
+A machine can host chats, share folders and offer models. The default build includes these capabilities. [Guided setup](gateway.md#guided-setup) pairs a linked machine once and starts its workspace and model connections together. Each connection uses a separate private key. The commands below also support a dedicated provider with separate state.
 
 | Role | Feature and command | Required setup |
 | --- | --- | --- |
 | Agent host | `gateway` · `symbioted shared serve "$G"` | [Start the gateway](gateway.md#start-the-gateway). Omit `profiles` to accept only separately enrolled providers. Configure direct profiles explicitly to run inference here. |
 | Provider | `remote-provider` · `symbioted shared connect-provider "$P"` | [Enroll the provider](gateway.md#enroll-a-provider) and [publish profiles](gateway.md#publish-profiles-and-pin-sessions). This is where credentials stay. |
-| Worker | `remote-worker` · `symbioted shared connect "$W"` | [Enroll the worker](gateway.md#enroll-a-worker) with a fixed root and local policy. The worker has the final decision on every tool. |
+| Worker | `remote-worker` · `symbioted shared connect "$W"` | [Enroll the worker](gateway.md#enroll-a-worker) with a fixed root and local policy per workspace. The worker has the final decision on every tool. |
 
 To run all three on one computer, build with `cargo build --locked --release -p symbioted --features remote-provider`. Start each service independently on the private network. For three computers, use [single-role builds](../README.md#build-a-single-role) with the same commands. For an offline chat without shared services, use [standalone mode](../README.md#try-it).
 

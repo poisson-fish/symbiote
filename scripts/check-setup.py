@@ -74,17 +74,26 @@ def setup(stack, role, path):
     post("info", 403)
     secret = session["token"]
     post("claim", 403)
+    post.process = process
     return post
 
 
 def exercise(root, stack):
     gateway, worker, relay, files = (root / name for name in ("gateway", "worker", "relay", "project"))
     files.mkdir()
+    os.environ["SYMBIOTE_PICKER_ROOT"] = str(root)
     run("identity", gateway, "gateway.example.test")
     for suffix in ("pem", "key"):
         (gateway / ("identity." + suffix)).rename(gateway / ("https." + suffix))
     g = setup(stack, "gateway", gateway)
     w = setup(stack, "worker", worker)
+    assert "project" in {entry["name"] for entry in w("directories")["entries"]}
+    assert w("directories",folder="project")["parent"] == ""
+    w("directories",400,folder="../")
+    w("directories",400,folder="worker")
+    if os.name != "nt":
+        (root/"alias").symlink_to(files)
+        w("directories",400,folder="alias")
     g("initialize", 400, ip="127.0.0.1", owner="ari", origin="https://gateway.example.test")
     g("initialize", ip="100.64.0.42", owner="ari", origin="https://gateway.example.test:8443")
     profile = dict(endpoint="http://example.test/v1", model="test", destination="local",
@@ -118,24 +127,26 @@ def exercise(root, stack):
     request = w("request", worker="alpha")
     assert g("preview", code=request["code"])["check"] == request["check"]
     g("approve", 400, code=request["code"], check="wrong")
-    assert not g("info")["workers"]
+    assert not g("info")["targets"]
     first = g("approve", relay=True, **request)
     reply = g("approve", relay=True, **request)
     assert first != reply
     assert w("preview", worker="alpha", code=reply["code"])["check"] == reply["check"]
     w("preview", 400, worker="beta", code=reply["code"])
     policy = dict(worker="alpha", sections=[], independent=False, patch=False, test=False)
-    w("accept", 400, workspace=str(root), **reply, **policy)
+    w("accept", 400, workspace=str(files), label=" ", **reply, **policy)
+    w("accept", 400, workspace=str(root), label="Project", **reply, **policy)
     assert not (worker / "worker.json").exists()
-    w("accept", workspace=str(files), **reply, **policy)
-    w("policy", workspace=str(root), **policy)
+    w("accept", workspace=str(files), label="Project", **reply, **policy)
+    w("policy", id="alpha", workspace=str(root), **policy)
     assert w("info")["policy"]["workspace"] == str(files)
+    assert w("info")["policy"]["label"] == "Project"
     assert w("info")["policy"]["execution"] == "disabled"
-    w("policy", 400, execution="invalid", **policy)
-    w("policy", 400, execution="host", approval="anything", **policy)
-    w("policy", execution="sandbox", approval="ask", **policy)
+    w("policy", 400, id="alpha", execution="invalid", **policy)
+    w("policy", 400, id="alpha", execution="host", approval="anything", **policy)
+    w("policy", id="alpha", execution="sandbox", approval="ask", **policy)
     assert w("info")["policy"]["execution"] == "sandbox"
-    w("policy", execution="host", approval="task", **policy)
+    w("policy", id="alpha", execution="host", approval="task", **policy)
     assert w("info")["policy"]["approval"] == "task"
     access = dict(actor="ari", segment="lab", model="chat", worker="alpha")
     g("grant", **access)
@@ -160,6 +171,27 @@ def exercise(root, stack):
         time.sleep(.1)
     assert not (worker / "invite").exists(), "Gateway did not accept the worker"
     g("approve", 400, relay=True, **request)
+    w.process.terminate()
+    w.process.wait(timeout=10)
+    w = setup(stack, "worker", worker)
+    original = w("info")["policy"]
+    additional = w("request", worker="alpha")
+    g("approve",400,**additional)
+    answer = g("approve",publish=True,**additional)
+    w("accept",worker="alpha",**answer)
+    assert w("info")["publishing"] and w("info")["policy"] == original
+    assert not (worker / "invite").exists()
+    print("Existing machine enabled publishing without changing its workspace")
+    other = root / "other"
+    other.mkdir()
+    folder_id = w("add_folder",label="Other",workspace=str(other))["id"]
+    w("policy",id=folder_id,**policy)
+    w("remove_folder",id="alpha")
+    assert w("info")["publishing"] and "workspace" not in w("info")["policy"]
+    assert w("info")["workspaces"][0]["worker"] == folder_id
+    w("remove_folder",id=folder_id)
+    assert not w("info")["workspaces"]
+    assert files.exists() and other.exists()
     print("One-use setup, origins, profiles, immutable root, relay and mTLS pairing passed")
 
 
@@ -187,15 +219,15 @@ def direct(root, stack, network):
         if cfg["combined"]:
             project = root / "combined"
             project.mkdir()
-            g("local_worker", 400, enabled=True, worker="local", workspace=str(root))
-            g("local_worker", 400, enabled=True, worker="local", workspace=str(gateway))
-            g("local_worker", enabled=True, worker="local", workspace=str(project))
-            assert g("info")["local"]["execution"] == "disabled"
-            g("local_worker", 400, enabled=True, worker="local", workspace=str(files))
-            g("local_worker", enabled=False)
-            assert not g("info")["enabled"]
-            g("local_worker", enabled=True, worker="local", workspace=str(project))
-            assert g("info")["enabled"]
+            g("local_workspace", 400, worker="local", workspace=str(root))
+            g("local_workspace", 400, worker="local", workspace=str(gateway))
+            g("local_workspace", worker="local", workspace=str(project))
+            assert g("info")["workspaces"][0]["execution"] == "disabled"
+            g("local_workspace", 400, worker="local", workspace=str(files))
+            g("local_workspace", worker="local",enabled=False)
+            assert not g("info")["workspaces"][0]["enabled"]
+            g("local_workspace", worker="local", enabled=True)
+            assert g("info")["workspaces"][0]["enabled"]
         profile = dict(endpoint="https://api.example.test/v1/", model="test", destination="hosted",
                        outbound="prompt_only", features=[], context_tokens=8192)
         g("profile", id="private", owner="ari", daily_runs=3, key="test-secret", profile=profile)
@@ -224,7 +256,7 @@ def direct(root, stack, network):
     g("approve", 400, relay=True, **request)
     reply = g("approve", **request)
     assert w("preview", worker="studio", code=reply["code"])["network"] == network
-    w("accept", worker="studio", workspace=str(files), sections=[], patch=False, test=False,
+    w("accept", worker="studio", label="Project", workspace=str(files), sections=[], patch=False, test=False,
       independent=False, **reply)
     assert w("info")["policy"]["network"] == network
     g("grant", worker="studio", actor="ari", segment="lab", model="mock")

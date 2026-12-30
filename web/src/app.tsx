@@ -1,4 +1,4 @@
-import { type JSX, createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js"
+import { type JSX, createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js"
 import { render } from "solid-js/web"
 import {
   Archive,
@@ -8,10 +8,9 @@ import {
   Cpu,
   Ellipsis,
   Folder,
-  FolderOpen,
+  Layers,
   Menu,
   MessageSquare,
-  Monitor,
   PanelLeft,
   PanelRight,
   Pin,
@@ -27,7 +26,7 @@ import { createChat, type Chat } from "./chat"
 import { Composer } from "./Composer"
 import { Dialog, type Panel } from "./Dialogs"
 import { gateway } from "./gateway"
-import { titleOf, type Account, type Connect, type Session, type Workspace } from "./model"
+import { titleOf, type Account, type Connect, type Session, type Collection } from "./model"
 import { Transcript } from "./Transcript"
 import mark from "./mark.png"
 import "./style.css"
@@ -52,7 +51,7 @@ function Details(props: { chat: Chat; gatewayName?: string; close: () => void; m
         <section>
           <h3>
             <Server />
-            Gateway
+            Chat host
           </h3>
           <Show when={props.machine} fallback={<p>{props.gatewayName || c.data()?.agent_host.origin}</p>}>
             <button class="menu mb-1 px-0" onClick={() => props.machine?.()}>
@@ -96,17 +95,17 @@ function Details(props: { chat: Chat; gatewayName?: string; close: () => void; m
         </section>
         <section>
           <h3>
-            <Monitor />
-            Worker
+            <Folder />
+            Workspace
           </h3>
           <Show when={props.machine && c.worker()}>
             <button class="menu px-0" onClick={() => props.machine?.(c.worker()!.worker)}>
-              <span class="truncate">{c.worker()?.worker}</span> <ChevronRight size={14} />
+              <span class="truncate">{c.workspaceName(c.worker()?.worker)}</span> <ChevronRight size={14} />
             </button>
           </Show>
           <Show when={!props.machine}>
             <p>
-              {c.worker()?.worker} · {c.worker()?.online ? "Online" : "Offline"}
+              {c.workspaceName(c.worker()?.worker)} · {c.worker()?.online ? "Online" : "Offline"}
             </p>
             <p>{c.worker()?.tools.join(" · ")}</p>
             <Show when={c.id() && c.worker()?.online && c.worker()?.sections.length}>
@@ -115,7 +114,7 @@ function Details(props: { chat: Chat; gatewayName?: string; close: () => void; m
                 class="mt-4"
                 onToggle={(e) => c.setSection(e.currentTarget.open ? c.worker()?.sections[0] || "" : "")}
               >
-                <summary class="text-lilac">Inspect worker</summary>
+                <summary class="text-lilac">Inspect machine</summary>
                 <select
                   aria-label="Live section"
                   value={c.section()}
@@ -181,7 +180,116 @@ export type ChatHost = {
   background: boolean
   returnToChat: () => void
   machine: MachineLink
+  switcher: (chat: Chat) => JSX.Element
+  workspaceSettings: (worker: string, name: string) => JSX.Element
+  addFolder: () => JSX.Element
   attach: (chat: Chat, account: () => void) => () => void
+}
+
+function WorkspaceList(props: { chat: Chat; host?: ChatHost; select: (worker: string) => void }) {
+  const c = props.chat
+  const [search, setSearch] = createSignal("")
+  const query = () => search().trim().toLowerCase()
+  const matches = createMemo(() => {
+    const q = query()
+    return q ? c.workers().filter((w) => c.workspaceName(w.worker).toLowerCase().includes(q)) : c.workers()
+  })
+  createEffect(
+    on(
+      () => c.worker()?.worker,
+      (id) => {
+        if (id && query() && !matches().some((w) => w.worker === id)) setSearch("")
+      },
+    ),
+  )
+  let list!: HTMLDivElement
+
+  // Keep a selection made in the composer visible without scrolling the entire sidebar.
+  createEffect(() => {
+    const id = c.worker()?.worker
+    if (!id || !matches().some((w) => w.worker === id)) return
+    queueMicrotask(() => {
+      const row = list.querySelector<HTMLElement>("[aria-current=true]")?.parentElement
+      if (!row) return
+      if (row.offsetTop < list.scrollTop) list.scrollTop = row.offsetTop
+      else if (row.offsetTop + row.offsetHeight > list.scrollTop + list.clientHeight)
+        list.scrollTop = row.offsetTop + row.offsetHeight - list.clientHeight
+    })
+  })
+  return (
+    <section aria-label="Workspaces">
+      <div class="eyebrow">
+        Workspaces
+        <Show when={c.workers().length > 5}>
+          <span class="ml-auto pr-3 tabular-nums">
+            {query() ? matches().length + " / " : ""}
+            {c.workers().length}
+          </span>
+        </Show>
+      </div>
+      <Show when={c.workers().length > 5 || search()}>
+        <input
+          class="field my-1 w-full text-sm"
+          type="search"
+          aria-label="Search workspaces"
+          placeholder="Search workspaces"
+          value={search()}
+          onInput={(e) => setSearch(e.currentTarget.value)}
+        />
+      </Show>
+      <div ref={list} class="workspace-list relative max-h-[30dvh] overflow-y-auto">
+        <For
+          each={matches()}
+          fallback={
+            <p class="px-3 py-2 text-xs text-muted">
+              {c.workers().length
+                ? "No matching workspaces"
+                : c.data() || !c.segment()
+                  ? "No workspaces yet"
+                  : "Syncing workspaces…"}
+            </p>
+          }
+        >
+          {(w) => {
+            const name = () => c.workspaceName(w.worker)
+            return (
+              <div class="workspace-row">
+                <button
+                  class="menu"
+                  aria-label={name()}
+                  aria-current={c.worker()?.worker === w.worker ? "true" : undefined}
+                  title={
+                    !w.online
+                      ? "Workspace offline"
+                      : !w.models.length
+                        ? "No models available"
+                        : "New session on " + name()
+                  }
+                  disabled={!c.ready() || c.sending()}
+                  onClick={() => props.select(w.worker)}
+                >
+                  <Folder size={16} />
+                  <span class="min-w-0 py-1">
+                    <span class="block truncate">{w.label || w.worker}</span>
+                    <Show when={c.workspaceSource(w.worker)}>
+                      {(source) => <span class="block truncate text-xs text-muted">{source()}</span>}
+                    </Show>
+                  </span>
+                  <Show when={!w.online}>
+                    <span class="ml-auto text-xs text-muted">
+                      {w.enabled === false ? "Paused" : "Offline"}
+                    </span>
+                  </Show>
+                </button>
+                {props.host?.workspaceSettings(w.worker, name())}
+              </div>
+            )
+          }}
+        </For>
+      </div>
+      {props.host?.addFolder()}
+    </section>
+  )
 }
 
 export function App(props: {
@@ -190,7 +298,6 @@ export function App(props: {
   demo?: boolean
   host?: ChatHost
   brand?: JSX.Element
-  machines?: (chat: Chat, close: () => void, pick: (name: string) => void) => JSX.Element
   navigation?: (chat: Chat) => JSX.Element
   gatewayName?: string
   disconnected?: boolean
@@ -199,18 +306,18 @@ export function App(props: {
   const c = createChat(props.account, props.connect, () => !!props.disconnected, props.initialDraft)
   const { open: sidebar, setOpen: setSidebar, closeMobile } = props.host?.sidebar ?? createSidebar()
   const [details, setDetails] = createSignal(false)
-  const [modal, setModal] = createSignal<{ panel: Panel; space?: Workspace; item?: Session }>()
+  const [modal, setModal] = createSignal<{ panel: Panel; space?: Collection; item?: Session }>()
   const [filter, setFilter] = createSignal("")
   const group = () => c.spaces().find((s) => s.id === c.group())
   const currentTitle = () => (c.session() ? titleOf(c.session()!) : "New session")
   const close = () => setModal(undefined)
-  function panel(panel: Panel, space?: Workspace, item?: Session) {
+  function panel(panel: Panel, space?: Collection, item?: Session) {
     setModal({ panel, space, item })
   }
-  function select(item?: Session, workspace = "") {
-    if ((!item || item.session !== c.id()) && !c.open(item, workspace)) return
+  function select(item?: Session, collection = "") {
+    if ((!item || item.session !== c.id()) && !c.open(item, collection)) return
     close()
-    setFilter(workspace)
+    setFilter(collection)
     closeMobile()
     props.host?.returnToChat()
   }
@@ -222,10 +329,12 @@ export function App(props: {
   const recent = () =>
     c
       .sessions()
-      .filter((s) => !s.archived && (!filter() || filter() === s.workspace))
+      .filter(
+        (s) => !s.archived && s.worker === c.worker()?.worker && (!filter() || filter() === s.collection),
+      )
       .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned))
   createEffect(() => {
-    if (!c.spaces().some((s) => s.id === filter())) setFilter("")
+    if (!c.spaces().some((s) => s.id === filter() && s.worker === c.worker()?.worker)) setFilter("")
   })
   onMount(() => {
     if (props.host) onCleanup(props.host.attach(c, () => panel("account")))
@@ -290,98 +399,97 @@ export function App(props: {
             </button>
           </div>
           <div class="min-h-0 flex-1 overflow-y-auto px-3.5 pb-3">
-            {props.machines?.(c, closeMobile, (worker) => {
-              if (c.open(undefined, "", worker)) {
+            {props.host?.switcher(c)}
+            <WorkspaceList
+              chat={c}
+              host={props.host}
+              select={(worker) => {
+                if (!c.open(undefined, "", worker)) return
                 setFilter("")
+                closeMobile()
                 props.host?.returnToChat()
-              }
-            })}
-            <div class="eyebrow">
-              Workspaces
-              <button
-                class="icon ml-auto"
-                title="Create workspace"
-                disabled={!c.ready()}
-                onClick={() => panel("space")}
-              >
-                <Plus size={16} />
-              </button>
-            </div>
-            <For
-              each={c.spaces()}
-              fallback={
-                <button class="menu" disabled={!c.ready()} onClick={() => panel("space")}>
-                  <Folder size={16} />
-                  Add workspace
-                </button>
-              }
-            >
-              {(w, i) => (
-                <div class="entry group" classList={{ selected: filter() === w.id }}>
-                  <button
-                    class="menu"
-                    disabled={c.sending()}
-                    title={w.label + " · " + w.worker}
-                    onClick={() => {
-                      if (filter() === w.id) setFilter("")
-                      else select(undefined, w.id)
-                    }}
-                  >
-                    <Folder
-                      size={17}
-                      class={["text-lilac", "text-sky-300", "text-[#eda56a]", "text-mint"][i() % 4]}
-                    />
-                    <span class="truncate">{w.label}</span>
-                  </button>
-                  <button class="icon end" title={"Manage " + w.label} onClick={() => panel("space", w)}>
-                    <Ellipsis size={16} />
-                  </button>
-                </div>
-              )}
-            </For>
-            <div class="eyebrow">
-              {filter() ? "Workspace sessions" : "Recent sessions"}
-              <Show when={filter()}>
-                <button class="icon ml-auto" title="All sessions" onClick={() => setFilter("")}>
-                  <X size={14} />
-                </button>
-              </Show>
-            </div>
-            <For
-              each={recent()}
-              fallback={<p class="px-2 py-2 text-[13px] text-muted">No sessions here yet</p>}
-            >
-              {(s) => (
-                <div
-                  class="entry group"
-                  classList={{ selected: !props.host?.background && c.id() === s.session }}
+              }}
+            />
+            <Show when={c.worker()}>
+              <div class="eyebrow">
+                Collections
+                <button
+                  class="icon ml-auto"
+                  title="Create collection"
+                  disabled={!c.ready()}
+                  onClick={() => panel("space")}
                 >
-                  <button
-                    class="menu"
-                    data-session={s.session}
-                    aria-current={!props.host?.background && c.id() === s.session ? "page" : undefined}
-                    title={titleOf(s)}
-                    onClick={() => select(s)}
-                  >
-                    {s.active ? (
-                      <CircleDot size={15} class="animate-pulse text-mint" />
-                    ) : s.pinned ? (
-                      <Pin size={14} />
-                    ) : (
-                      <MessageSquare size={15} />
-                    )}
-                    <span class="truncate">{titleOf(s)}</span>
+                  <Plus size={16} />
+                </button>
+              </div>
+              <For each={c.spaces().filter((w) => w.worker === c.worker()?.worker)}>
+                {(w, i) => (
+                  <div class="entry group" classList={{ selected: filter() === w.id }}>
+                    <button
+                      class="menu"
+                      disabled={c.sending()}
+                      title={w.label + " · " + c.workspaceName(w.worker)}
+                      onClick={() => {
+                        if (filter() === w.id) setFilter("")
+                        else select(undefined, w.id)
+                      }}
+                    >
+                      <Layers
+                        size={17}
+                        class={["text-lilac", "text-sky-300", "text-[#eda56a]", "text-mint"][i() % 4]}
+                      />
+                      <span class="truncate">{w.label}</span>
+                    </button>
+                    <button class="icon end" title={"Manage " + w.label} onClick={() => panel("space", w)}>
+                      <Ellipsis size={16} />
+                    </button>
+                  </div>
+                )}
+              </For>
+              <div class="eyebrow">
+                {filter() ? "Collection sessions" : "Recent sessions"}
+                <Show when={filter()}>
+                  <button class="icon ml-auto" title="All sessions" onClick={() => setFilter("")}>
+                    <X size={14} />
                   </button>
-                  <button
-                    class="icon end"
-                    title={"Manage " + titleOf(s)}
-                    onClick={() => panel("session", undefined, s)}
+                </Show>
+              </div>
+              <For
+                each={recent()}
+                fallback={<p class="px-2 py-2 text-[13px] text-muted">No sessions here yet</p>}
+              >
+                {(s) => (
+                  <div
+                    class="entry group"
+                    classList={{ selected: !props.host?.background && c.id() === s.session }}
                   >
-                    <Ellipsis size={16} />
-                  </button>
-                </div>
-              )}
-            </For>
+                    <button
+                      class="menu"
+                      data-session={s.session}
+                      aria-current={!props.host?.background && c.id() === s.session ? "page" : undefined}
+                      title={titleOf(s)}
+                      onClick={() => select(s)}
+                    >
+                      {s.active ? (
+                        <CircleDot size={15} class="animate-pulse text-mint" />
+                      ) : s.pinned ? (
+                        <Pin size={14} />
+                      ) : (
+                        <MessageSquare size={15} />
+                      )}
+                      <span class="truncate">{titleOf(s)}</span>
+                    </button>
+                    <button
+                      class="icon end"
+                      title={"Manage " + titleOf(s)}
+                      onClick={() => panel("session", undefined, s)}
+                    >
+                      <Ellipsis size={16} />
+                    </button>
+                  </div>
+                )}
+              </For>
+            </Show>
             <button class="menu mt-3" onClick={() => panel("archive")}>
               <Archive size={16} />
               Archived
@@ -413,7 +521,7 @@ export function App(props: {
           <Show when={group()}>
             {(g) => (
               <div class="hidden min-w-0 max-w-[34%] items-center gap-2 text-muted md:flex">
-                <FolderOpen size={16} />
+                <Layers size={16} />
                 <button class="truncate" onClick={() => panel("space", g())}>
                   {g().label}
                 </button>
@@ -437,7 +545,7 @@ export function App(props: {
                 : props.demo
                   ? "Local demo"
                   : c.ready() || (c.data() && navigator.onLine)
-                    ? props.gatewayName || "Gateway online"
+                    ? props.gatewayName || "Chat host online"
                     : navigator.onLine
                       ? "Connecting"
                       : "Offline"}
@@ -495,7 +603,7 @@ export function App(props: {
           <Dialog
             gatewayName={props.gatewayName}
             embedded={!!props.host}
-            hosted={!!props.machines && !props.demo}
+            hosted={!!props.host && !props.demo}
             {...m}
             chat={c}
             close={close}

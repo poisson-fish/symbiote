@@ -56,7 +56,7 @@ pub(super) fn command(dir: &Path, op: &str, input: &Value) -> Result<Value> {
 }
 
 pub(super) fn approve(dir: &Path, input: &Value, preview: bool) -> Result<Value> {
-    let cfg: state::Config = serde_json::from_slice(&read(&dir.join("gateway.json"))?)?;
+    let cfg: state::Config = state::config(dir)?;
     ensure!(
         matches!(cfg.network, Network::Lan | Network::Nexus),
         "Chat clients require LAN or Nexus mode"

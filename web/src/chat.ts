@@ -20,7 +20,7 @@ import {
   type Session,
 } from "./model"
 
-const empty = (): Library => ({ sessions: [], workspaces: [] })
+const empty = (): Library => ({ sessions: [], collections: [] })
 const visible = () => !document.hidden && navigator.onLine
 export type Chat = ReturnType<typeof createChat>
 export function createChat(
@@ -51,9 +51,32 @@ export function createChat(
   const [section, setSection] = createSignal("")
   const [report, setReport] = createSignal("")
   const sessions = () => library().sessions
-  const spaces = () => library().workspaces
+  const spaces = () => library().collections
   const session = createMemo(() => sessions().find((s) => s.session === id()))
-  const workers = () => data()?.workers.filter((w) => !w.tools.includes("phone-file")) || []
+  const workers = createMemo(() => data()?.workers.filter((w) => !w.tools.includes("phone-file")) || [])
+  const names = createMemo(() => {
+    const entries = workers().map((w) => {
+      const label = w.label || w.worker
+      const source = w.machine !== label ? w.machine : undefined
+      return { w, source, name: source ? label + " · " + source : label }
+    })
+    const counts = new Map<string, number>()
+    for (const { name } of entries) counts.set(name, (counts.get(name) || 0) + 1)
+    return new Map(
+      entries.map(({ w, source, name }) => {
+        const suffix = counts.get(name) === 1 ? "" : w.workspace_id.slice(0, 8)
+        return [
+          w.worker,
+          {
+            name: suffix ? name + " · " + suffix : name,
+            source: [source, suffix].filter(Boolean).join(" · "),
+          },
+        ]
+      }),
+    )
+  })
+  const workspaceName = (id?: string) => names().get(id || "")?.name || "Workspace"
+  const workspaceSource = (id: string) => names().get(id)?.source
   const worker = createMemo(() => workers().find((w) => w.worker === workerId()))
   const model = createMemo(() => worker()?.models.find((m) => m.selector === profile()))
   const route = createMemo(() => routeFor(data(), worker(), model()))
@@ -77,7 +100,7 @@ export function createChat(
   // A dashboard launch can request only a blank draft. Discovery, passkey
   // authentication and every target selection remain local to this gateway.
   if (location.hash === "#new") window.history.replaceState(null, "", location.pathname + location.search)
-  let draftChoice: string | undefined
+  let draftChoice: string | undefined, draftRoot: string | undefined
   const clearReview = () => {
     reviewId++
     setReview(undefined)
@@ -111,12 +134,13 @@ export function createChat(
     setWorkerId(worker)
     setProfile(selector ?? workers().find((w) => w.worker === worker)?.models[0]?.selector ?? "")
     draftChoice = route()?.choice
+    draftRoot = route()?.workspace_id
   }
   function select(item?: Session) {
     if (id() !== (item?.session || "")) clearChat()
     setId(item?.session || "")
     if (item) {
-      setGroup(item.workspace || "")
+      setGroup(item.collection || "")
       choose(item.worker, item.profile)
     } else if (!workerId()) {
       choose((workers().find((w) => w.online && w.models.length) || workers()[0])?.worker || "")
@@ -171,7 +195,7 @@ export function createChat(
     pause()
     if (!visible() || disposed || disconnected()) return
     if (!segment()) {
-      setStatus("No segments available. Ask the gateway owner for worker access.")
+      setStatus("No segments available. Ask the machine owner for workspace access.")
       return
     }
     setStatus(data() ? "Syncing…" : "Opening chat…")
@@ -198,9 +222,9 @@ export function createChat(
       }
       select(item)
       if (!item) {
-        if (route()?.choice !== draftChoice) {
+        if (route()?.choice !== draftChoice || route()?.workspace_id !== draftRoot) {
           setProfile("")
-          setError("The provider changed. Select a provider to confirm the destination.")
+          setError("The workspace or model changed. Confirm your selection before sending.")
         }
         setReady(true)
         setStatus("")
@@ -220,7 +244,7 @@ export function createChat(
       retry = window.setTimeout(() => void reload(wanted), 1000)
     }
   }
-  function open(item?: Session, workspace = "", worker = "", selector?: string) {
+  function open(item?: Session, collection = "", worker = "", selector?: string) {
     if (sending() || !discardDraft()) return false
     initial = false
     batch(() => {
@@ -228,10 +252,10 @@ export function createChat(
       setText("")
       setFiles([])
       clearChat()
-      setGroup(workspace)
+      setGroup(collection)
       setId(item?.session || "")
       if (!item) {
-        const source = spaces().find((w) => w.id === workspace)?.worker || worker || workerId()
+        const source = spaces().find((w) => w.id === collection)?.worker || worker || workerId()
         choose(source, selector ?? (source === workerId() && model() ? profile() : undefined))
       }
       void reload(item?.session || "")
@@ -260,7 +284,7 @@ export function createChat(
     const list = await connection.list()
     if (epoch !== version) return
     setLibrary(list)
-    if (id()) setGroup(session()?.workspace || "")
+    if (id()) setGroup(session()?.collection || "")
     else if (!spaces().some((w) => w.id === group())) setGroup("")
     return result.id
   }
@@ -287,7 +311,7 @@ export function createChat(
             session: selected,
             pinned: false,
             archived: false,
-            workspace: group(),
+            collection: group(),
           })
       }
       if (epoch !== version) return
@@ -400,6 +424,8 @@ export function createChat(
     sessions,
     session,
     workers,
+    workspaceName,
+    workspaceSource,
     worker,
     model,
     route,

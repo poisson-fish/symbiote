@@ -56,7 +56,7 @@ pub(super) fn desktop(dir: &Path) -> Result<()> {
         )?;
     }
     let guard = lock(dir)?;
-    let cfg: state::Config = serde_json::from_slice(&read(&dir.join("gateway.json"))?)?;
+    let cfg: state::Config = state::config(dir)?;
     ensure!(
         cfg.network == Network::Nexus,
         "Keep the original network mode"
@@ -139,20 +139,18 @@ pub(super) fn pending(db: &Connection) -> Result<bool> {
 
 pub(super) struct Manager {
     pub desktop: bool,
-    pub worker: watch::Sender<bool>,
     pub changes: watch::Sender<u64>,
     writer: tokio::sync::Mutex<()>,
     prompt: Arc<Mutex<Option<std::time::Instant>>>,
 }
 impl Manager {
-    pub fn new(db: &Connection, local: bool) -> Result<Self> {
+    pub fn new(db: &Connection) -> Result<Self> {
         Ok(Self {
             desktop: db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM settings WHERE name=?)",
                 [MARKER],
                 |r| r.get(0),
             )?,
-            worker: watch::channel(local).0,
             changes: watch::channel(0).0,
             writer: Default::default(),
             prompt: Default::default(),
@@ -288,13 +286,28 @@ enum Action {
     },
     #[cfg(feature = "remote-worker")]
     ChooseFolder {},
+    Pair {
+        code: String,
+        check: Option<String>,
+        publish: bool,
+    },
     #[cfg(feature = "remote-worker")]
-    Detach {},
-    #[cfg(feature = "remote-worker")]
-    Worker {
+    Detach {
+        id: String,
+    },
+    Rename {
+        id: String,
+        label: String,
+    },
+    Hosting {
+        enabled: bool,
+    },
+    Workspace {
+        id: String,
         enabled: bool,
     },
     Member {
+        id: String,
         account: Uuid,
         enabled: bool,
     },
@@ -310,40 +323,33 @@ pub(super) struct Command {
     operation: Action,
     revision: Option<u64>,
 }
-fn project(dir: &Path) -> Result<Option<String>> {
-    let path = dir.join("local-worker/worker.json");
-    if !path.try_exists()? {
-        return Ok(None);
-    }
-    let worker: Value = serde_json::from_slice(&read(&path)?)?;
-    Ok(Some(
-        worker["worker"]
-            .as_str()
-            .context("Missing worker")?
-            .to_owned(),
-    ))
+fn resolve(db: &Connection, id: &str) -> Result<String> {
+    Ok(db.query_row(
+        "SELECT name FROM available_workspaces WHERE binding=?",
+        [id],
+        |r| r.get(0),
+    )?)
 }
 
-// Drop access before retiring the worker identity. A failed file move
-// leaves a paused project that can be detached again, never a new grant.
-// Only daemon-owned state moves. The selected directory is never modified.
+fn cleanup(db: &Connection) -> Result<()> {
+    db.execute("DELETE FROM clients WHERE actor IN (SELECT a.name FROM accounts a JOIN managed_members m USING(uid)
+        WHERE NOT EXISTS(SELECT 1 FROM grants WHERE actor=a.name))",[])?;
+    Ok(())
+}
+
 #[cfg(feature = "remote-worker")]
-fn detach(app: &api::App, db: &mut Connection, owner: &Owner, key: &str) -> Result<()> {
-    let worker = project(&app.dir)?.context("No local project")?;
-    ensure!(
-        !*app.manager.worker.borrow() && app.hub.peer(&worker).is_err(),
-        "Pause the project first"
-    );
-    let local = app.dir.join("local-worker");
-    let _guard = lock(&local)?;
-    let retired = private_dir(&app.dir.join("retired"))?.join(Uuid::new_v4().to_string());
+fn detach(app: &api::App, db: &mut Connection, owner: &Owner, key: &str, id: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     owner.check(&tx, Some(key))?;
-    tx.execute("DELETE FROM clients WHERE id IN (SELECT client FROM nexus_access JOIN managed_members USING(uid))", [])?;
-    tx.execute("DELETE FROM grants WHERE worker=?", [&worker])?;
-    tx.execute("DELETE FROM workers WHERE name=?", [&worker])?;
+    let (worker,directory):(String,String)=tx.query_row("SELECT name,directory FROM workspaces WHERE binding=? AND NOT enabled AND directory IS NOT NULL",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    ensure!(!app.hub.connected(&worker), "Wait until paused");
+    let local = app.dir.join(directory);
+    let _guard = lock(&local)?;
+    tx.execute("DELETE FROM workers WHERE name=?", [worker])?;
+    cleanup(&tx)?;
     tx.commit()?;
-    std::fs::rename(local, retired)?;
+    drop(_guard);
+    std::fs::rename(local, private_dir(&app.dir.join("retired"))?.join(id))?;
     Ok(())
 }
 
@@ -356,13 +362,27 @@ fn describe(app: &api::App, db: &Connection, owner: &Owner, key: &str) -> Result
             Ok(json!({"id":r.get::<_,String>(0)?,"approved":r.get::<_,i64>(1)?}))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
-    let members=db.prepare("SELECT account FROM managed_members m JOIN nexus_access n ON m.uid=n.uid ORDER BY account")?
-        .query_map([],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
-    let worker = project(&app.dir)?;
+    let mut grants = db.prepare(
+        "SELECT m.account FROM managed_members m JOIN accounts a USING(uid)
+      JOIN grants g ON g.actor=a.name JOIN nexus_access n ON n.uid=m.uid
+      WHERE g.worker=? AND g.segment='lab' AND g.permission='member' ORDER BY m.account",
+    )?;
+    let mut workspaces = vec![];
+    let mut stmt=db.prepare("SELECT name,binding,label,enabled,directory IS NOT NULL,machine FROM available_workspaces ORDER BY label COLLATE NOCASE,name")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let worker: String = row.get(0)?;
+        let members = grants
+            .query_map([&worker], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let local: bool = row.get(4)?;
+        workspaces.push(json!({"id":row.get::<_,String>(1)?,"worker":worker,"label":row.get::<_,String>(2)?,
+         "enabled":row.get::<_,bool>(3)?,"local":local,"machine":(!local).then(||row.get::<_,String>(5)).transpose()?,
+         "online":if local{app.hub.connected(&worker)}else{app.hub.peer(&worker).is_ok()},"members":members}));
+    }
     Ok(
-        json!({"revision":*app.manager.changes.borrow(),"keys":keys,"current":key,"members":members,
-        "worker":worker,"enabled":*app.manager.worker.borrow(),"online":worker.as_ref().is_some_and(|w|app.hub.peer(w).is_ok()),
-        "combined":cfg!(feature="remote-worker"),"fresh":owner.fresh>=now()}),
+        json!({"revision":*app.manager.changes.borrow(),"keys":keys,"current":key,"workspaces":workspaces,
+       "hosting":state::hosting(db)?,"combined":cfg!(feature="remote-worker"),"fresh":owner.fresh>=now()}),
     )
 }
 
@@ -400,7 +420,9 @@ fn member(
             )?;
             actor
         };
-        hosted::set_access(&tx, &relay::nexus_origin()?, &actor, &principal)?;
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM nexus_access n JOIN accounts a USING(uid) WHERE a.name=? AND n.principal=?)",params![actor,principal],|r|r.get::<_,bool>(0))?{
+            hosted::set_access(&tx, &relay::nexus_origin()?, &actor, &principal)?;
+        }
         for right in ["member", "discover", "read", "history", "model-mock"] {
             tx.execute(
                 "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,?)",
@@ -409,9 +431,12 @@ fn member(
         }
     } else {
         let (uid, actor) = row.context("Unknown member")?;
-        tx.execute("DELETE FROM clients WHERE actor=?", [&actor])?;
         tx.execute("DELETE FROM browser_invites WHERE uid=?", [&uid])?;
-        tx.execute("DELETE FROM grants WHERE actor=?", [&actor])?;
+        tx.execute(
+            "DELETE FROM grants WHERE actor=? AND worker=? AND segment='lab'",
+            params![actor, worker],
+        )?;
+        cleanup(&tx)?;
     }
     tx.commit()?;
     Ok(())
@@ -449,7 +474,6 @@ pub(super) async fn execute(
     }
     #[cfg(feature = "remote-worker")]
     let selection = if matches!(cmd.operation, Action::ChooseFolder {}) {
-        ensure!(project(&app.dir)?.is_none(), "Project already attached");
         let selected = manager.ask("folder", key[..8].to_owned()).await?;
         ensure!(Path::new(&selected).is_absolute(), "No folder selected");
         Some(selected)
@@ -458,8 +482,31 @@ pub(super) async fn execute(
     };
     let mut db = state::open(&app.dir)?;
     check(&db)?;
+    let mut pairing = None;
     match cmd.operation {
         Action::Describe {} => unreachable!(),
+        Action::Pair {
+            code,
+            check,
+            publish,
+        } => {
+            ensure!(
+                owner.fresh >= now() && code.starts_with("sym1-worker-") && code.len() <= 12000,
+                "Confirm a fresh machine request"
+            );
+            let preview = check.is_none();
+            let result = setup::gateway::approve(
+                &app.dir,
+                &json!({"code":code,"check":check,"publish":publish}),
+                preview,
+            )?;
+            if preview {
+                let mut data = describe(app, &db, owner, &key)?;
+                data["pairing"] = result;
+                return Ok(data);
+            }
+            pairing = Some(result);
+        }
         Action::Trust {} => add_key(&db, &owner.client, &key)?,
         Action::Revoke { fingerprint } => {
             ensure!(
@@ -472,39 +519,49 @@ pub(super) async fn execute(
         }
         #[cfg(feature = "remote-worker")]
         Action::ChooseFolder {} => {
-            setup::gateway::configure_local(
+            workspaces::attach(
                 &app.dir,
-                &json!({"worker":"project","workspace":selection,"enabled":true}),
+                &mut db,
+                Path::new(&selection.context("No selection")?),
+                None,
+                false,
             )?;
-            manager.worker.send_replace(true);
         }
         #[cfg(feature = "remote-worker")]
-        Action::Detach {} => detach(app, &mut db, owner, &key)?,
-        #[cfg(feature = "remote-worker")]
-        Action::Worker { enabled } => {
-            let worker = project(&app.dir)?.context("No local project")?;
+        Action::Detach { id } => detach(app, &mut db, owner, &key, &id)?,
+        Action::Workspace { id, enabled } => {
             ensure!(
-                !enabled
-                    || db.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM workers WHERE name=?)",
-                        [worker],
-                        |r| r.get::<_, bool>(0)
-                    )?,
-                "Project detached"
+                db.execute(
+                    "UPDATE workspaces SET enabled=? WHERE binding=?",
+                    params![enabled, id]
+                )? == 1,
+                "Unknown workspace"
             );
-            let mut cfg: Value = serde_json::from_slice(&read(&app.dir.join("gateway.json"))?)?;
-            cfg["local_worker"] = json!(enabled);
-            setup::replace(&app.dir, "gateway.json", &cfg)?;
-            manager.worker.send_replace(enabled);
+            app.hub.enable(&id, enabled);
         }
-        Action::Member { account, enabled } => member(
-            &mut db,
-            owner,
-            &key,
+        Action::Rename { id, label } => {
+            ensure!(
+                db.execute(
+                    "UPDATE workspaces SET label=? WHERE binding=?",
+                    params![display_label(&label)?, id]
+                )? == 1,
+                "Unknown workspace"
+            );
+        }
+        Action::Hosting { enabled } => {
+            db.execute(
+                "INSERT OR REPLACE INTO settings VALUES('hosting',?)",
+                [if enabled { "on" } else { "off" }],
+            )?;
+        }
+        Action::Member {
             account,
             enabled,
-            &project(&app.dir)?.context("No project")?,
-        )?,
+            id,
+        } => {
+            let worker = resolve(&db, &id)?;
+            member(&mut db, owner, &key, account, enabled, &worker)?;
+        }
         Action::Provider { segment, change } => {
             name(&segment)?;
             let client = state::Client {
@@ -518,7 +575,11 @@ pub(super) async fn execute(
     }
     manager.changed();
     if owner.allowed(&db, &key) {
-        describe(app, &db, owner, &key)
+        let mut data = describe(app, &db, owner, &key)?;
+        if let Some(result) = pairing {
+            data["pairing"] = result;
+        }
+        Ok(data)
     } else {
         Ok(json!({"revoked":true}))
     }
@@ -598,8 +659,27 @@ mod tests {
             )
         };
         assert_eq!(count(&db)?, 5);
+        let linked_client =
+            |db: &Connection| {
+                db.query_row(
+            "SELECT client FROM nexus_access JOIN managed_members USING(uid) WHERE account=?",
+            [id.to_string()],|r|r.get::<_,String>(0))
+            };
+        let original = linked_client(&db)?;
+        member(&mut db, &owner, "browser", id, true, "second")?;
         member(&mut db, &stale, "browser", id, false, "project")?;
         assert_eq!(count(&db)?, 0);
+        assert_eq!(linked_client(&db)?, original);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM grants WHERE worker='second'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            5
+        );
+        member(&mut db, &stale, "browser", id, false, "second")?;
+        assert!(linked_client(&db).optional()?.is_none());
         db.execute("DELETE FROM clients WHERE id=?", [&owner.client])?;
         assert!(!owner.allowed(&db, "browser"));
         assert_eq!(

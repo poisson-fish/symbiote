@@ -185,7 +185,7 @@ pub(super) fn https(dir: &Path) -> Result<TlsAcceptor> {
 
 pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -> Result<()> {
     let _lock = lock(&dir)?;
-    let mut cfg: Config = serde_json::from_slice(&read(&dir.join("gateway.json"))?)?;
+    let mut cfg: Config = state::config(&dir)?;
     let network = cfg.network;
     network.validate(cfg.ip)?;
     ensure!(
@@ -230,7 +230,7 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
     let db = state::init(&dir)?;
     state::check_peer_keys(&db, &identity)?;
     let app = Arc::new(App {
-        manager: management::Manager::new(&db, cfg.local_worker)?,
+        manager: management::Manager::new(&db)?,
         host_pin: digest(identity),
         uploads: Arc::new(Semaphore::new(4)),
         dir,
@@ -290,30 +290,10 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
         .layer(middleware::from_fn_with_state(app.clone(), protect))
         .with_state(app.clone());
     let slots = Arc::new(Semaphore::new(64));
-    let local = async {
-        #[cfg(feature = "remote-worker")]
-        {
-            let mut start = app.manager.worker.subscribe();
-            loop {
-                let enabled = *start.borrow_and_update();
-                if enabled {
-                    if let Err(e) = node::local(&app.dir, &app.hub, &mut start).await {
-                        eprintln!("Local worker unavailable: {e}");
-                    } else {
-                        continue;
-                    }
-                }
-                if start.changed().await.is_err() {
-                    break;
-                }
-            }
-        }
-        #[cfg(not(feature = "remote-worker"))]
-        if app.cfg.local_worker {
-            eprintln!("Local worker requires the full gateway build");
-        }
-        std::future::pending::<()>().await
-    };
+    #[cfg(feature = "remote-worker")]
+    let local = workspaces::supervise(&app);
+    #[cfg(not(feature = "remote-worker"))]
+    let local = std::future::pending::<Result<()>>();
     let monitor = async {
         loop {
             sleep(Duration::from_millis(100)).await;
@@ -405,7 +385,7 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
         bail!("relay listener stopped")
     };
     tokio::select! {
-        _=local=>bail!("local worker stopped"),
+        result=local=>result.context("Workspace supervisor stopped"),
         r=peers=>r,
         r=lan_chat=>r,
         r=private=>r,
@@ -417,6 +397,7 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
 #[derive(Deserialize, Default, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Target {
+    workspace_id: Option<String>,
     agent: Option<String>,
     choice: Option<String>,
     worker: Option<String>,
@@ -441,6 +422,7 @@ fn select(
         Scope::load(db, c, id, false)?;
         return Ok(id);
     }
+    ensure!(state::hosting(db)?, "Chat hosting paused");
     let worker = target.worker.context("select worker")?;
     let profile = target.profile.context("select profile")?;
     let tx = db.unchecked_transaction()?;
@@ -463,6 +445,18 @@ fn select(
         );
     }
     let peer = app.hub.peer(&worker)?;
+    ensure!(
+        target
+            .workspace_id
+            .as_ref()
+            .map_or(!c.browser, |id| id == &peer.root),
+        "workspace changed"
+    );
+    tx.query_row(
+        "SELECT 1 FROM available_workspaces WHERE name=? AND binding=? AND enabled",
+        params![worker, peer.root],
+        |_| Ok(()),
+    )?;
     if matches!(selection, Selection::Latest) {
         let latest: Option<String> = tx
             .query_row(
@@ -692,8 +686,14 @@ async fn command(
     }
 }
 
+#[derive(Deserialize)]
+struct CatalogQuery {
+    after: Option<String>,
+}
+
 async fn discover(
     State(app): State<Arc<App>>,
+    Query(query): Query<CatalogQuery>,
     access: Option<axum::Extension<(management::Owner, String)>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
@@ -702,7 +702,7 @@ async fn discover(
     let db = db
         .unchecked_transaction()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut result = discovery(&app, &db, &c)?;
+    let mut result = discovery_page(&app, &db, &c, query.after.as_deref())?;
     if app.manager.desktop
         && !access.is_some_and(|axum::Extension((owner, key))| {
             owner.client == c.id && owner.allowed(&db, &key)
@@ -717,7 +717,23 @@ async fn discover(
     Ok(result)
 }
 
-pub(super) fn discovery(app: &App, db: &Connection, c: &Client) -> Result<Json<Value>, StatusCode> {
+pub(super) fn check_discovery(app: &App, db: &Connection, c: &Client) -> Result<(), StatusCode> {
+    let mut cursor = None;
+    loop {
+        let page = discovery_page(app, db, c, cursor.as_deref())?;
+        let Some(next) = page["next"].as_str() else {
+            return Ok(());
+        };
+        cursor = Some(next.to_owned());
+    }
+}
+
+fn discovery_page(
+    app: &App,
+    db: &Connection,
+    c: &Client,
+    after: Option<&str>,
+) -> Result<Json<Value>, StatusCode> {
     let mut catalog = Catalog::new(app, db, c).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let agent = c
         .agent_id(db, &app.host_pin, &app.cfg.origin)
@@ -726,29 +742,54 @@ pub(super) fn discovery(app: &App, db: &Connection, c: &Client) -> Result<Json<V
     // Same-named workers, remote providers and direct models are independent.
     let mut providers = BTreeMap::<(String, bool), BTreeMap<String, String>>::new();
     let mut q = db
-        .prepare("SELECT name FROM workers WHERE invite IS NULL ORDER BY name LIMIT 256")
+        .prepare("SELECT name,binding,label,enabled,CASE WHEN directory IS NULL THEN machine END FROM available_workspaces WHERE name>? ORDER BY name")
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut body = json!({"hosting":state::hosting(db).map_err(|_|StatusCode::SERVICE_UNAVAILABLE)?,"actor":c.actor,"segment":c.segment,"workers":[],
+        "agent_host":{"origin":app.cfg.origin,"id":agent}, "providers":[]});
+    if after.is_none()
+        && c.browser
+        && app.cfg.browser_providers
+        && let Ok(mut settings) = browser_profiles::settings(db, c)
+    {
+        settings["publications"] = json!(
+            browser_profiles::publications(app, db, c)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+        );
+        body["provider_settings"] = settings;
+    }
     let mut workers = vec![];
-    let mut remaining = MAX_FRAME;
-    for name in q
-        .query_map([], |r| r.get::<_, String>(0))
+    if after.is_none() {
+        app.phones.discover(db, c, &mut workers);
+    }
+    let mut remaining =
+        MAX_FRAME.saturating_sub(body.to_string().len() + json!(workers).to_string().len() + 96);
+    let mut last = String::new();
+    let mut next = None;
+    for (name, binding, label, enabled, machine) in q
+        .query_map([after.unwrap_or("")], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .flatten()
     {
         if let Ok(rights) = c.rights(db, &name) {
-            let peer = app.hub.peer(&name).ok();
+            let peer = app
+                .hub
+                .peer(&name)
+                .ok()
+                .filter(|p| enabled && p.root == binding);
             let models = rights
                 .iter()
                 .filter_map(|p| p.strip_prefix("model-"))
                 .filter_map(|id| catalog.get(&rights, id))
                 .collect::<Vec<_>>();
             let profiles = models.iter().map(|m| &m.selector).collect::<Vec<_>>();
-            for model in &models {
-                providers
-                    .entry((model.provider.clone(), model.binding.is_none()))
-                    .or_default()
-                    .insert(model.selector.clone(), model.choice(&agent));
-            }
             let tools = peer
                 .iter()
                 .flat_map(|p| p.tools.iter())
@@ -776,28 +817,44 @@ pub(super) fn discovery(app: &App, db: &Connection, c: &Client) -> Result<Json<V
                 .iter()
                 .filter_map(|v| v.strip_prefix("inspect-"))
                 .collect::<Vec<_>>();
-            let mut item = json!({"worker":name,"online":peer.is_some(),"profiles":profiles,
+            let mut item = json!({"worker":name,"workspace_id":binding,"label":label,"machine":machine,"enabled":enabled,"online":peer.is_some(),"profiles":profiles,
                 "models":models,"tools":tools,"sections":sections});
             if c.browser {
                 item["image"] = json!(rights.contains("image"));
             }
-            remaining = remaining
-                .checked_sub(item.to_string().len())
-                .ok_or(StatusCode::PAYLOAD_TOO_LARGE)?;
+            // Bound the projected provider index as well as the workspace rows.
+            // Only expose a cursor for a workspace already visible to this client.
+            let size = item.to_string().len()
+                + 1
+                + models
+                    .iter()
+                    .map(|m| m.provider.len() + m.selector.len() + m.choice(&agent).len() + 96)
+                    .sum::<usize>();
+            if size > remaining {
+                if after.is_some() && last.is_empty() {
+                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                next = Some(last);
+                break;
+            }
+            remaining -= size;
+            for model in &models {
+                providers
+                    .entry((model.provider.clone(), model.binding.is_none()))
+                    .or_default()
+                    .insert(model.selector.clone(), model.choice(&agent));
+            }
+            last = name;
             workers.push(item);
         }
     }
-    app.phones.discover(db, c, &mut workers);
     let providers = providers.into_iter().map(|((name, direct), choices)| {
         json!({"provider": name, "direct": direct, "online": true, "choices": choices})
     }).collect::<Vec<_>>();
-    let mut body = json!({"actor":c.actor,"segment":c.segment,"workers":workers,
-        "agent_host":{"origin":app.cfg.origin,"id":agent}, "providers":providers});
-    if c.browser
-        && app.cfg.browser_providers
-        && let Ok(settings) = browser_profiles::settings(db, c)
-    {
-        body["provider_settings"] = settings;
+    body["workers"] = Value::Array(workers);
+    body["providers"] = Value::Array(providers);
+    if let Some(cursor) = next {
+        body["next"] = json!(cursor);
     }
     if body.to_string().len() > MAX_FRAME {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
@@ -854,9 +911,9 @@ fn session_list(app: &App, db: &Connection, c: &Client) -> Result<Value> {
             item["writable"] = json!(Scope::load(&tx, c, scope.id, true).is_ok());
             item["manage"] =
                 json!(scope.owner == c.actor && c.rights(&tx, &scope.worker)?.contains("manage"));
-            let view = tx.query_row("SELECT title,pinned,archived,workspace FROM chat_views WHERE session=? AND actor=?",
+            let view = tx.query_row("SELECT title,pinned,archived,collection FROM chat_views WHERE session=? AND actor=?",
                 params![id,c.actor], |r| Ok(json!({"title":r.get::<_,Option<String>>(0)?, "pinned":r.get::<_,bool>(1)?,
-                    "archived":r.get::<_,bool>(2)?, "workspace":r.get::<_,Option<String>>(3)?}))).optional()?;
+                    "archived":r.get::<_,bool>(2)?, "collection":r.get::<_,Option<String>>(3)?}))).optional()?;
             if let Some(Value::Object(fields)) = view {
                 item.as_object_mut().unwrap().extend(fields);
             }
@@ -865,7 +922,7 @@ fn session_list(app: &App, db: &Connection, c: &Client) -> Result<Value> {
     }
     let mut response = json!({"actor":c.actor,"segment":c.segment,"sessions":items});
     if c.browser {
-        response["workspaces"] = json!(super::chat::list(&tx, c)?);
+        response["collections"] = json!(super::chat::list(&tx, c)?);
     }
     Ok(response)
 }

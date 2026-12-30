@@ -48,6 +48,14 @@ enum Entry {
     },
 }
 
+#[cfg(windows)]
+fn journal(path: &Path) -> Result<File> {
+    let f = symbiote_windows::write_private(path, false)?;
+    f.lock()?;
+    Ok(f)
+}
+
+#[cfg(unix)]
 fn journal(path: &Path) -> Result<File> {
     let f = OpenOptions::new()
         .read(true)
@@ -71,6 +79,10 @@ fn journal(path: &Path) -> Result<File> {
 fn append(mut file: &File, item: &Entry) -> Result<()> {
     let mut line = serde_json::to_vec(item)?;
     line.push(b'\n');
+    // Win32 private files are opened read/write. The exclusive journal
+    // lock covers both the seek and the write, including settlement.
+    #[cfg(windows)]
+    std::io::Seek::seek(&mut file, std::io::SeekFrom::End(0))?;
     file.write_all(&line)?;
     file.sync_all()?;
     Ok(())
@@ -177,12 +189,7 @@ impl Quota {
             return Ok(Err(ErrorCode::QuotaExhausted));
         }
         for i in 0..self.concurrent {
-            let slot = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .mode(0o600)
-                .open(root.join(format!("slot-{i}")))?;
+            let slot = open_lock_file(&root.join(format!("slot-{i}")))?;
             match slot.try_lock() {
                 Err(std::fs::TryLockError::WouldBlock) => continue,
                 Err(e) => return Err(e.into()),
@@ -199,9 +206,12 @@ impl Quota {
                     reply,
                 },
             )?;
-            File::open(&root)?.sync_all()?;
-            File::open(&usage)?.sync_all()?;
-            File::open(dir)?.sync_all()?;
+            #[cfg(unix)]
+            {
+                File::open(&root)?.sync_all()?;
+                File::open(&usage)?.sync_all()?;
+                File::open(dir)?.sync_all()?;
+            }
             return Ok(Ok(Reservation {
                 _slot: slot,
                 path,

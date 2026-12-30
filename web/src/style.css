@@ -167,6 +167,19 @@
   .eyebrow {
     @apply mt-5 mb-1 flex h-7 items-center pl-3 text-[11px] font-semibold tracking-[.095em] text-[#878799] uppercase;
   }
+  .workspace-row {
+    @apply flex items-center rounded-lg hover:bg-white/4;
+  }
+  .workspace-row .menu {
+    @apply flex-1 pr-1.5 hover:bg-transparent;
+  }
+  .workspace-row:has([aria-current]) {
+    @apply bg-[#211d2d];
+  }
+  .workspace-row .menu[aria-current],
+  .workspace-row .menu[aria-current] > svg {
+    @apply text-lilac;
+  }
   .entry {
     @apply flex items-center rounded-lg hover:bg-white/4;
   }

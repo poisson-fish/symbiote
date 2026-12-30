@@ -341,14 +341,39 @@ impl Connection {
         })
     }
     fn discover(&self) -> Result<Value> {
-        let bytes = limited(
-            self.http
-                .get(format!("{}/v1/discover", self.origin))
-                .bearer_auth(&self.token)
-                .timeout(Duration::from_secs(10))
-                .send()?,
-        )?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let page = |after: Option<&str>| -> Result<Value> {
+            let mut request = self.http.get(format!("{}/v1/discover", self.origin));
+            if let Some(cursor) = after {
+                request = request.query(&[("after", cursor)]);
+            }
+            let bytes = limited(
+                request
+                    .bearer_auth(&self.token)
+                    .timeout(Duration::from_secs(10))
+                    .send()?,
+            )?;
+            Ok(serde_json::from_slice(&bytes)?)
+        };
+        let mut data = page(None)?;
+        while let Some(cursor) = data["next"].as_str() {
+            let mut more = page(Some(cursor))?;
+            ensure!(
+                data["agent_host"] == more["agent_host"]
+                    && more["next"].as_str().is_none_or(|n| n > cursor),
+                "Invalid workspace list"
+            );
+            for key in ["workers", "providers"] {
+                data[key]
+                    .as_array_mut()
+                    .context("Missing list")?
+                    .append(more[key].as_array_mut().context("Missing list")?);
+            }
+            data["next"] = more["next"].take();
+        }
+        data.as_object_mut()
+            .context("Invalid inventory")?
+            .remove("next");
+        Ok(data)
     }
     fn command(&self, cmd: &Command, target: &[(&str, &str)]) -> Result<Reply> {
         let mut data = vec![];

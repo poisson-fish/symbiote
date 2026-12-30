@@ -57,6 +57,7 @@ struct Policy {
     fingerprint: String,
     worker: String,
     workspace: PathBuf,
+    label: Option<String>,
     #[serde(default)]
     sections: Vec<Section>,
     #[serde(default)]
@@ -138,10 +139,11 @@ pub(super) fn outside(workspace: &Path, path: &Path) -> Result<()> {
 #[cfg(feature = "gateway")]
 pub(super) async fn local(
     gateway: &Path,
+    directory: &str,
     hub: &hub::Hub,
     enabled: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    let dir = private_dir(&gateway.join("local-worker"))?;
+    let dir = private_dir(&gateway.join(directory))?;
     let _guard = lock(&dir)?;
     let data = read(&dir.join("worker.json"))?;
     let node = Arc::new(local_node(&dir, &data)?);
@@ -158,7 +160,16 @@ pub(super) async fn local(
                 b,
             )
             .await?;
-            join(node.clone(), ws, Cadence::default(), &mut retry).await
+            join(
+                &dir,
+                &node.policy.worker,
+                std::collections::HashMap::from([(node.policy.worker.clone(), node.clone())]),
+                vec![],
+                ws,
+                Cadence::default(),
+                &mut retry,
+            )
+            .await
         };
         // Let both ends close so the hub removes its peer before any retry.
         let worker = async {
@@ -645,13 +656,165 @@ pub(super) fn consent(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+// The machine may serve models without sharing any folder.
+#[derive(Deserialize)]
+struct Machine {
+    #[serde(default)]
+    network: Network,
+    worker: String,
+    gateway: SocketAddrV4,
+    fingerprint: String,
+    workspace: Option<PathBuf>,
+}
+
+impl Machine {
+    fn load(dir: &Path) -> Result<Self> {
+        let machine: Self = serde_json::from_slice(&read(&dir.join("worker.json"))?)?;
+        name(&machine.worker)?;
+        machine.network.validate(*machine.gateway.ip())?;
+        ensure!(machine.gateway.port() != 0, "Invalid gateway port");
+        Ok(machine)
+    }
+    fn paths(&self, dir: &Path) -> Result<Vec<PathBuf>> {
+        let mut paths = folders(dir)?;
+        if self.workspace.is_some() {
+            paths.insert(0, dir.to_owned());
+        }
+        Ok(paths)
+    }
+}
+
+// Additional roots have private journals and independent policies. One
+// machine credential authenticates the complete inventory at connection time.
+pub(super) fn folders(dir: &Path) -> Result<Vec<PathBuf>> {
+    let mut paths = vec![];
+    let base = dir.join("workspaces");
+    if base.try_exists()? {
+        for item in fs::read_dir(private_dir(&base)?)? {
+            let item = item?;
+            ensure!(item.file_type()?.is_dir(), "Invalid workspace state");
+            let path = private_dir(&item.path())?;
+            if path.join("worker.json").try_exists()? {
+                paths.push(path);
+            }
+        }
+    }
+    Ok(paths)
+}
+
+pub(super) fn add_folder(dir: &Path, label: &str, folder: &Path) -> Result<String> {
+    let _guard = lock(dir)?;
+    ensure!(
+        folder.is_absolute() && folder.is_dir(),
+        "Select an absolute folder"
+    );
+    let label = display_label(label)?;
+    let path = folder.canonicalize()?;
+    let machine = Machine::load(dir)?;
+    let paths = machine.paths(dir)?;
+    ensure!(paths.len() < 256, "Too many workspaces");
+    for existing in paths {
+        let policy: Policy = serde_json::from_slice(&read(&existing.join("worker.json"))?)?;
+        let other = policy.workspace.canonicalize()?;
+        if path == other {
+            return Ok(policy.worker);
+        }
+        ensure!(
+            !path.starts_with(&other) && !other.starts_with(&path),
+            "Overlapping workspaces"
+        );
+    }
+    ensure!(
+        !path.starts_with(dir) && !dir.starts_with(&path),
+        "Private directory"
+    );
+    let id = format!("ws-{}", Uuid::new_v4().simple());
+    let target = private_dir(&private_dir(&dir.join("workspaces"))?.join(&id))?;
+    let policy = serde_json::json!({"network":machine.network,"gateway":machine.gateway,
+        "fingerprint":machine.fingerprint,"worker":id,"label":label,"workspace":path});
+    validate_setup(&target, &serde_json::to_vec(&policy)?)?;
+    setup::replace(&target, "worker.json", &policy)?;
+    Ok(id)
+}
+pub(super) fn list_folders(dir: &Path) -> Result<()> {
+    for path in Machine::load(dir)?.paths(dir)? {
+        let policy: Policy = serde_json::from_slice(&read(&path.join("worker.json"))?)?;
+        println!(
+            "{}\t{}\t{}",
+            policy.worker,
+            policy.label.as_deref().unwrap_or(&policy.worker),
+            policy.workspace.display()
+        );
+    }
+    Ok(())
+}
+pub(super) fn folder_state(dir: &Path, id: &str) -> Result<PathBuf> {
+    name(id)?;
+    let machine = Machine::load(dir)?;
+    if machine.worker == id && machine.workspace.is_some() {
+        return Ok(dir.to_owned());
+    }
+    let target = dir.join("workspaces").join(id);
+    ensure!(folders(dir)?.contains(&target), "Unknown workspace");
+    Ok(target)
+}
+pub(super) fn remove_folder(dir: &Path, id: &str) -> Result<()> {
+    let _guard = lock(dir)?;
+    let target = folder_state(dir, id)?;
+    if target == dir {
+        ensure!(!dir.join("invite").try_exists()?, "Finish pairing first");
+        let machine = Machine::load(dir)?;
+        // Retain only the connection. A later folder gets a new id and journal.
+        return setup::replace(
+            dir,
+            "worker.json",
+            &serde_json::json!({
+                "worker":machine.worker,"network":machine.network,"gateway":machine.gateway,"fingerprint":machine.fingerprint
+            }),
+        );
+    }
+    let retired = private_dir(&dir.join("retired"))?;
+    fs::rename(target, retired.join(Uuid::new_v4().to_string()))?;
+    Ok(())
+}
+
 pub(super) async fn connect(dir: &Path, relay: Option<relay::Link>) -> Result<()> {
     let _lock = lock(dir)?;
+    let publisher = dir.join("publisher");
+    let publish = async {
+        if !publisher.join("provider.json").is_file() {
+            return std::future::pending::<Result<()>>().await;
+        }
+        let config: serde_json::Value =
+            serde_json::from_slice(&read(&publisher.join("provider.json"))?)?;
+        if config["enabled"] != true {
+            return std::future::pending::<Result<()>>().await;
+        }
+        let mut retry = presence::Backoff::default();
+        loop {
+            let route = if let Some(link) = &relay {
+                Some(relay::Link::load(
+                    link.dir.to_str().context("Invalid route")?,
+                    false,
+                )?)
+            } else if Machine::load(dir)?.network == Network::Nexus {
+                Some(relay::Link::managed(dir, false)?)
+            } else {
+                None
+            };
+            let _ = provider::outbound::connect(&publisher, None, route).await;
+            eprintln!("Model service disconnected. Retrying.");
+            sleep(retry.next()).await;
+        }
+    };
+    tokio::select! {result=publish=>result,result=connect_folders(dir,relay.as_ref())=>result}
+}
+async fn connect_folders(dir: &Path, relay: Option<&relay::Link>) -> Result<()> {
     let mut retry = presence::Backoff::default();
     loop {
-        let node = Arc::new(Node::load(dir, relay.as_ref())?);
+        let machine = Machine::load(dir)?;
         let managed;
-        let relay = match node.policy.network {
+        let relay = match machine.network {
             Network::Nexus => {
                 ensure!(relay.is_none(), "Nexus workers use their paired link");
                 managed = relay::Link::managed(dir, false)?;
@@ -661,10 +824,56 @@ pub(super) async fn connect(dir: &Path, relay: Option<relay::Link>) -> Result<()
                 ensure!(relay.is_none(), "direct worker cannot use a relay");
                 None
             }
-            Network::Tailscale => relay.as_ref(),
+            Network::Tailscale => relay,
         };
-        let cfg = uplink::client(dir, &node.policy.fingerprint)?;
-        if session(node, cfg, relay, &mut retry).await.is_err() {
+        let cfg = uplink::client(dir, &machine.fingerprint)?;
+        let mut nodes = std::collections::HashMap::new();
+        let mut paths: Vec<PathBuf> = vec![];
+        let mut unavailable = Vec::new();
+        for path in machine.paths(dir)? {
+            // An unmounted project must not revoke its grants or disable its
+            // siblings. Send no tools for it until a successful reconnect.
+            let node = match Node::load(&path, relay) {
+                Ok(n) => Arc::new(n),
+                Err(error) => {
+                    let id = if path == dir {
+                        &machine.worker
+                    } else {
+                        path.file_name()
+                            .and_then(|n| n.to_str())
+                            .context("Invalid workspace id")?
+                    };
+                    name(id)?;
+                    eprintln!("Workspace {id} unavailable: {error}");
+                    unavailable.push(id.to_owned());
+                    continue;
+                }
+            };
+            let folder = node.policy.workspace.canonicalize()?;
+            ensure!(
+                !folder.starts_with(dir)
+                    && !dir.starts_with(&folder)
+                    && node.policy.fingerprint == machine.fingerprint
+                    && node.policy.gateway == machine.gateway
+                    && node.policy.network == machine.network
+                    && (path == dir
+                        || path.file_name().and_then(|n| n.to_str())
+                            == Some(node.policy.worker.as_str()))
+                    && !paths
+                        .iter()
+                        .any(|other| folder.starts_with(other) || other.starts_with(&folder)),
+                "Invalid or overlapping workspace"
+            );
+            paths.push(folder);
+            ensure!(
+                nodes.insert(node.policy.worker.clone(), node).is_none(),
+                "Duplicate workspace"
+            );
+        }
+        if session(dir, &machine, nodes, unavailable, cfg, relay, &mut retry)
+            .await
+            .is_err()
+        {
             eprintln!("Worker disconnected. Retrying.");
         }
         sleep(retry.next()).await;
@@ -716,44 +925,74 @@ impl Drop for Lease {
     }
 }
 async fn session(
-    node: Arc<Node>,
+    dir: &Path,
+    machine: &Machine,
+    nodes: std::collections::HashMap<String, Arc<Node>>,
+    unavailable: Vec<String>,
     cfg: ClientConfig,
     relay: Option<&relay::Link>,
     retry: &mut presence::Backoff,
 ) -> Result<()> {
-    let addr = node.policy.gateway;
     let presence_seconds = relay.map(|link| link.presence_seconds).unwrap_or_default();
-    let ws = uplink::dial(addr, &node.policy.fingerprint, cfg, "worker", relay).await?;
-    join(node, ws, presence_seconds, retry).await
+    let ws = uplink::dial(machine.gateway, &machine.fingerprint, cfg, "worker", relay).await?;
+    join(
+        dir,
+        &machine.worker,
+        nodes,
+        unavailable,
+        ws,
+        presence_seconds,
+        retry,
+    )
+    .await
 }
 
 async fn join<S: AsyncRead + AsyncWrite + Unpin>(
-    node: Arc<Node>,
+    dir: &Path,
+    machine: &str,
+    nodes: std::collections::HashMap<String, Arc<Node>>,
+    unavailable: Vec<String>,
     mut ws: WebSocketStream<S>,
     presence_seconds: Cadence,
     retry: &mut presence::Backoff,
 ) -> Result<()> {
-    let path = node.dir.join("invite");
+    let path = dir.join("invite");
     let invite = uplink::invitation(&path)?;
     send(
         &mut ws,
         &Packet::Hello {
-            worker: node.policy.worker.clone(),
+            worker: machine.to_owned(),
             presence_seconds,
             invite: invite.clone(),
-            tools: node.tools.clone(),
-            approval: node.policy.approval,
-            policy: node.revision.clone(),
-            workspace: node.root.clone(),
+            workspace_count: nodes.len(),
+            unavailable,
         },
     )
     .await?;
+    // Each offer has a bounded size, independent of the catalog length.
+    for n in nodes.values() {
+        let offer = WorkspaceOffer {
+            name: n.policy.worker.clone(),
+            label: n
+                .policy
+                .label
+                .clone()
+                .unwrap_or_else(|| n.policy.worker.clone()),
+            tools: n.tools.clone(),
+            approval: n.policy.approval,
+            policy: n.revision.clone(),
+            root: n.root.clone(),
+        };
+        send(&mut ws, &Packet::Workspace { offer }).await?;
+    }
     let Packet::Welcome { local_uid } = timeout(LEASE, receive(&mut ws)).await?? else {
         bail!("not enrolled")
     };
     // This detects an accidental same-account deployment. A malicious
     // gateway is contained only by separate OS accounts and private IPC.
-    if (node.policy.independent || node.tools.iter().any(|t| t == "terminal"))
+    if nodes
+        .values()
+        .any(|n| n.policy.independent || n.tools.iter().any(|t| t == "terminal"))
         && let Some(uid) = local_uid
     {
         ensure!(
@@ -765,11 +1004,11 @@ async fn join<S: AsyncRead + AsyncWrite + Unpin>(
         fs::remove_file(path)?
     }
     *retry = presence::Backoff::default();
-    serve(node, ws, presence_seconds).await
+    serve(nodes, ws, presence_seconds).await
 }
 
 async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
-    node: Arc<Node>,
+    nodes: std::collections::HashMap<String, Arc<Node>>,
     mut ws: WebSocketStream<S>,
     cadence: Cadence,
 ) -> Result<()> {
@@ -782,7 +1021,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
         tokio::select! {
             _ = tick.tick() => {
                 presence.check(active.is_some())?;
-                ensure!(node.current(), "policy changed");
+                ensure!(nodes.values().all(|n|n.current()), "policy changed");
                 let Some(lease) = &active else { continue };
                 if let Some(io) = &stream {
                     let text=io.read_output();
@@ -813,13 +1052,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 presence.observe(active.is_some())?;
                 match msg? {
                     Packet::Beat => {},
-                    Packet::Start { id, job } if active.is_none() => {
+                    Packet::Start { id, job, workspace } if active.is_none() => {
                         let io=stream::Stream::default();
                         if matches!(&*job,Job::Terminal{..}){stream=Some(io.clone());}
                         let lease = Lease::start(id);
                         let cancel = lease.cancel.clone();
                         active = Some(lease);
-                        let node = node.clone();
+                        let node = nodes.get(&workspace).context("Unknown workspace")?.clone();
                         let tx = tx.clone();
                         tokio::task::spawn_blocking(move || {
                             let answer = node.run(*job, &cancel,&io).unwrap_or(Answer::Denied);
@@ -1040,7 +1279,15 @@ mod tests {
         let mut host = WebSocketStream::from_raw_socket(a, Role::Server, ws_limits()).await;
         let worker = WebSocketStream::from_raw_socket(b, Role::Client, ws_limits()).await;
         let test = async {
-            send(&mut host, &Packet::Start { id, job }).await?;
+            send(
+                &mut host,
+                &Packet::Start {
+                    id,
+                    job,
+                    workspace: "desk".into(),
+                },
+            )
+            .await?;
             timeout(LEASE, async {
                 while !state.join("consent.sock").exists() {
                     sleep(Duration::from_millis(10)).await;
@@ -1068,7 +1315,7 @@ mod tests {
             Ok(())
         };
         tokio::select! {
-            result = serve(node, worker, Cadence::default()) => result,
+            result = serve(std::collections::HashMap::from([("desk".to_string(),node)]), worker, Cadence::default()) => result,
             result = timeout(LEASE * 2, test) => result?,
         }
     }

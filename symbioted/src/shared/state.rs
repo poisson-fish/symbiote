@@ -13,8 +13,6 @@ pub(super) struct Config {
     pub origin: String,
     pub workers_port: u16,
     #[serde(default)]
-    pub local_worker: bool,
-    #[serde(default)]
     pub browser_providers: bool,
     #[serde(default)]
     pub web: super::egress::Web,
@@ -37,6 +35,19 @@ pub(super) fn open(dir: &Path) -> Result<Connection> {
     db.execute_batch("PRAGMA foreign_keys=ON;")?;
     Ok(db)
 }
+pub(super) fn config(dir: &Path) -> Result<Config> {
+    Ok(serde_json::from_value(config_value(dir)?)?)
+}
+pub(super) fn config_value(dir: &Path) -> Result<serde_json::Value> {
+    let mut cfg: serde_json::Value = serde_json::from_slice(&read(&dir.join("gateway.json"))?)?;
+    if cfg.get("local_worker").is_some() {
+        // Commit the catalog import before removing its source flag.
+        init(dir)?;
+        cfg.as_object_mut().unwrap().remove("local_worker");
+        setup::replace(dir, "gateway.json", &cfg)?;
+    }
+    Ok(cfg)
+}
 pub(super) fn init(dir: &Path) -> Result<Connection> {
     let mut db = open(dir)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -44,13 +55,53 @@ pub(super) fn init(dir: &Path) -> Result<Connection> {
     if !tx.table_exists(None, "nexus_access")? {
         tx.execute_batch("DROP VIEW IF EXISTS registered_accounts")?;
     }
+    let upgrade =
+        tx.table_exists(None, "workers")? && tx.column_exists(None, "workers", "workspace")?;
     tx.execute_batch(include_str!("shared.sql"))?;
+    if upgrade {
+        tx.execute_batch(
+            "INSERT INTO workspaces(name,machine,binding,root,label)
+            SELECT name,name,binding,workspace,name FROM workers WHERE workspace IS NOT NULL;
+            ALTER TABLE workers DROP COLUMN workspace;",
+        )?;
+        if tx.table_exists(None, "chat_workspaces")? {
+            tx.execute_batch(
+                "INSERT INTO collections SELECT * FROM chat_workspaces;
+                ALTER TABLE chat_views RENAME TO old_views;",
+            )?;
+            tx.execute_batch(include_str!("shared.sql"))?;
+            tx.execute_batch(
+                "INSERT INTO chat_views SELECT * FROM old_views;
+                DROP TABLE old_views; DROP TABLE chat_workspaces;",
+            )?;
+        }
+        let local = dir.join("local-worker/worker.json");
+        if local.try_exists()? {
+            let policy: serde_json::Value = serde_json::from_slice(&read(&local)?)?;
+            let cfg: serde_json::Value = serde_json::from_slice(&read(&dir.join("gateway.json"))?)?;
+            tx.execute(
+                "UPDATE workspaces SET directory='local-worker',enabled=? WHERE name=?",
+                params![
+                    cfg["local_worker"].as_bool().unwrap_or(false),
+                    policy["worker"].as_str().context("invalid local worker")?
+                ],
+            )?;
+        }
+    }
     if !tx.column_exists(None, "scopes", "provider_binding")? {
         // The original destination digest and prompt scope remain valid.
         tx.execute("ALTER TABLE scopes ADD COLUMN provider_binding TEXT", [])?;
     }
     tx.commit()?;
     Ok(db)
+}
+
+pub(super) fn hosting(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM settings WHERE name='hosting' AND value='off')",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 pub(super) fn token() -> String {
@@ -470,6 +521,14 @@ impl Scope {
         }
         c.valid(db)?;
         scope.sources(db, &c.actor, &c.segment)?;
+        if write {
+            ensure!(hosting(db)?, "Chat hosting paused");
+            db.query_row(
+                "SELECT 1 FROM workspaces WHERE binding=? AND enabled",
+                [&scope.root],
+                |_| Ok(()),
+            )?;
+        }
         Ok(scope)
     }
     pub fn sources(&self, db: &Connection, actor: &str, segment: &str) -> Result<Rights> {
@@ -481,7 +540,7 @@ impl Scope {
             "source unavailable"
         );
         db.query_row(
-            "SELECT 1 FROM workers WHERE name=? AND binding=? AND invite IS NULL",
+            "SELECT 1 FROM available_workspaces WHERE name=? AND binding=?",
             params![self.worker, self.root],
             |_| Ok(()),
         )?;
@@ -520,7 +579,8 @@ mod tests {
         db.execute_batch(
             "INSERT INTO accounts(name,uid,owner) VALUES('ari','uid',1);
              INSERT INTO clients VALUES('cli','credential','ari','cli','lab',9223372036854775807);
-             INSERT INTO workers(name,fingerprint,cert,binding) VALUES('alpha','pin',X'00','workspace');",
+             INSERT INTO workers(name,fingerprint,cert,binding) VALUES('alpha','pin',X'00','enrollment');
+             INSERT INTO workspaces(name,machine,binding,root,label) VALUES('alpha','alpha','workspace','root','Alpha');",
         )?;
         let c = Client {
             actor: "ari".into(),
@@ -553,4 +613,56 @@ mod tests {
         assert_eq!(payload, [1, 35]);
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn upgrade_keeps_workspace_bindings_and_personal_collections_once() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = &temp.path().canonicalize()?;
+    private_dir(&dir.join("local-worker"))?;
+    create(
+        &dir.join("local-worker/worker.json"),
+        br#"{"worker":"project"}"#,
+    )?;
+    create(&dir.join("gateway.json"),br#"{"ip":"127.0.0.1","origin":"https://localhost","workers_port":1025,"local_worker":false}"#)?;
+    let db = init(dir)?;
+    db.execute_batch("
+        DROP TABLE chat_views;
+        DROP TABLE collections;
+        DROP VIEW available_workspaces;
+        DROP TABLE workspaces;
+        ALTER TABLE workers ADD COLUMN workspace TEXT;
+        CREATE TABLE chat_workspaces(id TEXT PRIMARY KEY,actor TEXT REFERENCES accounts(name),segment TEXT,
+            worker TEXT REFERENCES workers(name) ON DELETE CASCADE,root TEXT,label TEXT);
+        CREATE TABLE chat_views(session TEXT REFERENCES scopes(session),actor TEXT,title TEXT,
+            workspace TEXT REFERENCES chat_workspaces(id) ON DELETE SET NULL,pinned INTEGER,archived INTEGER);
+        INSERT INTO accounts(name,uid,owner) VALUES('alex','uid',1);
+        INSERT INTO workers(name,fingerprint,cert,binding,workspace) VALUES('project','pin',X'00','binding','digest');
+        INSERT INTO grants VALUES('alex','lab','project','history');
+        INSERT INTO sessions VALUES('session','project');
+        INSERT INTO scopes(session,owner,segment,worker,root,profile,destination) VALUES('session','alex','lab','project','binding','mock','dest');
+        INSERT INTO chat_workspaces VALUES('one','alex','lab','project','binding','A'),('two','alex','lab','project','binding','B');
+        INSERT INTO chat_views VALUES('session','alex','Personal title','one',1,0);
+    ")?;
+    drop(db);
+    config(dir)?;
+    let db = init(dir)?;
+    assert!(!db.column_exists(None, "workers", "workspace")?);
+    assert!(!db.table_exists(None, "chat_workspaces")?);
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&read(&dir.join("gateway.json"))?)?
+            .get("local_worker")
+            .is_none()
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM collections", [], |r| r
+            .get::<_, i64>(0))?,
+        2
+    );
+    assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM scopes s JOIN chat_views v USING(session)
+        JOIN collections c ON c.id=v.collection JOIN workspaces w ON s.worker=w.name AND s.root=w.binding
+        JOIN grants g ON g.worker=w.name AND g.actor=v.actor WHERE c.label='A' AND v.pinned AND v.title='Personal title'
+        AND w.directory='local-worker' AND NOT w.enabled AND w.root='digest' AND g.permission='history')",[],|r|r.get::<_,bool>(0))?);
+    Ok(())
 }

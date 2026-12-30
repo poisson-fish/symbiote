@@ -5,9 +5,9 @@ import {
   Cpu,
   Download,
   Folder,
-  FolderPlus,
+  Layers,
   LogOut,
-  Monitor,
+  SquarePen,
   Pencil,
   Pin,
   Search,
@@ -16,7 +16,7 @@ import {
   Trash2,
   X,
 } from "lucide-solid"
-import { canSeeImages, titleOf, type Session, type Workspace } from "./model"
+import { canSeeImages, titleOf, type Session, type Collection } from "./model"
 import type { Chat } from "./chat"
 import { ProviderEditor } from "./ProviderEditor"
 
@@ -27,7 +27,7 @@ export function Dialog(props: {
   hosted?: boolean
   embedded?: boolean
   gatewayName?: string
-  space?: Workspace
+  space?: Collection
   item?: Session
   close: () => void
   select: (s?: Session, group?: string) => void
@@ -43,9 +43,9 @@ export function Dialog(props: {
   let dialog!: HTMLDialogElement
   onMount(() => dialog.showModal())
   const headings: Record<Panel, string> = {
-    model: "Gateway provider",
-    worker: "Choose worker",
-    space: space ? "Manage workspace" : "New workspace",
+    model: "Choose model",
+    worker: "Choose workspace",
+    space: space ? "Manage collection" : "New collection",
     share: "Share session",
     account: props.embedded ? "Gateway account" : "Account",
     archive: "Archived sessions",
@@ -89,7 +89,7 @@ export function Dialog(props: {
       .filter(
         (s) =>
           (props.panel !== "archive" || s.archived) &&
-          [titleOf(s), s.session, s.worker, s.profile]
+          [titleOf(s), s.session, c.workspaceName(s.worker), s.profile]
             .join(" ")
             .toLowerCase()
             .includes(name().trim().toLowerCase()),
@@ -135,7 +135,7 @@ export function Dialog(props: {
               <Show
                 when={props.panel === "worker"}
                 fallback={
-                  <For each={c.worker()?.models} fallback={<p>No authorized providers on this worker.</p>}>
+                  <For each={c.worker()?.models} fallback={<p>No authorized providers in this workspace.</p>}>
                     {(model) => (
                       <button
                         class="option"
@@ -171,7 +171,21 @@ export function Dialog(props: {
                   </For>
                 }
               >
-                <For each={c.workers()} fallback={<p>No authorized workers.</p>}>
+                <input
+                  type="search"
+                  aria-label="Search workspaces"
+                  placeholder="Search workspaces"
+                  value={name()}
+                  onInput={(e) => setName(e.currentTarget.value)}
+                />
+                <For
+                  each={c
+                    .workers()
+                    .filter((w) =>
+                      c.workspaceName(w.worker).toLowerCase().includes(name().trim().toLowerCase()),
+                    )}
+                  fallback={<p>No matching workspaces.</p>}
+                >
                   {(w) => (
                     <button
                       class="option"
@@ -179,11 +193,12 @@ export function Dialog(props: {
                       aria-pressed={w.worker === c.worker()?.worker}
                       onClick={() => select(w.worker)}
                     >
-                      <Monitor size={18} />
+                      <Folder size={18} />
                       <div class="min-w-0 flex-1">
-                        <strong>{w.worker}</strong>
+                        <strong>{c.workspaceName(w.worker)}</strong>
                         <p>
-                          {w.online ? "Online" : "Offline"} · {w.models.length} profiles
+                          {w.enabled === false ? "Paused" : w.online ? "Online" : "Offline"} ·{" "}
+                          {w.models.length} profiles
                         </p>
                         <Show when={!props.embedded}>
                           <p>{w.tools.join(" · ")}</p>
@@ -201,7 +216,7 @@ export function Dialog(props: {
                 <input
                   autofocus
                   type="search"
-                  placeholder="Search title, worker or model"
+                  placeholder="Search title, workspace or model"
                   value={name()}
                   onInput={(e) => setName(e.currentTarget.value)}
                 />
@@ -212,7 +227,7 @@ export function Dialog(props: {
                     <div>
                       <strong>{titleOf(s)}</strong>
                       <p>
-                        {s.worker} · {s.profile} {s.archived ? "· Archived" : ""}
+                        {c.workspaceName(s.worker)} · {s.profile} {s.archived ? "· Archived" : ""}
                       </p>
                     </div>
                   </button>
@@ -234,46 +249,44 @@ export function Dialog(props: {
                 }}
               >
                 <label>
-                  Workspace name
+                  Collection name
                   <input
                     autofocus
                     required
                     maxLength={80}
-                    placeholder="Project name"
+                    placeholder="Collection name"
                     value={name()}
                     onInput={(e) => setName(e.currentTarget.value)}
                   />
                 </label>
                 <label>
-                  Worker
+                  Workspace
                   <select disabled={!!space} onChange={(e) => setWorker(e.currentTarget.value)}>
                     <For each={c.workers()}>
                       {(w) => (
                         <option value={w.worker} selected={w.worker === worker()}>
-                          {w.worker}
+                          {c.workspaceName(w.worker)}
                         </option>
                       )}
                     </For>
                   </select>
                 </label>
-                <p class="hint">
-                  Groups your sessions on this worker’s existing root. Access and files stay unchanged.
-                </p>
+                <p class="hint">Organize chats within this workspace. Files and access stay unchanged.</p>
                 <button class="primary w-full" disabled={!name().trim() || !worker()}>
-                  <FolderPlus size={16} />
-                  {space ? "Save changes" : "Create workspace"}
+                  <Layers size={16} />
+                  {space ? "Save changes" : "Create collection"}
                 </button>
               </form>
               <Show when={space}>
                 <button
                   class="menu text-rose-300"
                   onClick={() => {
-                    if (confirm("Remove this workspace? Sessions will stay in your history."))
+                    if (confirm("Remove this collection? Sessions will stay in your history."))
                       void save(() => c.change({ op: "remove", id: space!.id }))
                   }}
                 >
                   <Trash2 size={16} />
-                  Remove workspace
+                  Remove collection
                 </button>
               </Show>
             </Match>
@@ -300,16 +313,16 @@ export function Dialog(props: {
                 </button>
               </form>
               <label>
-                Workspace
+                Collection
                 <select
                   onChange={(e) =>
-                    void save(() => c.edit(item!, { workspace: e.currentTarget.value || undefined }))
+                    void save(() => c.edit(item!, { collection: e.currentTarget.value || undefined }))
                   }
                 >
                   <option value="">Ungrouped</option>
                   <For each={c.spaces().filter((w) => w.worker === item!.worker)}>
                     {(w) => (
-                      <option selected={w.id === item?.workspace} value={w.id}>
+                      <option selected={w.id === item?.collection} value={w.id}>
                         {w.label}
                       </option>
                     )}
@@ -342,7 +355,7 @@ export function Dialog(props: {
               >
                 <p class="hint">
                   Share this session’s history and tool results with another account in {c.segment()}. Their
-                  worker permissions still apply.
+                  workspace permissions still apply.
                 </p>
                 <label>
                   Gateway account
@@ -386,7 +399,7 @@ export function Dialog(props: {
                 </select>
               </label>
               <button class="menu" onClick={() => props.select()}>
-                <Folder size={16} />
+                <SquarePen size={16} />
                 New ungrouped session
               </button>
               <Show

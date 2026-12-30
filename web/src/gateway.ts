@@ -1,4 +1,4 @@
-import type { Account, Connect, Frame, Review, Route } from "./model"
+import type { Account, Connect, Discovery, Frame, Review, Route } from "./model"
 
 interface Wasm {
   reserve(len: number): number
@@ -66,7 +66,7 @@ export function chatConnection(
       if (!response.ok) {
         if (path === "providers" && response.status === 400)
           throw Error(
-            "Could not save the provider. Check the profile name, endpoint and worker permissions. Refresh if another browser changed it.",
+            "Could not save the provider. Check the profile name, endpoint and workspace permissions. Refresh if another browser changed it.",
           )
         const reason = response.headers.get("x-symbiote-provider-status")
         throw Error(
@@ -86,7 +86,22 @@ export function chatConnection(
       configure: async (change) => {
         await api("providers", JSON.stringify(change))
       },
-      discover: async () => (await api("discover")).json(),
+      async discover() {
+        type Page = Discovery & { next?: string }
+        const result: Page = await (await api("discover")).json()
+        let cursor = result.next
+        while (cursor !== undefined) {
+          const page: Page = await (await api("discover?after=" + encodeURIComponent(cursor))).json()
+          if (page.agent_host.id !== result.agent_host.id || (page.next !== undefined && page.next <= cursor))
+            throw Error("Invalid workspace list")
+          result.workers.push(...page.workers)
+          result.providers.push(...page.providers)
+          cursor = page.next
+        }
+        delete result.next
+        result.workers.sort((a, b) => (a.label || a.worker).localeCompare(b.label || b.worker))
+        return result
+      },
       list: async () => (await api("sessions")).json(),
       change: async (change) => (await api("organize", JSON.stringify(change))).json(),
       share: async (session, actor, role) => {

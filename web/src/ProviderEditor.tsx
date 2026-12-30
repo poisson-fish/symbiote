@@ -1,4 +1,4 @@
-import { createSignal, For, Show } from "solid-js"
+import { createMemo, createSignal, For, Show } from "solid-js"
 import { Pencil, Plus, Trash2 } from "lucide-solid"
 import type { Chat } from "./chat"
 import type { ManagedProfile } from "./model"
@@ -6,6 +6,10 @@ import type { ManagedProfile } from "./model"
 export function ProviderEditor(p: { chat: Chat }) {
   const c = p.chat
   const settings = () => c.data()?.provider_settings
+  const labels = createMemo(
+    () => new Map(c.workers().map((w) => [w.workspace_id, c.workspaceName(w.worker)])),
+  )
+  const bindings = createMemo(() => Array.from(labels().keys()))
   const [editing, setEditing] = createSignal<ManagedProfile | "new">()
   const [busy, setBusy] = createSignal(false)
   const [error, setError] = createSignal("")
@@ -38,7 +42,7 @@ export function ProviderEditor(p: { chat: Chat }) {
   return (
     <div class="space-y-3 text-[13px]">
       <p class="leading-5 text-muted">
-        Private to {c.account.actor} in {c.segment()}. Keys are sent to this gateway and stored in private
+        Private to {c.account.actor} in {c.segment()}. Keys are sent to this machine and stored in private
         files.
       </p>
       <Show when={notice()}>
@@ -56,6 +60,48 @@ export function ProviderEditor(p: { chat: Chat }) {
         keyed
         fallback={
           <>
+            <For each={settings()?.publications}>
+              {(item) => (
+                <details class="border-t border-edge py-3">
+                  <summary class="cursor-pointer font-medium">
+                    {item.model.model} · {item.model.provider}
+                  </summary>
+                  <p class="my-2 text-xs text-muted">
+                    {item.model.selector} · {item.model.origin} · Billing {item.model.billing_owner} ·{" "}
+                    {item.model.outbound === "workspace" ? "Workspace data" : "Prompts only"}
+                  </p>
+                  <form
+                    class="space-y-2"
+                    onSubmit={(e) => {
+                      e.preventDefault()
+                      void update({
+                        id: item.model.selector,
+                        version: item.version,
+                        workers: new FormData(e.currentTarget).getAll("workspace"),
+                      })
+                    }}
+                  >
+                    <For each={bindings()}>
+                      {(binding) => (
+                        <label class="flex gap-2">
+                          <input
+                            type="checkbox"
+                            class="!m-0 !size-4"
+                            name="workspace"
+                            value={binding}
+                            checked={item.workspaces.includes(binding)}
+                          />
+                          {labels().get(binding)}
+                        </label>
+                      )}
+                    </For>
+                    <button class="btn" disabled={busy() || !c.ready()}>
+                      Save workspace access
+                    </button>
+                  </form>
+                </details>
+              )}
+            </For>
             <For each={settings()?.profiles}>
               {(item) => (
                 <div class="flex items-center gap-2 border-t border-edge pt-3">
@@ -101,7 +147,7 @@ export function ProviderEditor(p: { chat: Chat }) {
           const presets = settings()?.presets
           // A visibility refresh may replace the selected worker object
           // while the user is copying a key. Seed these checkboxes once.
-          const selectedWorkers = current?.workers ?? [c.worker()?.worker]
+          const selectedWorkers = current?.workers ?? [c.worker()?.workspace_id]
           let key!: HTMLInputElement
           return (
             <form
@@ -136,14 +182,12 @@ export function ProviderEditor(p: { chat: Chat }) {
                     : !local || !["http:", "https:"].includes(url.protocol)
                 )
                   return setError(
-                    "Hosted endpoints require HTTPS. For a local model use a gateway loopback address such as http://127.0.0.1:11434/v1.",
+                    "Hosted endpoints require HTTPS. For a local model use a machine loopback address such as http://127.0.0.1:11434/v1.",
                   )
                 if (Number(data.get("reply_tokens")) >= Number(data.get("context_tokens")))
                   return setError("Reply tokens must be less than context tokens.")
-                if (!workers.length)
-                  return setError("Select at least one worker with read and history access.")
                 const token = key.value.trim()
-                if (token && !confirm("Save this key on the gateway for " + endpoint + "?")) return
+                if (token && !confirm("Save this key on this machine for " + endpoint + "?")) return
                 key.value = ""
                 void update({
                   id,
@@ -227,7 +271,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                       value={preset().startsWith("http:") ? "local" : "hosted"}
                     >
                       <option value="hosted">Hosted · HTTPS</option>
-                      <option value="local">Gateway loopback · local model</option>
+                      <option value="local">This machine · local model</option>
                     </select>
                   </label>
                 </Show>
@@ -316,21 +360,18 @@ export function ProviderEditor(p: { chat: Chat }) {
                   Allow workspace reads and send results to this model
                 </label>
                 <fieldset class="space-y-2 border-t border-edge pt-2">
-                  <legend class="pr-2 font-medium">Available on</legend>
-                  <For
-                    each={c.workers().map((w) => w.worker)}
-                    fallback={<p>Choose a project folder on the Overview tab first.</p>}
-                  >
-                    {(worker) => (
+                  <legend class="pr-2 font-medium">Allow in workspaces</legend>
+                  <For each={bindings()} fallback={<p>You can assign this provider to workspaces later.</p>}>
+                    {(binding) => (
                       <label class="flex items-center gap-2">
                         <input
                           class="!m-0 !size-4 shrink-0"
                           name="workers"
                           type="checkbox"
-                          value={worker}
-                          checked={selectedWorkers.includes(worker)}
+                          value={binding}
+                          checked={selectedWorkers.includes(binding)}
                         />
-                        {worker}
+                        {labels().get(binding)}
                       </label>
                     )}
                   </For>
@@ -341,7 +382,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                   </p>
                 </Show>
                 <div class="flex gap-2">
-                  <button class="primary" disabled={!c.ready() || c.sending() || !c.workers().length}>
+                  <button class="primary" disabled={!c.ready() || c.sending()}>
                     Save provider
                   </button>
                   <button type="button" class="btn" onClick={() => edit()}>

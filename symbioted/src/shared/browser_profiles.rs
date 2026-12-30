@@ -140,7 +140,7 @@ pub(super) fn settings(db: &Connection, c: &Client) -> Result<Value> {
     let mut q = db.prepare("SELECT id,config,key_id IS NOT NULL,version FROM browser_profiles WHERE uid=? AND segment=? ORDER BY id")?;
     let mut items = vec![];
     let mut grants = db.prepare(
-        "SELECT worker FROM grants WHERE actor=? AND segment=? AND permission=? ORDER BY worker",
+        "SELECT w.binding FROM grants g JOIN available_workspaces w ON w.name=g.worker WHERE actor=? AND segment=? AND permission=? ORDER BY worker",
     )?;
     let mut rows = q.query(params![uid, c.segment])?;
     while let Some(row) = rows.next()? {
@@ -168,6 +168,67 @@ pub(super) struct Change {
     remove: bool,
 }
 
+// Grants reference the exact advertised model revision and folder bindings
+// shown to the owner. The chat host never handles the publisher's key.
+pub(super) fn publications(app: &App, db: &Connection, c: &Client) -> Result<Vec<Value>> {
+    owner(db, c)?;
+    let agent = c.agent_id(db, &app.host_pin, &app.cfg.origin)?;
+    let mut rows = vec![];
+    for model in app.hub.providers.authorized(db, c)? {
+        let ids=db.prepare("SELECT w.binding FROM grants g JOIN available_workspaces w ON w.name=g.worker WHERE actor=? AND segment=? AND permission=? ORDER BY w.binding")?
+          .query_map(params![c.actor,c.segment,format!("model-{}",model.selector)],|r|r.get::<_,String>(0))?
+          .collect::<rusqlite::Result<Vec<_>>>()?;
+        let version = digest(serde_json::to_vec(&(model.choice(&agent), &ids))?);
+        rows.push(json!({"model":model,"version":version,"workspaces":ids}));
+    }
+    Ok(rows)
+}
+fn assign(
+    app: &App,
+    db: &mut Connection,
+    c: &Client,
+    input: Change,
+    check: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    ensure!(
+        input.key.is_none() && input.spec.is_none() && !input.remove,
+        "Invalid publication"
+    );
+    let version = input.version.context("Missing version")?;
+    ensure!(
+        publications(app, &tx, c)?
+            .iter()
+            .any(|row| row["model"]["selector"] == input.id && row["version"] == version),
+        "Model or permissions changed"
+    );
+    let permission = format!("model-{}", input.id);
+    tx.execute(
+        "DELETE FROM grants WHERE actor=? AND segment=? AND permission=?",
+        params![c.actor, c.segment, permission],
+    )?;
+    for id in input.workers.context("Select workspaces")? {
+        let worker: String = tx.query_row(
+            "SELECT name FROM available_workspaces WHERE binding=?",
+            [id],
+            |r| r.get(0),
+        )?;
+        let rights = c.rights(&tx, &worker)?;
+        ensure!(
+            rights.contains("read") && rights.contains("history"),
+            "Workspace unavailable"
+        );
+        tx.execute(
+            "INSERT INTO grants VALUES(?,?,?,?)",
+            params![c.actor, c.segment, worker, permission],
+        )?;
+    }
+    check(&tx)?;
+    api::check_discovery(app, &tx, c).map_err(|_| anyhow::anyhow!("Discovery unavailable"))?;
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) async fn change(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
@@ -180,10 +241,14 @@ pub(super) async fn change(
     if !c.browser || app.cfg.profiles.contains_key(&input.id) || input.id == "mock" {
         return Err(StatusCode::FORBIDDEN);
     }
+    if input.id.contains('/') {
+        assign(&app, &mut db, &c, input, |_| Ok(())).map_err(|_| StatusCode::BAD_REQUEST)?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     // Reject a change that would put the owner's discovery response over
     // the transport limit. Otherwise the editor itself becomes unreachable.
     apply_checked(&app.dir, &mut db, &c, input, |tx| {
-        api::discovery(&app, tx, &c)
+        api::check_discovery(&app, tx, &c)
             .map(drop)
             .map_err(|_| anyhow::anyhow!("Discovery unavailable"))
     })
@@ -204,9 +269,12 @@ pub(super) fn managed_change(
             && !app.cfg.profiles.contains_key(&input.id),
         "Provider changes disabled"
     );
+    if input.id.contains('/') {
+        return assign(app, db, client, input, check);
+    }
     apply_checked(&app.dir, db, client, input, |tx| {
         check(tx)?;
-        api::discovery(app, tx, client)
+        api::check_discovery(app, tx, client)
             .map(drop)
             .map_err(|_| anyhow::anyhow!("Discovery unavailable"))
     })
@@ -261,22 +329,19 @@ fn apply_checked(
         tx.execute("DELETE FROM browser_profiles WHERE id=?", [&id])?;
     } else {
         let spec = input.spec.context("Missing configuration")?;
-        let workers = input.workers.context("Select workers")?;
-        ensure!(
-            !workers.is_empty() && workers.len() <= 256,
-            "Select workers"
-        );
-        for worker in workers {
+        let workers = input.workers.context("Select workspaces")?;
+        ensure!(workers.len() <= 256, "Select workspaces");
+        for binding in workers {
+            let worker: String = tx.query_row(
+                "SELECT name FROM available_workspaces WHERE binding=?",
+                [binding],
+                |r| r.get(0),
+            )?;
             let rights = c.rights(&tx, &worker)?;
             ensure!(
                 rights.contains("read") && rights.contains("history"),
-                "Worker unavailable"
+                "Workspace unavailable"
             );
-            tx.query_row(
-                "SELECT 1 FROM workers WHERE name=? AND invite IS NULL",
-                [&worker],
-                |_| Ok(()),
-            )?;
             tx.execute(
                 "INSERT INTO grants VALUES(?,?,?,?)",
                 params![c.actor, c.segment, worker, permission],
@@ -357,6 +422,10 @@ mod tests {
             "INSERT INTO workers(name,fingerprint,cert) VALUES('dev','pin',x'00')",
             [],
         )?;
+        db.execute(
+            "INSERT INTO workspaces(name,machine,root,label,binding) VALUES('dev','dev','root','Dev','dev-folder')",
+            [],
+        )?;
         for actor in ["ari", "sam"] {
             db.execute(
                 "INSERT INTO clients VALUES(?1,?1,?1,'nexus-account',NULL,?2)",
@@ -368,7 +437,7 @@ mod tests {
                 &[actor, "lab", "dev", "member,discover,read,history"],
             )?;
         }
-        let mut input = json!({"id":"web-local","workers":["dev"],"key":"fixture-private-key",
+        let mut input = json!({"id":"web-local","workers":["dev-folder"],"key":"fixture-private-key",
             "spec":{"endpoint":"http://127.0.0.1:11434/v1","destination":"local",
             "model":"model-one","usage":false,"read":false,"reply_tokens":512,
             "daily_runs":7,"context_tokens":8192}});
@@ -383,7 +452,7 @@ mod tests {
         input["spec"].as_object_mut().unwrap().remove("secret_file");
         input["workers"] = json!(["ungranted"]);
         assert!(apply(dir, &mut db, &ari, change(&input)).is_err());
-        input["workers"] = json!(["dev"]);
+        input["workers"] = json!(["dev-folder"]);
         let mut written = None;
         assert!(
             apply_checked(dir, &mut db, &ari, change(&input), |tx| {

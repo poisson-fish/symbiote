@@ -28,6 +28,8 @@ mod network;
 mod node;
 #[cfg(feature = "gateway")]
 mod phones;
+#[cfg(feature = "gateway")]
+mod workspaces;
 #[cfg(any(feature = "gateway", feature = "remote-worker"))]
 use network::Network;
 #[cfg(feature = "gateway")]
@@ -110,6 +112,14 @@ fn name(s: &str) -> Result<()> {
     );
     Ok(())
 }
+#[cfg(any(feature = "gateway", feature = "remote-worker"))]
+fn display_label(s: &str) -> Result<&str> {
+    let s = s.trim();
+    ensure!((1..=80).contains(&s.chars().count()) && !s.chars().any(|c| c.is_control()
+        || matches!(c, '\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')), "invalid name");
+    Ok(s)
+}
+
 fn tailnet(ip: Ipv4Addr) -> Result<()> {
     let [a, b, ..] = ip.octets();
     ensure!(
@@ -338,23 +348,36 @@ enum Answer {
 }
 #[cfg(any(feature = "gateway", feature = "remote-worker"))]
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceOffer {
+    name: String,
+    label: String,
+    root: String,
+    tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "ApprovalMode::ask")]
+    approval: ApprovalMode,
+    policy: String,
+}
+#[cfg(any(feature = "gateway", feature = "remote-worker"))]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Packet {
     Hello {
         worker: String,
         presence_seconds: Cadence,
         invite: Option<String>,
-        tools: Vec<String>,
-        #[serde(default, skip_serializing_if = "ApprovalMode::ask")]
-        approval: ApprovalMode,
-        policy: String,
-        workspace: String,
+        workspace_count: usize,
+        unavailable: Vec<String>,
+    },
+    Workspace {
+        offer: WorkspaceOffer,
     },
     Welcome {
         local_uid: Option<u32>,
     },
     Beat,
     Start {
+        workspace: String,
         id: Uuid,
         job: Box<Job>,
     },
@@ -469,6 +492,14 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
         }
         #[cfg(feature = "remote-worker")]
         ("consent", []) => node::consent(&dir),
+        #[cfg(feature = "remote-worker")]
+        ("workspace-add", [label, folder]) => {
+            node::add_folder(&dir, label, Path::new(folder)).map(|id| println!("{id}"))
+        }
+        #[cfg(feature = "remote-worker")]
+        ("workspace-list", []) => node::list_folders(&dir),
+        #[cfg(feature = "remote-worker")]
+        ("workspace-remove", [id]) => node::remove_folder(&dir, id),
         #[cfg(feature = "remote-worker")]
         ("connect", [] | ["--relay", _]) => {
             let (_, relay) = relay::options(rest)?;

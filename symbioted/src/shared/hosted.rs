@@ -28,7 +28,7 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 const PROTOCOL: &[u8] = b"symbiote-browser/1";
 
 pub(super) fn invite(dir: &Path, actor: &str) -> Result<Value> {
-    let cfg: state::Config = serde_json::from_slice(&read(&dir.join("gateway.json"))?)?;
+    let cfg: state::Config = state::config(dir)?;
     ensure!(cfg.network == Network::Nexus, "Select Nexus relay first");
     let pin = digest(cert(&dir.join("link/identity.pem"))?);
     let secret = state::token();
@@ -46,7 +46,7 @@ pub(super) fn invite(dir: &Path, actor: &str) -> Result<Value> {
 // Account mode is granted only from trusted local setup. Re-enrolling a
 // gateway, changing service origins or recovering an account breaks the link.
 pub(super) fn access(dir: &Path, actor: &str, principal: &str) -> Result<Value> {
-    let cfg: state::Config = serde_json::from_slice(&read(&dir.join("gateway.json"))?)?;
+    let cfg: state::Config = state::config(dir)?;
     ensure!(cfg.network == Network::Nexus, "Select Nexus relay first");
     let mut db = state::init(dir)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
