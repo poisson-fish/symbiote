@@ -10,7 +10,7 @@ use crate::{
     protocol::provider::{Destination, Feature, Outbound, PublicProfile},
 };
 use rusqlite::Connection;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Serialize)]
 pub(super) struct Model {
@@ -228,6 +228,7 @@ pub(super) struct Catalog<'a> {
     db: &'a Connection,
     client: &'a Client,
     owner: bool,
+    local_fleet: BTreeSet<String>,
     models: BTreeMap<String, Option<Model>>,
 }
 
@@ -243,28 +244,45 @@ impl<'a> Catalog<'a> {
         for model in app.fleet.authorized() {
             models.insert(model.selector.clone(), Some(model));
         }
+        let owner = super::fleet::is_owner(db, client);
+        let local_fleet = if owner && app.cfg.browser_providers {
+            browser_profiles::owner_fleet_ids(db, client)?
+                .into_iter()
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         Ok(Self {
             app,
             db,
             client,
-            owner: super::fleet::is_owner(db, client),
+            owner,
+            local_fleet,
             models,
         })
+    }
+
+    pub fn is_local_fleet(&self, selector: &str) -> bool {
+        self.owner && self.local_fleet.contains(selector)
     }
 
     pub fn fleet_selectors(&self) -> Vec<String> {
         if !self.owner {
             return vec![];
         }
-        self.models
+        let mut out: Vec<String> = self
+            .models
             .keys()
             .filter(|k| k.starts_with("fleet-"))
             .cloned()
-            .collect()
+            .collect();
+        out.extend(self.local_fleet.iter().cloned());
+        out
     }
 
     pub fn get(&mut self, rights: &Rights, selector: &str) -> Option<Model> {
-        let fleet_owner = self.owner && selector.starts_with("fleet-");
+        let fleet_owner =
+            self.owner && (selector.starts_with("fleet-") || self.local_fleet.contains(selector));
         if !rights.contains("read")
             || !rights.contains("history")
             || (!fleet_owner && !rights.contains(&format!("model-{selector}")))
@@ -279,9 +297,13 @@ impl<'a> Catalog<'a> {
                 if selector.contains('/') {
                     return None;
                 }
-                direct(self.app, self.db, self.client, selector)
-                    .ok()
-                    .map(|(m, _, _)| m)
+                match direct(self.app, self.db, self.client, selector) {
+                    Ok((m, _, _)) => Some(m),
+                    Err(err) => {
+                        eprintln!("Model profile {selector} unavailable: {err}");
+                        None
+                    }
+                }
             })
             .clone()
     }

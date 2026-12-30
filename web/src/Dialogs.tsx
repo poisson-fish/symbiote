@@ -135,7 +135,18 @@ export function Dialog(props: {
               <Show
                 when={props.panel === "worker"}
                 fallback={
-                  <For each={c.worker()?.models} fallback={<p>No authorized providers in this workspace.</p>}>
+                  <For
+                    each={c.worker()?.models}
+                    fallback={
+                      <p>
+                        {!c.worker()
+                          ? "No workspaces attached on this machine yet. Add a folder in machine settings to use providers for inference."
+                          : (c.data()?.provider_settings?.profiles.length ?? 0) > 0
+                            ? "No providers enabled for this workspace. Open Manage providers above to allow a provider in this workspace or share it across your fleet."
+                            : "No authorized providers in this workspace."}
+                      </p>
+                    }
+                  >
                     {(model) => (
                       <button
                         class="option"

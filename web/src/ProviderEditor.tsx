@@ -30,7 +30,17 @@ export function ProviderEditor(p: { chat: Chat }) {
     try {
       await c.configure(input)
       edit()
-      setNotice(input.remove ? "Provider removed." : "Saved. Choose the profile in a new session to use it.")
+      const spec = input.spec as { share_fleet?: boolean } | undefined
+      const assigned = Array.isArray(input.workers) ? input.workers.length : 0
+      setNotice(
+        input.remove
+          ? "Provider removed."
+          : bindings().length === 0
+            ? "Saved. Attach a workspace folder under Overview to use this provider for inference."
+            : !spec?.share_fleet && assigned === 0
+              ? "Saved, but no workspaces are selected. Edit this provider to allow it in workspaces or share it across your fleet."
+              : "Saved. Choose the profile in a new session to use it.",
+      )
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -113,9 +123,19 @@ export function ProviderEditor(p: { chat: Chat }) {
                           Fleet
                         </span>
                       </Show>
+                      <Show when={!item.spec.share_fleet && item.workers.length === 0}>
+                        <span class="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-normal text-amber-200">
+                          {bindings().length === 0 ? "No workspaces yet" : "Unassigned"}
+                        </span>
+                      </Show>
                     </div>
                     <div class="truncate text-xs text-muted">
                       {item.spec.model} · {item.spec.daily_runs} runs/day
+                      {item.spec.share_fleet
+                        ? " · All workspaces & fleet"
+                        : item.workers.length > 0
+                          ? ` · ${item.workers.length} ${item.workers.length === 1 ? "workspace" : "workspaces"}`
+                          : ""}
                     </div>
                   </div>
                   <button type="button" class="btn" disabled={busy()} onClick={() => edit(item)}>
@@ -157,6 +177,7 @@ export function ProviderEditor(p: { chat: Chat }) {
           const selectedWorkers = current?.workers ?? bindings()
           const [sandboxOn, setSandboxOn] = createSignal(!!spec?.sandbox)
           const [hostOn, setHostOn] = createSignal(!!spec?.host)
+          const [shareFleetOn, setShareFleetOn] = createSignal(!!spec?.share_fleet)
           let key!: HTMLInputElement
           return (
             <form
@@ -422,19 +443,40 @@ export function ProviderEditor(p: { chat: Chat }) {
                     class="!m-0 mt-0.5 !size-4 shrink-0"
                     name="share_fleet"
                     type="checkbox"
-                    checked={spec?.share_fleet}
+                    checked={shareFleetOn()}
+                    onChange={(e) => setShareFleetOn(e.currentTarget.checked)}
                   />
                   <span>
                     <strong class="font-medium">Share across fleet</strong>
                     <span class="mt-0.5 block text-xs text-muted">
-                      Make this model available to your other connected machines. Credentials and local
-                      endpoints stay on this machine.
+                      Make this model available across all your workspaces on this machine and your other
+                      connected machines. Credentials and local endpoints stay on this machine.
                     </span>
                   </span>
                 </label>
                 <fieldset class="space-y-2 border-t border-edge pt-2">
                   <legend class="pr-2 font-medium">Allow in workspaces</legend>
-                  <For each={bindings()} fallback={<p>You can assign this provider to workspaces later.</p>}>
+                  <Show when={bindings().length > 0 && shareFleetOn()}>
+                    <p class="text-xs text-muted">
+                      Shared across your fleet — automatically usable in all your workspaces on this machine
+                      and other connected machines.
+                    </p>
+                  </Show>
+                  <Show when={bindings().length > 0 && !shareFleetOn() && current && current.workers.length === 0}>
+                    <p class="text-xs text-amber-200">
+                      Select at least one workspace below (or enable Share across fleet) so this provider
+                      appears for inference.
+                    </p>
+                  </Show>
+                  <For
+                    each={bindings()}
+                    fallback={
+                      <p class="text-xs text-muted">
+                        No workspace folders attached yet. Add a folder under Overview to use providers for
+                        inference.
+                      </p>
+                    }
+                  >
                     {(binding) => (
                       <label class="flex items-center gap-2">
                         <input

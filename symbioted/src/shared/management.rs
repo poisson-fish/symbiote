@@ -299,6 +299,7 @@ pub(super) fn activate(app: &api::App, scope: &str, claim_secret: &str) -> Resul
     )?;
     tx.commit()?;
     app.manager.claimed.store(true, Ordering::Relaxed);
+    app.fleet.refresh();
     println!("Linked to Nexus.");
     Ok(())
 }

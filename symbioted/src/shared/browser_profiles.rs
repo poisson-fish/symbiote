@@ -170,6 +170,43 @@ pub(super) fn has_fleet_profiles(db: &Connection) -> Result<bool> {
     Ok(false)
 }
 
+pub(super) fn owner_fleet_ids(db: &Connection, c: &Client) -> Result<Vec<String>> {
+    let mut stmt = db.prepare(
+        "SELECT b.id, b.config FROM browser_profiles b
+         JOIN accounts a ON a.uid = b.uid
+         WHERE a.owner AND a.name = ?1 AND b.segment = ?2
+         ORDER BY b.id",
+    )?;
+    let mut rows = stmt.query(params![c.actor, c.segment])?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let raw: String = row.get(1)?;
+        if serde_json::from_str::<Spec>(&raw).is_ok_and(|s| s.share_fleet) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+pub(super) fn owner_fleet_approval(db: &Connection, c: &Client, id: &str) -> Option<ApprovalMode> {
+    let raw: String = db
+        .query_row(
+            "SELECT b.config FROM browser_profiles b
+             JOIN accounts a ON a.uid = b.uid
+             WHERE a.owner AND a.name = ?1 AND b.segment = ?2 AND b.id = ?3",
+            params![c.actor, c.segment, id],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let spec: Spec = serde_json::from_str(&raw).ok()?;
+    spec.share_fleet.then_some(spec.command_approval)
+}
+
+pub(super) fn is_owner_fleet(db: &Connection, c: &Client, id: &str) -> bool {
+    owner_fleet_approval(db, c, id).is_some()
+}
+
 #[cfg(feature = "remote-worker")]
 pub(super) fn owner_profile_specs(
     db: &Connection,
@@ -522,6 +559,13 @@ fn apply_checked(
         if let (Some(key), Some(file)) = (input.key, &new_key) {
             create(&dir.join(file), key.as_bytes())?;
         }
+        // Verify the persisted profile and credential file resolve cleanly before commit.
+        if let Err(e) = spec.build(dir, &id, key_id) {
+            if let Some(file) = new_key {
+                let _ = fs::remove_file(dir.join(file));
+            }
+            return Err(e);
+        }
     }
     let checked = if input.remove { Ok(()) } else { check(&tx) };
     if let Err(e) = checked.and_then(|()| Ok(tx.commit()?)) {
@@ -664,6 +708,64 @@ mod tests {
             0
         );
         assert!(resolve(dir, &db, &ari, "web-local").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fleet_shared_local_profiles_expose_owner_fleet_access_without_workspace_grants() -> Result<()>
+    {
+        let root = tempfile::tempdir()?;
+        let dir = &root.path().canonicalize()?;
+        state::administer(dir, "bootstrap", &["ari"])?;
+        state::administer(dir, "invite", &["sam"])?;
+        let mut db = state::init(dir)?;
+        let browser = |actor: &str| Client {
+            id: actor.into(),
+            browser: true,
+            actor: actor.into(),
+            segment: "lab".into(),
+        };
+        let ari = browser("ari");
+        let sam = browser("sam");
+        for actor in ["ari", "sam"] {
+            db.execute(
+                "INSERT INTO clients VALUES(?1,?1,?1,'nexus-account',NULL,?2)",
+                params![actor, i64::MAX],
+            )?;
+        }
+        let make = |id: &str, share_fleet: bool, approval: &str| {
+            serde_json::from_value::<Change>(json!({
+                "id": id,
+                "workers": [],
+                "spec": {
+                    "endpoint": "http://127.0.0.1:11434/v1",
+                    "destination": "local",
+                    "model": "qwen",
+                    "usage": false,
+                    "read": true,
+                    "host": true,
+                    "command_approval": approval,
+                    "share_fleet": share_fleet,
+                    "reply_tokens": 512,
+                    "daily_runs": 10,
+                    "context_tokens": 8192
+                }
+            }))
+            .unwrap()
+        };
+        apply(dir, &mut db, &ari, make("web-private", false, "ask"))?;
+        apply(dir, &mut db, &ari, make("web-shared", true, "task"))?;
+
+        assert_eq!(owner_fleet_ids(&db, &ari)?, vec!["web-shared".to_string()]);
+        assert!(owner_fleet_ids(&db, &sam)?.is_empty());
+        assert!(is_owner_fleet(&db, &ari, "web-shared"));
+        assert!(!is_owner_fleet(&db, &ari, "web-private"));
+        assert!(!is_owner_fleet(&db, &sam, "web-shared"));
+        assert_eq!(
+            owner_fleet_approval(&db, &ari, "web-shared"),
+            Some(ApprovalMode::Task)
+        );
+        assert_eq!(owner_fleet_approval(&db, &ari, "web-private"), None);
         Ok(())
     }
 }

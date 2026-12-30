@@ -411,7 +411,9 @@ async fn serve_inner(
                 relay::Incoming::Fleet(io, pin) if network == Network::Nexus => {
                     let app = app.clone();
                     tokio::spawn(async move {
-                        let _ = fleet::serve(app, io, pin).await;
+                        if let Err(err) = fleet::serve(app, io, pin).await {
+                            eprintln!("Fleet peer request failed: {err}");
+                        }
                     });
                 }
                 relay::Incoming::Fleet(..) => (),
@@ -857,9 +859,10 @@ fn discovery_page(
                                     || (fleet_owner
                                         && rights.contains("approve")
                                         && rights.contains("output")
-                                        && models
-                                            .iter()
-                                            .any(|m| m.is_fleet() && m.allows_command(t)))
+                                        && models.iter().any(|m| {
+                                            (m.is_fleet() || catalog.is_local_fleet(&m.selector))
+                                                && m.allows_command(t)
+                                        }))
                             }
                             "test" | "patch" => {
                                 rights.contains(*t)

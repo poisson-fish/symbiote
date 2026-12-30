@@ -437,7 +437,7 @@ pub(super) async fn serve(
                     }
                 }
             }
-            Ok(())=inventory.changed(),if events && app.manager.managed=>{
+            Ok(())=inventory.changed(),if events=>{
                 segments=accounts::segments(&db,&user.actor)?;
                 tx.try_send(json!({"updated":true,"segments":segments}))?;
             }

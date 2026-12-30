@@ -11,9 +11,12 @@ use crate::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::{
     io::{AsyncWriteExt, DuplexStream},
@@ -111,6 +114,7 @@ pub(super) struct Fleet {
     handle: tokio::runtime::Handle,
     peers: Arc<Mutex<Vec<Peer>>>,
     models: Arc<Mutex<Vec<CachedModel>>>,
+    peer_errors: Arc<Mutex<BTreeMap<Uuid, String>>>,
     notify: Arc<Notify>,
     infer_slots: Arc<Semaphore>,
 }
@@ -123,6 +127,7 @@ impl Fleet {
             handle: tokio::runtime::Handle::current(),
             peers: Default::default(),
             models: Default::default(),
+            peer_errors: Default::default(),
             notify: Arc::new(Notify::new()),
             infer_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_INFER)),
         }
@@ -181,21 +186,35 @@ impl Fleet {
         let peers = timeout(CALL_TIMEOUT, link.fleet()).await??;
         *self.peers.lock().unwrap() = peers.clone();
         let mut next = Vec::new();
+        let mut active_peers = BTreeSet::new();
         for peer in &peers {
             if peer.pin == self.own_pin || !peer.online || !peer.share_providers {
                 continue;
             }
-            let Ok(cert) = peer.der() else {
-                continue;
+            active_peers.insert(peer.id);
+            let display = peer.display_name();
+            let cert = match peer.der() {
+                Ok(cert) => cert,
+                Err(err) => {
+                    self.note_peer_error(peer.id, &display, &err.to_string());
+                    continue;
+                }
             };
-            let Ok(profiles) = fetch_catalog(&link, peer.id, cert.clone()).await else {
-                continue;
+            let profiles = match fetch_catalog(&link, peer.id, cert.clone()).await {
+                Ok(profiles) => {
+                    self.peer_errors.lock().unwrap().remove(&peer.id);
+                    profiles
+                }
+                Err(err) => {
+                    self.note_peer_error(peer.id, &display, &err.to_string());
+                    continue;
+                }
             };
             let device_key = format!("fleet-{}", &peer.id.simple().to_string()[..12]);
-            let display = peer.display_name();
             let binding = format!("fleet-{}", peer.id.simple());
             for item in profiles {
-                if validate_advertised(&item).is_err() {
+                if let Err(err) = validate_advertised(&item) {
+                    eprintln!("Skipped invalid fleet model from {display}: {err}");
                     continue;
                 }
                 let Ok(mut model) = Model::remote(
@@ -219,6 +238,10 @@ impl Fleet {
                 });
             }
         }
+        self.peer_errors
+            .lock()
+            .unwrap()
+            .retain(|id, _| active_peers.contains(id));
         next.sort_by(|a, b| a.model.selector.cmp(&b.model.selector));
         let mut guard = self.models.lock().unwrap();
         let old_sig: Vec<(&str, &str)> = guard
@@ -234,6 +257,14 @@ impl Fleet {
             *guard = next;
         }
         Ok(changed)
+    }
+
+    fn note_peer_error(&self, peer_id: Uuid, display: &str, msg: &str) {
+        let mut errors = self.peer_errors.lock().unwrap();
+        if errors.get(&peer_id).map(String::as_str) != Some(msg) {
+            eprintln!("Fleet peer {display} catalog unavailable: {msg}");
+            errors.insert(peer_id, msg.to_owned());
+        }
     }
 }
 
@@ -285,9 +316,26 @@ pub(super) async fn supervise(app: Arc<App>) {
     if app.cfg.network != Network::Nexus {
         return;
     }
+    let mut last_err: Option<String> = None;
     loop {
-        if let Ok(true) = app.fleet.sync_once().await {
-            app.hub.inventory.send_replace(());
+        let active = !app.manager.managed || app.manager.claimed.load(Ordering::Relaxed);
+        if active {
+            match app.fleet.sync_once().await {
+                Ok(true) => {
+                    last_err = None;
+                    app.hub.inventory.send_replace(());
+                }
+                Ok(false) => {
+                    last_err = None;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    if last_err.as_deref() != Some(msg.as_str()) {
+                        eprintln!("Fleet sync unavailable: {msg}");
+                        last_err = Some(msg);
+                    }
+                }
+            }
         }
         tokio::select! {
             _ = app.fleet.notify.notified() => (),
