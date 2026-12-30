@@ -857,7 +857,9 @@ fn discovery_page(
                                     || (fleet_owner
                                         && rights.contains("approve")
                                         && rights.contains("output")
-                                        && models.iter().any(|m| m.selector.starts_with("fleet-")))
+                                        && models
+                                            .iter()
+                                            .any(|m| m.is_fleet() && m.allows_command(t)))
                             }
                             "test" | "patch" => {
                                 rights.contains(*t)

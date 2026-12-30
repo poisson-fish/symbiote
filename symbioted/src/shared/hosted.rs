@@ -379,6 +379,7 @@ pub(super) async fn serve(
             return Ok(());
         }
     };
+    let session_verified = parsed_principal.is_some_and(|(_, kind)| kind == "verified");
     let (tx, mut rx) = mpsc::channel::<Value>(8);
     let owner = parsed_principal
         .zip(owner_until)
@@ -388,7 +389,8 @@ pub(super) async fn serve(
             verified: kind == "verified",
             client: user.id.clone(),
             actor: user.actor.clone(),
-        });
+        })
+        .filter(|o| o.allowed(&db));
     let mut inventory = app.hub.inventory.subscribe();
     let mut changes = app.manager.changes.subscribe();
     let mut segments = accounts::segments(&db, &user.actor)?;
@@ -423,6 +425,9 @@ pub(super) async fn serve(
             result=&mut writer => return result,
             _=watch.tick()=>{
                 db.query_row("SELECT 1 FROM clients WHERE id=? AND expires>?",params![user.id,now() as i64],|_|Ok(()))?;
+                if user.account && !session_verified && management::require_verified(&db)? {
+                    return Ok(());
+                }
                 if segments.is_empty() {
                     let next=accounts::segments(&db,&user.actor)?;
                     if !next.is_empty(){
@@ -436,9 +441,14 @@ pub(super) async fn serve(
                 segments=accounts::segments(&db,&user.actor)?;
                 tx.try_send(json!({"updated":true,"segments":segments}))?;
             }
-            Ok(())=changes.changed(),if events=>{
-                segments=accounts::segments(&db,&user.actor)?;
-                tx.try_send(json!({"updated":true,"segments":segments}))?;
+            Ok(())=changes.changed()=>{
+                if user.account && !session_verified && management::require_verified(&db)? {
+                    return Ok(());
+                }
+                if events {
+                    segments=accounts::segments(&db,&user.actor)?;
+                    tx.try_send(json!({"updated":true,"segments":segments}))?;
+                }
             }
             Some(done)=tasks.join_next()=>{pending.remove(&done??);},
             line=input.next()=>{
@@ -455,6 +465,9 @@ pub(super) async fn serve(
                 if msg.get("updates")==Some(&Value::Bool(true)){
                     events=true;
                     continue;
+                }
+                if user.account && !session_verified && management::require_verified(&db)? {
+                    return Ok(());
                 }
                 let id=u32::try_from(msg["id"].as_u64().context("missing id")?)?;
                 ensure!(id>last,"invalid order");

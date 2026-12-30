@@ -17,7 +17,7 @@ use std::sync::{
 };
 use tokio::{
     io::{AsyncWriteExt, DuplexStream},
-    sync::Notify,
+    sync::{Notify, Semaphore},
     time::{sleep, timeout},
 };
 use tokio_rustls::{
@@ -28,6 +28,7 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CONCURRENT_INFER: usize = 8;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Peer {
@@ -111,6 +112,7 @@ pub(super) struct Fleet {
     peers: Arc<Mutex<Vec<Peer>>>,
     models: Arc<Mutex<Vec<CachedModel>>>,
     notify: Arc<Notify>,
+    infer_slots: Arc<Semaphore>,
 }
 
 impl Fleet {
@@ -122,6 +124,7 @@ impl Fleet {
             peers: Default::default(),
             models: Default::default(),
             notify: Arc::new(Notify::new()),
+            infer_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_INFER)),
         }
     }
 
@@ -353,6 +356,18 @@ pub(super) async fn serve(app: Arc<App>, io: DuplexStream, claimed_pin: String) 
             revision,
             context,
         } => {
+            let Ok(_slot) = app.fleet.infer_slots.clone().try_acquire_owned() else {
+                write_frame(
+                    &mut out,
+                    &FleetFrame::Failed {
+                        message: "Hosting machine is busy.".into(),
+                    },
+                )
+                .await?;
+                let _ = timeout(Duration::from_secs(2), out.shutdown()).await;
+                let _ = timeout(Duration::from_secs(2), lines.next()).await;
+                return Ok(());
+            };
             let (model, daily_runs, actual_revision) = {
                 let db = state::open(&app.dir)?;
                 browser_profiles::resolve_fleet(&app.dir, &db, &profile)?
@@ -369,15 +384,21 @@ pub(super) async fn serve(app: Arc<App>, io: DuplexStream, claimed_pin: String) 
                 let _ = timeout(Duration::from_secs(2), lines.next()).await;
                 return Ok(());
             }
+            if let Err(err) = validate_infer_request(&model, &context) {
+                write_frame(
+                    &mut out,
+                    &FleetFrame::Failed {
+                        message: err.to_string(),
+                    },
+                )
+                .await?;
+                let _ = timeout(Duration::from_secs(2), out.shutdown()).await;
+                let _ = timeout(Duration::from_secs(2), lines.next()).await;
+                return Ok(());
+            }
             {
-                let db = state::open(&app.dir)?;
-                let day = now() as i64 / 86_400_000;
-                let used: u32 = db.query_row(
-                    "SELECT count(*) FROM turns WHERE profile=? AND day=?",
-                    rusqlite::params![profile, day],
-                    |r| r.get(0),
-                )?;
-                if used >= daily_runs {
+                let mut db = state::open(&app.dir)?;
+                if !reserve_fleet_turn(&mut db, &leaf_pin, &profile, daily_runs)? {
                     write_frame(
                         &mut out,
                         &FleetFrame::Failed {
@@ -614,4 +635,100 @@ pub(super) fn is_owner(db: &Connection, c: &Client) -> bool {
         r.get::<_, bool>(0)
     })
     .unwrap_or(false)
+}
+
+fn validate_infer_request(model: &dyn Provider, context: &ModelRequest) -> Result<()> {
+    let limits = model.limits();
+    ensure!(
+        (1..=limits.reply_tokens).contains(&context.reply_tokens),
+        "Fleet request exceeds reply token limit."
+    );
+    ensure!(
+        context.observations.len() <= limits.steps as usize,
+        "Fleet request exceeds step limit."
+    );
+    let input_tokens = model.input_bytes(context)?.div_ceil(4) as u64;
+    ensure!(
+        input_tokens <= limits.context_tokens.saturating_sub(context.reply_tokens),
+        "Fleet request exceeds context window."
+    );
+    Ok(())
+}
+
+fn reserve_fleet_turn(
+    db: &mut Connection,
+    peer_pin: &str,
+    profile: &str,
+    daily_runs: u32,
+) -> Result<bool> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let day = now() as i64 / 86_400_000;
+    let used: u32 = tx.query_row(
+        "SELECT (SELECT count(*) FROM turns WHERE profile=?1 AND day=?2)
+              + (SELECT count(*) FROM fleet_turns WHERE profile=?1 AND day=?2)",
+        rusqlite::params![profile, day],
+        |r| r.get(0),
+    )?;
+    if used >= daily_runs {
+        return Ok(false);
+    }
+    tx.execute(
+        "INSERT INTO fleet_turns(id,peer,profile,day) VALUES(?,?,?,?)",
+        rusqlite::params![Uuid::new_v4().to_string(), peer_pin, profile, day],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::profile::ChatCompletions;
+
+    #[test]
+    fn fleet_quota_enforces_daily_runs_and_request_bounds() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path().canonicalize()?;
+        let mut db = state::init(&dir)?;
+        assert!(reserve_fleet_turn(&mut db, "peer-a", "web-gpu", 2)?);
+        assert!(reserve_fleet_turn(&mut db, "peer-b", "web-gpu", 2)?);
+        assert!(!reserve_fleet_turn(&mut db, "peer-a", "web-gpu", 2)?);
+        // Different profile keeps its own quota.
+        assert!(reserve_fleet_turn(&mut db, "peer-a", "web-other", 1)?);
+
+        let model = ChatCompletions::managed(
+            "web-gpu",
+            serde_json::json!({
+                "endpoint": "http://127.0.0.1:11434/v1",
+                "destination": "local",
+                "model": "test-model",
+                "context_tokens": 2048,
+                "features": ["read"],
+                "outbound": "workspace",
+                "limits": {"reply_tokens": 256, "run_tokens": 2048}
+            }),
+        )?;
+        let base_req = || ModelRequest {
+            instruction: "Help".into(),
+            tools: vec!["read".into()],
+            history: String::new(),
+            reply_tokens: 128,
+            user: "hello".into(),
+            observations: vec![],
+        };
+        assert!(validate_infer_request(&model, &base_req()).is_ok());
+
+        let mut bad_reply = base_req();
+        bad_reply.reply_tokens = 257;
+        assert!(validate_infer_request(&model, &bad_reply).is_err());
+
+        let mut zero_reply = base_req();
+        zero_reply.reply_tokens = 0;
+        assert!(validate_infer_request(&model, &zero_reply).is_err());
+
+        let mut oversized = base_req();
+        oversized.user = "x".repeat(16 * 1024);
+        assert!(validate_infer_request(&model, &oversized).is_err());
+        Ok(())
+    }
 }

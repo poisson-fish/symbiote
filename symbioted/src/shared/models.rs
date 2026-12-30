@@ -30,6 +30,23 @@ impl Model {
         self.profile.context_tokens
     }
 
+    pub fn is_fleet(&self) -> bool {
+        self.selector.starts_with("fleet-")
+            && self
+                .binding
+                .as_deref()
+                .is_some_and(|b| b.starts_with("fleet-"))
+    }
+
+    pub fn allows_command(&self, tool: &str) -> bool {
+        self.profile.outbound == Outbound::Workspace
+            && match tool {
+                "shell" | "powershell" => self.profile.features.contains(&Feature::Host),
+                "sandbox" => self.profile.features.contains(&Feature::Sandbox),
+                _ => false,
+            }
+    }
+
     // A remembered selector must still point to the same destination.
     // This opaque comparison value never substitutes for a grant.
     pub fn choice(&self, agent: &str) -> String {

@@ -273,8 +273,15 @@ pub(super) fn activate(app: &api::App, scope: &str, claim_secret: &str) -> Resul
             |r| r.get(0),
         )
         .context("Missing registration secret")?;
+    let actual = digest(claim_secret);
+    let matches = actual.len() == expected.len()
+        && actual
+            .bytes()
+            .zip(expected.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0;
     ensure!(
-        claim_secret.len() == 64 && digest(claim_secret) == expected,
+        claim_secret.len() == 64 && matches,
         "Invalid registration link"
     );
     let origin = relay::nexus_origin()?;
@@ -446,8 +453,33 @@ fn browse_base(app: &api::App) -> Result<PathBuf> {
         .map_err(Into::into)
 }
 
+#[cfg(feature = "remote-worker")]
+fn validate_attach_path(base: &Path, state: &Path, target: &Path) -> Result<PathBuf> {
+    let base = base.canonicalize()?;
+    let state = state.canonicalize()?;
+    let resolved = target.canonicalize()?;
+    ensure!(
+        resolved.starts_with(&base)
+            && !resolved.starts_with(&state)
+            && !state.starts_with(&resolved),
+        "Choose a folder inside the agent browse root and outside agent state"
+    );
+    let rel = resolved.strip_prefix(&base)?;
+    for part in rel.components() {
+        let std::path::Component::Normal(part) = part else {
+            bail!("Invalid directory")
+        };
+        ensure!(
+            !part.to_string_lossy().starts_with('.'),
+            "Hidden directories cannot be attached remotely"
+        );
+    }
+    Ok(resolved)
+}
+
 fn list_directories(app: &api::App, folder: Option<&str>, offset: usize) -> Result<Value> {
     let base = browse_base(app)?;
+    let state = app.dir.canonicalize()?;
     let mut current = base.clone();
     if let Some(relative) = folder {
         for part in Path::new(relative).components() {
@@ -464,7 +496,7 @@ fn list_directories(app: &api::App, folder: Option<&str>, offset: usize) -> Resu
     }
     let current = current.canonicalize()?;
     ensure!(
-        current.starts_with(&base) && !current.starts_with(&app.dir),
+        current.starts_with(&base) && !current.starts_with(&state),
         "Private directory"
     );
     let mut children = Vec::new();
@@ -473,7 +505,7 @@ fn list_directories(app: &api::App, folder: Option<&str>, offset: usize) -> Resu
             && !name.starts_with('.')
             && !name.chars().any(char::is_control)
             && item.file_type().is_ok_and(|t| t.is_dir())
-            && !item.path().starts_with(&app.dir)
+            && !item.path().starts_with(&state)
         {
             children.push(name);
         }
@@ -766,13 +798,8 @@ pub(super) async fn execute(app: &api::App, owner: &Owner, cmd: Command) -> Resu
         Action::Describe {} | Action::ListDirectories { .. } => unreachable!(),
         #[cfg(feature = "remote-worker")]
         Action::AttachFolder { path, label } => {
-            let target = Path::new(&path);
             let base = browse_base(app)?;
-            let resolved = target.canonicalize()?;
-            ensure!(
-                resolved.starts_with(&base) && !resolved.starts_with(&app.dir),
-                "Choose a folder inside the agent browse root and outside agent state"
-            );
+            let resolved = validate_attach_path(&base, &app.dir, Path::new(&path))?;
             workspaces::attach(&app.dir, &mut db, &resolved, None, label.as_deref(), false)?;
         }
         #[cfg(feature = "remote-worker")]
@@ -983,6 +1010,40 @@ mod tests {
         assert_eq!(left, 0);
         db.execute("DELETE FROM clients WHERE id=?", [&client])?;
         assert!(!verified_owner.allowed(&db));
+        Ok(())
+    }
+
+    #[cfg(feature = "remote-worker")]
+    #[test]
+    fn attach_path_rejects_hidden_directories_state_and_symlink_escapes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().join("home");
+        let state = base.join(".symbiote");
+        let ssh = base.join(".ssh");
+        let cfg = base.join(".config").join("nested");
+        let project = base.join("projects").join("app");
+        let outside = temp.path().join("outside");
+        for dir in [&base, &state, &ssh, &cfg, &project, &outside] {
+            fs::create_dir_all(dir)?;
+        }
+        assert_eq!(
+            validate_attach_path(&base, &state, &project)?,
+            project.canonicalize()?
+        );
+        assert!(validate_attach_path(&base, &state, &ssh).is_err());
+        assert!(validate_attach_path(&base, &state, &cfg).is_err());
+        assert!(validate_attach_path(&base, &state, &state).is_err());
+        assert!(validate_attach_path(&base, &state, &base).is_err());
+        assert!(validate_attach_path(&base, &state, &outside).is_err());
+        #[cfg(unix)]
+        {
+            let link_hidden = base.join("innocent-hidden");
+            std::os::unix::fs::symlink(&ssh, &link_hidden)?;
+            assert!(validate_attach_path(&base, &state, &link_hidden).is_err());
+            let link_outside = base.join("innocent-outside");
+            std::os::unix::fs::symlink(&outside, &link_outside)?;
+            assert!(validate_attach_path(&base, &state, &link_outside).is_err());
+        }
         Ok(())
     }
 }

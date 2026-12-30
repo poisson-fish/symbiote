@@ -96,7 +96,11 @@ pub(super) fn submit(
     let db = open(&app.dir)?;
     let scope = Scope::load(&db, &client, id, true)?;
     let rights = client.rights(&db, &scope.worker)?;
-    let is_fleet = scope.profile.starts_with("fleet-");
+    let is_fleet = scope.profile.starts_with("fleet-")
+        && scope
+            .provider_binding
+            .as_deref()
+            .is_some_and(|b| b.starts_with("fleet-"));
     let fleet_owner = is_fleet && super::fleet::is_owner(&db, &client);
     if !fleet_owner && !rights.contains(&format!("model-{}", scope.profile)) {
         if scope.provider_binding.is_some() {

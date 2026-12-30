@@ -67,12 +67,16 @@ CREATE TABLE IF NOT EXISTS turns (
     run TEXT PRIMARY KEY REFERENCES runs(id), actor TEXT NOT NULL, client TEXT NOT NULL,
     profile TEXT NOT NULL, day INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS fleet_turns (
+    id TEXT PRIMARY KEY, peer TEXT NOT NULL, profile TEXT NOT NULL, day INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS calls (
     call TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES turns(run), worker TEXT NOT NULL, root TEXT NOT NULL,
     status TEXT NOT NULL, time_ms INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS turn_quota ON turns(actor,profile,day);
+CREATE INDEX IF NOT EXISTS fleet_turn_quota ON fleet_turns(profile,day);
 CREATE INDEX IF NOT EXISTS pending_calls ON calls(worker,root,status);
 CREATE INDEX IF NOT EXISTS session_runs ON runs(session);
 CREATE INDEX IF NOT EXISTS scoped_sessions ON scopes(segment,owner);
