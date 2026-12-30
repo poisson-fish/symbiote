@@ -4,7 +4,7 @@ Chat runs in Nexus, on the gateway’s local chat origin or at its configured Ta
 
 ## Chat in Nexus
 
-With a [matching gateway and Nexus build](gateway.md#chat-in-nexus), sign in and select a gateway under **Machines**. Pair the browser once from gateway setup. Click an online worker to start a new session there or reopen a session from the sidebar. Nexus streams the same session events and uses the same gateway permissions as local chat. The gateway can run headless after setup.
+With a [matching gateway and Nexus build](gateway.md#chat-in-nexus), sign in and select a gateway under **Machines**. Link your Nexus account during gateway setup to use verified sign-in on any browser. Strict pairing is available for individual browsers. Click an online worker to start a new session there or reopen a session from the sidebar. Nexus streams the same session events and uses the same gateway permissions as local chat. The gateway can run headless after setup.
 
 ## Try the interface
 

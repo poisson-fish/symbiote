@@ -42,9 +42,12 @@ pub(super) fn info(dir: &Path) -> Result<Value> {
             "actor":r.get::<_,String>(0)?,"segment":r.get::<_,String>(1)?,"worker":r.get::<_,String>(2)?}));
         }
     }
+    let access = db.prepare("SELECT a.name,n.principal FROM nexus_access n JOIN accounts a ON n.uid=a.uid WHERE n.origin=?")?
+        .query_map([relay::nexus_origin()?], |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?
+        .collect::<rusqlite::Result<std::collections::HashMap<_,_>>>()?;
     let pending = names("SELECT name FROM accounts WHERE owner AND passkey IS NULL")?;
     Ok(
-        json!({"network":cfg["network"],"origin":cfg["origin"],"profiles":cfg["profiles"],"accounts":accounts,"workers":workers,"pending":pending,"commands":commands}),
+        json!({"access":access,"network":cfg["network"],"origin":cfg["origin"],"profiles":cfg["profiles"],"accounts":accounts,"workers":workers,"pending":pending,"commands":commands}),
     )
 }
 
@@ -312,6 +315,13 @@ pub(super) fn command(dir: &Path, op: &str, input: &Value) -> Result<Value> {
             ensure!(state::init(dir)?.execute("UPDATE accounts SET invite=?,expiry=? WHERE name=? AND owner AND passkey IS NULL",params![digest(&invite),now() as i64+600_000,actor])?==1,"Owner already registered");
             Ok(json!({"invite":invite,"owner":actor}))
         }
+        "access" => super::super::hosted::access(
+            dir,
+            field(input, "actor")?,
+            input["principal"]
+                .as_str()
+                .context("Expected chat access ID")?,
+        ),
         "browser" => super::super::hosted::invite(dir, field(input, "actor")?),
         "profile" => add_profile(dir, input),
         "approve" | "preview" => approve(dir, input, op == "preview"),

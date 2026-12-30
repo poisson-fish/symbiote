@@ -1,6 +1,6 @@
 //! The relay opens one HTTP/2 request per device on the outbound agent
-//! connection. Only the link fingerprint crosses in headers. DATA in each
-//! direction is a byte stream carrying a fresh customer mTLS session.
+//! connection. Managed browser streams can also identify the authenticated
+//! account. DATA carries a fresh inner TLS session.
 use super::*;
 use bytes::Bytes;
 use h2::{RecvStream, SendStream};
@@ -94,9 +94,20 @@ impl Stream {
     }
 
     pub async fn open(sender: Sender, pin: &str) -> Result<Self> {
-        let request = Request::post("https://device.symbiote.invalid/link")
-            .header(PIN, pin)
-            .body(())?;
+        Self::open_as(sender, pin, None).await
+    }
+
+    pub(super) async fn open_as(
+        sender: Sender,
+        pin: &str,
+        principal: Option<&str>,
+    ) -> Result<Self> {
+        let mut request = Request::post("https://device.symbiote.invalid/link").header(PIN, pin);
+        if let Some(value) = principal {
+            ensure!(pin == BROWSER, "unexpected browser principal");
+            request = request.header("symbiote-account", value);
+        }
+        let request = request.body(())?;
         let (reply, send) = sender.ready().await?.send_request(request, false)?;
         let reply = reply.await?;
         ensure!(reply.status() == 200, "assignment refused");

@@ -178,9 +178,10 @@ async function refresh() {
   if (client && info.origin) text("sub","Paired · " + modes[mode] + " · " + info.origin)
   if (gateway && info.origin) {
     show("browserChat",managed)
+    info.access = Object.assign(Object.create(null),info.access)
     options(field("browserAccess","actor"),info.accounts)
     show("startChat",managed)
-    text("startActor",field("browserAccess","actor").value)
+    if (managed) updateAccess()
     const chat = managed || mode === "lan"
     text("address",mode === "tailscale" ? info.origin : modes[mode])
     text("accounts",info.accounts.length + " account(s) · " + info.workers.length + " worker(s)")
@@ -231,17 +232,86 @@ async function refresh() {
   }
 }
 
-let offer
-field("browserAccess","actor").onchange = () => {
-  text("startActor",field("browserAccess","actor").value)
-  field("start","chat").checked = false
+let offer, registration, pendingAccess
+const gatewayUser = () => field("browserAccess","actor").value
+function updateAccess() {
+  const actor = gatewayUser()
+  const saved = Object.hasOwn(info.access,actor) ? info.access[actor] : undefined
+  const pending = pendingAccess?.actor === actor && !saved
+  text("startActor",actor)
+  show("linkOnStart",pending)
+  show("startChat",!saved && (!pending || !field("start","link").checked))
+  show("unlinkAccess",!!saved)
+  show("manageAccess",!saved && !pending)
+  text("accessStatus",saved ? "Linked to Nexus account " + saved.split("/")[2] :
+    pending ? "Ready to link " + pendingAccess.email + " when you start." : "No Nexus account linked yet.")
+  if (pending) text("linkDescription","Allow " + pendingAccess.email + " to chat as " + actor +
+    " on any browser after verified Nexus sign-in. Clear this to require strict browser pairing.")
 }
+field("start","link").onchange = () => {
+  field("start","chat").checked = !field("start","link").checked
+  updateAccess()
+}
+field("browserAccess","actor").onchange = () => {
+  field("start","chat").checked = false
+  field("browserAccess","principal").value = ""
+  updateAccess()
+}
+on("linkAccess",async ()=>{
+  const principal=field("browserAccess","principal").value.trim()
+  if(!principal)throw Error("Enter the chat access ID shown in Nexus.")
+  const actor=gatewayUser()
+  if(!confirm("Give Nexus account " + principal.split("/")[2] + " chat access as " + actor + "?"))return
+  await call("access",{actor,principal})
+  field("browserAccess","principal").value = ""
+  field("start","chat").checked = false
+  await refresh()
+  message("Account linked. Sign in with a passkey, a linked provider or two-factor authentication to open chat.")
+})
+on("unlinkAccess",async ()=>{
+  const actor=gatewayUser()
+  if(!confirm("Disconnect account-based chat for " + actor + "? Existing strictly paired browsers keep their keys."))return
+  await call("access",{actor,principal:""})
+  pendingAccess=undefined
+  await refresh()
+  message("Nexus account unlinked. This user now needs a paired browser.")
+})
+// No setup token or private invitation goes to the registration tab. Only
+// accept a reply for this exact enrollment, from the Nexus window we opened.
+el("register").onclick = event => {
+  if (session.role!=="gateway" || info.network!=="nexus")return
+  event.preventDefault()
+  registration=window.open(el("register").href,"_blank")
+  if(!registration)message("Allow pop-ups or copy the public link and link your account manually.","error")
+}
+window.addEventListener("message", event=>{
+  if(!registration || event.source!==registration || event.origin!==info.link.nexus || !token)return
+  if(event.data==="symbiote-enrolling"){
+    registration.postMessage({type:"symbiote-gateway",pin:info.link.pin},info.link.nexus)
+    return
+  }
+  const data=event.data
+  if(data?.type!=="symbiote-registered" || data.pin!==info.link.pin ||
+      typeof data.email!=="string" || typeof data.principal!=="string" ||
+      !/^[a-f0-9-]{36}\/[a-f0-9-]{36}\/[a-f0-9-]{36}$/.test(data.principal))return
+  registration=undefined
+  const actor=info.accounts[0]
+  if(info.access?.[actor])return
+  pendingAccess={actor,principal:data.principal,email:data.email}
+  field("browserAccess","actor").value=actor
+  field("start","chat").checked=false
+  field("start","link").checked=true
+  updateAccess()
+  message("Registered. Check the Nexus account before starting the gateway.")
+})
 on("browserAccess",async ({actor})=>{
   const result=await call("browser",{actor})
   copy("browserCode","browser code",result.code)
   show("otherBrowser")
   el("otherBrowser").open = true
+  if(pendingAccess?.actor===actor)field("start","link").checked=false
   field("start","chat").checked = false
+  updateAccess()
   message("Start the gateway and enter this private code in Nexus on the other device.")
 })
 on("initialize",async data => {
@@ -249,7 +319,7 @@ on("initialize",async data => {
   const result = await call("initialize",data)
   await refresh()
   ownerInvite(result)
-  field("start","chat").checked = info.network === "nexus"
+  field("start","chat").checked = false
   el("pairWorker").open = true
 })
 on("refresh",async () => ownerInvite(await call("invite",{owner:info.pending[0]})))
@@ -386,6 +456,8 @@ for (const id of ["approve","accept","chatPair"]) {
 }
 
 on("start",async data => {
+  const link=data.link && pendingAccess && pendingAccess.actor===gatewayUser() && !info.access?.[gatewayUser()]
+    ? {actor:pendingAccess.actor,principal:pendingAccess.principal} : undefined
   if (data.chat && session.role === "gateway" && info.network === "nexus") {
     const actor = field("browserAccess","actor").value
     const result = await call("browser",{actor})
@@ -394,7 +466,8 @@ on("start",async data => {
     show("otherBrowser")
     el("otherBrowser").open = false
   }
-  await call("start",{relay:!!data.relay})
+  await call("start",{relay:!!data.relay,link})
+  if(link)info.access[link.actor]=link.principal
   token = ""
   for (const id of ["start","gateway","worker","nexus","client"]) show(id,false)
   text("title","Starting " + session.role)
@@ -407,7 +480,9 @@ on("start",async data => {
     link.textContent = "Open chat ↗"
     if (session.role === "gateway" && info.network === "nexus") {
       const hosted = document.createElement("a")
-      hosted.href = info.link.nexus
+      const linked=info.access?.[gatewayUser()]
+      hosted.href = info.link.nexus + (linked ? "/#chat=" + linked.split("/").slice(0,2).join("/") : "")
+      text("browserHint",linked ? "Sign in to Nexus to chat as " + gatewayUser() + "." : "This gateway requires a paired browser for this account.")
       hosted.target = "_blank"
       hosted.rel = "noreferrer"
       hosted.textContent = "Open Nexus chat ↗"

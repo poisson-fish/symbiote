@@ -52,10 +52,20 @@
 </div>
 <details id="browserChat" hidden open>
 <summary>Browser chat</summary>
-<p>Use Nexus on this computer or pair another browser for 30 days. Only pair browsers you trust.</p>
+<p id="browserHint">Register in Nexus from this page to link your account. A verified sign-in will open chat on your devices with this gateway account’s permissions.</p>
 <form id="browserAccess">
 <label>Gateway account<select name="actor" required></select></label>
+<p id="accessStatus"></p>
+<details id="manageAccess"><summary>Link an existing Nexus account</summary>
+<label>Chat access ID<input name="principal" spellcheck="false" autocomplete="off" maxlength="110"></label>
+<small>Copy this ID from the intended user’s Nexus chat page for this gateway. Check their identity before granting access.</small>
+<button type="button" id="linkAccess">Link account</button>
+</details>
+<button type="button" id="unlinkAccess" hidden>Unlink account and require strict pairing</button>
+<details id="strictPairing"><summary>Strict browser pairing</summary>
+<p>For access on just one browser, create a private code. Browser keys expire after 30 days. Unlink the account first to require a key on every browser.</p>
 <button class="primary">Create browser code</button>
+</details>
 </form>
 <details hidden id="otherBrowser"><summary>Pair another browser</summary>
 <p>Send this private code only to the selected account holder. It works once and expires in 10 minutes.</p>
@@ -212,7 +222,8 @@
 </details>
 <form hidden id="start">
 <label class="check" hidden id="useRelay"><input name="relay" type="checkbox">Connect through the configured relay</label>
-<label class="check" hidden id="startChat"><input name="chat" type="checkbox">Prepare this browser for Nexus chat as <strong id="startActor"></strong></label>
+<label class="check" hidden id="linkOnStart"><input type="checkbox" name="link"><span id="linkDescription"></span></label>
+<label class="check" hidden id="startChat"><input name="chat" type="checkbox">Use strict pairing on this browser as <strong id="startActor"></strong></label>
 <p>Starting closes setup. Keep the terminal running. For later changes, rerun the setup command.</p>
 <button class="primary">Start</button>
 </form>

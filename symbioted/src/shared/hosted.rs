@@ -8,7 +8,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use ring::{hmac, signature};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 use tokio::{
@@ -43,6 +43,77 @@ pub(super) fn invite(dir: &Path, actor: &str) -> Result<Value> {
     Ok(json!({"code":format!("sym1-web-{pin}.{secret}")}))
 }
 
+// Account mode is granted only from trusted local setup. Re-enrolling a
+// gateway, changing service origins or recovering an account breaks the link.
+pub(super) fn access(dir: &Path, actor: &str, principal: &str) -> Result<Value> {
+    let cfg: state::Config = serde_json::from_slice(&read(&dir.join("gateway.json"))?)?;
+    ensure!(cfg.network == Network::Nexus, "Select Nexus relay first");
+    let mut db = state::init(dir)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    set_access(&tx, &relay::nexus_origin()?, actor, principal)?;
+    tx.commit()?;
+    Ok(json!({}))
+}
+
+fn account_secret(db: &Connection, id: &str) -> Result<String> {
+    db.execute(
+        "INSERT OR IGNORE INTO settings VALUES ('account-key',?)",
+        [state::token()],
+    )?;
+    let key: String = db.query_row(
+        "SELECT value FROM settings WHERE name='account-key'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(digest(hmac::sign(
+        &hmac::Key::new(hmac::HMAC_SHA256, key.as_bytes()),
+        id.as_bytes(),
+    )))
+}
+
+fn set_access(db: &Connection, origin: &str, actor: &str, principal: &str) -> Result<()> {
+    let uid: String = db.query_row("SELECT uid FROM accounts WHERE name=?", [actor], |r| {
+        r.get(0)
+    })?;
+    db.execute(
+        "DELETE FROM clients WHERE id IN (SELECT client FROM nexus_access WHERE uid=?)",
+        [&uid],
+    )?;
+    if !principal.is_empty() {
+        ensure!(
+            principal.split('/').count() == 3
+                && principal
+                    .split('/')
+                    .all(|s| Uuid::parse_str(s).is_ok_and(|id| id.to_string() == s)),
+            "Use the chat access ID from Nexus"
+        );
+        let id = Uuid::new_v4().to_string();
+        let hash = digest(account_secret(db, &id)?);
+        db.execute(
+            "INSERT INTO clients VALUES(?,?,?,'nexus-account',NULL,?)",
+            params![id, hash, actor, i64::MAX],
+        )?;
+        db.execute(
+            "INSERT INTO nexus_access VALUES(?,?,?,?)",
+            params![origin, principal, uid, id],
+        )
+        .context("This Nexus account is already linked to another gateway user")?;
+    }
+    Ok(())
+}
+
+fn mapped(db: &Connection, origin: &str, principal: &str) -> Result<Option<(String, String)>> {
+    Ok(db
+        .query_row(
+            "SELECT c.id,c.actor FROM nexus_access n JOIN accounts a ON n.uid=a.uid
+        JOIN clients c ON n.client=c.id AND c.actor=a.name
+        WHERE n.origin=? AND n.principal=? AND c.label='nexus-account' AND c.expires>?",
+            params![origin, principal, now() as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Proof {
@@ -54,16 +125,30 @@ struct Proof {
 struct Login {
     cookie: String,
     csrf: String,
+    account: bool,
     actor: String,
     id: String,
 }
 
-fn login(db: &mut Connection, challenge: &[u8], proof: Proof) -> Result<Login> {
+fn login(
+    db: &mut Connection,
+    challenge: &[u8],
+    proof: Proof,
+    principal: Option<&str>,
+) -> Result<Login> {
     let public = STANDARD.decode(proof.public)?;
     signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, &public)
         .verify(challenge, &STANDARD.decode(proof.signature)?)
         .map_err(|_| anyhow::anyhow!("invalid proof"))?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if proof.code.is_none()
+        && let Some((scope, "verified")) = principal.and_then(|p| p.rsplit_once('/'))
+        && let Some((id, actor)) = mapped(&tx, &relay::nexus_origin()?, scope)?
+    {
+        let secret = account_secret(&tx, &id)?;
+        tx.commit()?;
+        return Ok(Login::new(id, actor, secret, true));
+    }
     // Make a stable, gateway-only credential for the existing revocable client
     // checks. Neither the public key nor a value supplied by Nexus is a cookie.
     tx.execute(
@@ -95,12 +180,18 @@ fn login(db: &mut Connection, challenge: &[u8], proof: Proof) -> Result<Login> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     tx.commit()?;
-    Ok(Login {
-        id,
-        actor,
-        cookie: format!("__Host-sym={secret}"),
-        csrf: digest(format!("symbiote-csrf:{secret}")),
-    })
+    Ok(Login::new(id, actor, secret, false))
+}
+impl Login {
+    fn new(id: String, actor: String, secret: String, account: bool) -> Self {
+        Login {
+            account,
+            id,
+            actor,
+            cookie: format!("__Host-sym={secret}"),
+            csrf: digest(format!("symbiote-csrf:{secret}")),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -193,7 +284,12 @@ async fn respond(router: Router, req: Request<Body>, id: u32, tx: Frames) -> Res
     Ok(())
 }
 
-pub(super) async fn serve(io: DuplexStream, app: Arc<api::App>, router: Router) -> Result<()> {
+pub(super) async fn serve(
+    io: DuplexStream,
+    app: Arc<api::App>,
+    router: Router,
+    principal: Option<String>,
+) -> Result<()> {
     let link = app.dir.join("link");
     let mut cfg = ServerConfig::builder_with_provider(crypto())
         .with_protocol_versions(&[&TLS13])?
@@ -216,10 +312,27 @@ pub(super) async fn serve(io: DuplexStream, app: Arc<api::App>, router: Router) 
         .await?
         .context("closed")??;
     let mut db = state::open(&app.dir)?;
-    let user = match login(&mut db, &challenge, serde_json::from_str(&proof)?) {
+    let user = match login(
+        &mut db,
+        &challenge,
+        serde_json::from_str(&proof)?,
+        principal.as_deref(),
+    ) {
         Ok(user) => user,
         Err(_) => {
-            out.write_all(b"{\"denied\":true}\n").await?;
+            let verify = if let Some((scope, "password")) =
+                principal.as_deref().and_then(|p| p.rsplit_once('/'))
+            {
+                mapped(&db, &relay::nexus_origin()?, scope)?.is_some()
+            } else {
+                false
+            };
+            out.write_all(if verify {
+                b"{\"denied\":true,\"verify\":true}\n"
+            } else {
+                b"{\"denied\":true}\n"
+            })
+            .await?;
             out.flush().await?;
             // Let the peer consume the refusal before releasing its mux stream.
             let _ = timeout(Duration::from_secs(1), input.next()).await;
@@ -228,7 +341,7 @@ pub(super) async fn serve(io: DuplexStream, app: Arc<api::App>, router: Router) 
     };
     let (tx, mut rx) = mpsc::channel::<Value>(8);
     let segments = accounts::segments(&db, &user.actor)?;
-    tx.send(json!({"actor":user.actor,"segments":segments}))
+    tx.send(json!({"actor":user.actor,"segments":segments,"account":user.account}))
         .await?;
     let writer = async {
         while let Some(v) = rx.recv().await {
@@ -291,6 +404,64 @@ pub(super) async fn serve(io: DuplexStream, app: Arc<api::App>, router: Router) 
 mod tests {
     use super::*;
 
+    #[test]
+    fn linked_user_requires_the_exact_verified_principal_and_live_local_grant() -> Result<()> {
+        use ring::signature::KeyPair;
+        let root = tempfile::tempdir()?;
+        let dir = &root.path().canonicalize()?;
+        state::administer(dir, "bootstrap", &["alex"])?;
+        let mut db = state::init(dir)?;
+        let origin = relay::nexus_origin()?;
+        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()].map(|n| n.to_string());
+        let scope = ids.join("/");
+        set_access(&db, &origin, "alex", &scope)?;
+        assert!(mapped(&db, "https://other.invalid", &scope)?.is_none());
+        let rng = ring::rand::SystemRandom::new();
+        let alg = &signature::ECDSA_P256_SHA256_FIXED_SIGNING;
+        let der = signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+        let key = signature::EcdsaKeyPair::from_pkcs8(alg, der.as_ref(), &rng).unwrap();
+        let challenge = b"test session";
+        let proof = || Proof {
+            public: STANDARD.encode(key.public_key().as_ref()),
+            signature: STANDARD.encode(key.sign(&rng, challenge).unwrap().as_ref()),
+            code: None,
+        };
+        assert!(login(&mut db, challenge, proof(), None).is_err());
+        assert!(
+            login(
+                &mut db,
+                challenge,
+                proof(),
+                Some(&format!("{scope}/password"))
+            )
+            .is_err()
+        );
+        for index in 0..3 {
+            let mut wrong = ids.clone();
+            wrong[index] = Uuid::new_v4().to_string();
+            assert!(
+                login(
+                    &mut db,
+                    challenge,
+                    proof(),
+                    Some(&format!("{}/verified", wrong.join("/")))
+                )
+                .is_err()
+            );
+        }
+        let principal = format!("{scope}/verified");
+        let user = login(&mut db, challenge, proof(), Some(&principal))?;
+        assert!(user.account);
+        assert_eq!(user.actor, "alex");
+        assert!(accounts::segments(&db, "alex")?.is_empty());
+        set_access(&db, &origin, "alex", "")?;
+        assert!(login(&mut db, challenge, proof(), Some(&principal)).is_err());
+        set_access(&db, &origin, "alex", &scope)?;
+        state::administer(dir, "recover", &["alex"])?;
+        assert!(login(&mut db, challenge, proof(), Some(&principal)).is_err());
+        Ok(())
+    }
+
     fn call(path: &str, body: Option<&str>) -> Call {
         Call {
             id: 1,
@@ -305,6 +476,7 @@ mod tests {
     #[test]
     fn browser_requests_are_limited_to_chat_operations() {
         let user = Login {
+            account: false,
             id: "test".to_owned(),
             actor: "ari".to_owned(),
             cookie: "__Host-sym=example".to_owned(),

@@ -35,6 +35,9 @@ pub(super) fn init(dir: &Path) -> Result<Connection> {
     let mut db = open(dir)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     tx.execute_batch(include_str!("../schema.sql"))?;
+    if !tx.table_exists(None, "nexus_access")? {
+        tx.execute_batch("DROP VIEW IF EXISTS registered_accounts")?;
+    }
     tx.execute_batch(include_str!("shared.sql"))?;
     if !tx.column_exists(None, "scopes", "provider_binding")? {
         // The original destination digest and prompt scope remain valid.

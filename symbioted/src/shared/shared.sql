@@ -99,10 +99,19 @@ CREATE TABLE IF NOT EXISTS browser_invites (
     uid TEXT PRIMARY KEY, digest TEXT UNIQUE NOT NULL, expires INTEGER NOT NULL
 );
 
+-- A local grant binds one verified Nexus identity to one local user.
+-- Revoking its client also disconnects every active stream for that grant.
+CREATE TABLE IF NOT EXISTS nexus_access (
+    origin TEXT NOT NULL, principal TEXT NOT NULL,
+    uid TEXT UNIQUE NOT NULL REFERENCES accounts(uid) ON DELETE CASCADE,
+    client TEXT UNIQUE NOT NULL REFERENCES clients(id) ON DELETE CASCADE,
+    PRIMARY KEY(origin,principal)
+);
+
 -- Locally approved, proof-of-possession browser keys are independent of
 -- localhost passkeys. An invitation by itself never registers an account.
 CREATE VIEW IF NOT EXISTS registered_accounts AS
 SELECT name,uid FROM accounts a WHERE passkey IS NOT NULL OR EXISTS (
     SELECT 1 FROM clients c WHERE c.actor=a.name AND c.segment IS NULL
-      AND c.label='nexus-browser' AND c.expires>unixepoch('subsec')*1000
+      AND c.label IN ('nexus-browser','nexus-account') AND c.expires>unixepoch('subsec')*1000
 );

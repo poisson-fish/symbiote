@@ -236,6 +236,12 @@ impl Session<'_> {
                 };
                 relay::Link::load(link.to_str().context("invalid link directory")?, hosting)?;
             }
+            #[cfg(feature = "gateway")]
+            if matches!(self.role, Role::Gateway)
+                && let Some(link) = input.get("link")
+            {
+                gateway::command(self.dir, "access", link)?;
+            }
             self.start = Some(relayed);
             return Ok(json!({}));
         }

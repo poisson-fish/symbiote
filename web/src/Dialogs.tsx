@@ -387,7 +387,7 @@ export function Dialog(props: {
                 fallback={
                   <p class="hint">
                     {props.hosted
-                      ? "This browser is paired with your gateway. Open Settings to manage your Nexus account."
+                      ? "You’re connected to your gateway. Open Settings to manage your Nexus account."
                       : "This demo runs locally with sample replies. Reload to reset it."}
                   </p>
                 }
