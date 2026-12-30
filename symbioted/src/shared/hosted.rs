@@ -125,6 +125,7 @@ struct Proof {
     public: String,
     signature: String,
     code: Option<String>,
+    claim: Option<String>,
 }
 
 impl Proof {
@@ -154,7 +155,9 @@ fn login(
     let public = proof.verify(challenge)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if proof.code.is_none()
-        && let Some((scope, "verified")) = principal.and_then(|p| p.rsplit_once('/'))
+        && let Some((scope, kind)) = principal.and_then(|p| p.rsplit_once('/'))
+        && matches!(kind, "verified" | "password")
+        && (kind == "verified" || !management::require_verified(&tx)?)
         && let Some((id, actor)) = mapped(&tx, &relay::nexus_origin()?, scope)?
     {
         let secret = account_secret(&tx, &id)?;
@@ -215,7 +218,6 @@ struct Call {
     body: Option<String>,
     revision: Option<String>,
     destination: Option<String>,
-    management: Option<management::Proof>,
 }
 
 impl Call {
@@ -330,30 +332,25 @@ pub(super) async fn serve(
         .context("closed")??;
     let proof: Proof = serde_json::from_str(&proof)?;
     let mut db = state::open(&app.dir)?;
-    let scope = principal
+    let parsed_principal = principal
         .as_deref()
-        .and_then(|s| s.strip_suffix("/verified"));
-    if app.manager.desktop && management::pending(&db)? {
+        .and_then(|p| p.rsplit_once('/'))
+        .filter(|(_, kind)| matches!(*kind, "verified" | "password"));
+    if app.manager.managed && management::pending(&db)? {
         ensure!(proof.code.is_none(), "No pairing codes during activation");
         proof.verify(&challenge)?;
-        let Some((scope, fresh)) = scope.zip(owner_until).filter(|(_, t)| *t >= now()) else {
+        let Some(((scope, _), _)) = parsed_principal.zip(owner_until) else {
             out.write_all(b"{\"denied\":true,\"verify\":true}\n")
                 .await?;
             out.flush().await?;
             let _ = timeout(Duration::from_secs(1), input.next()).await;
             return Ok(());
         };
-        out.write_all(b"{\"activate\":true}\n").await?;
-        out.flush().await?;
-        let consent = timeout(Duration::from_secs(60), input.next())
-            .await?
-            .context("closed")??;
-        let key = serde_json::from_str::<management::Proof>(&consent)?.verify(&challenge)?;
-        let result = tokio::select! {
-            _=input.next()=>return Ok(()),
-            result=management::activate(&app,scope,&key,fresh)=>result
-        };
-        if result.is_err() {
+        let activated = proof
+            .claim
+            .as_deref()
+            .is_some_and(|secret| management::activate(&app, scope, secret).is_ok());
+        if !activated {
             out.write_all(b"{\"denied\":true,\"cancelled\":true}\n")
                 .await?;
             out.flush().await?;
@@ -364,12 +361,9 @@ pub(super) async fn serve(
     let user = match login(&mut db, &challenge, proof, principal.as_deref()) {
         Ok(user) => user,
         Err(_) => {
-            let verify = if app.manager.desktop && management::unclaimed(&db)? {
-                true
-            } else if let Some((scope, "password")) =
-                principal.as_deref().and_then(|p| p.rsplit_once('/'))
-            {
-                mapped(&db, &relay::nexus_origin()?, scope)?.is_some()
+            let verify = if let Some((scope, "password")) = parsed_principal {
+                management::require_verified(&db)?
+                    && mapped(&db, &relay::nexus_origin()?, scope)?.is_some()
             } else {
                 false
             };
@@ -386,12 +380,12 @@ pub(super) async fn serve(
         }
     };
     let (tx, mut rx) = mpsc::channel::<Value>(8);
-    let owner = scope
+    let owner = parsed_principal
         .zip(owner_until)
-        .filter(|_| user.account && app.manager.desktop)
-        .map(|(scope, fresh)| management::Owner {
+        .filter(|_| user.account && app.manager.managed)
+        .map(|((scope, kind), _)| management::Owner {
             scope: scope.to_string(),
-            fresh,
+            verified: kind == "verified",
             client: user.id.clone(),
             actor: user.actor.clone(),
         });
@@ -399,8 +393,17 @@ pub(super) async fn serve(
     let mut changes = app.manager.changes.subscribe();
     let mut segments = accounts::segments(&db, &user.actor)?;
     let mut events = false;
-    tx.send(json!({"actor":user.actor,"segments":segments,"account":user.account,"updates_v1":true,"management_v1":owner.is_some(),"desktop":app.manager.desktop}))
-        .await?;
+    tx.send(json!({
+        "actor": user.actor,
+        "segments": segments,
+        "account": user.account,
+        "updates_v1": true,
+        "management_v1": owner.is_some(),
+        "desktop": app.manager.managed,
+        "managed": app.manager.managed,
+        "native_picker": app.manager.native_picker
+    }))
+    .await?;
     let writer = async {
         while let Some(v) = rx.recv().await {
             let mut bytes = serde_json::to_vec(&v)?;
@@ -429,7 +432,7 @@ pub(super) async fn serve(
                     }
                 }
             }
-            Ok(())=inventory.changed(),if events && app.manager.desktop=>{
+            Ok(())=inventory.changed(),if events && app.manager.managed=>{
                 segments=accounts::segments(&db,&user.actor)?;
                 tx.try_send(json!({"updated":true,"segments":segments}))?;
             }
@@ -477,10 +480,10 @@ pub(super) async fn serve(
                         tokio::select!{
                             biased;
                             _=cancel.cancelled()=>(),
-                            result=management::execute(&app,&owner,&challenge,cmd)=>{
+                            result=management::execute(&app,&owner,cmd)=>{
                                 let response=match result{
                                     Ok(value)=>json!({"id":id,"status":200,"result":value,"end":true}),
-                                    Err(_)=>json!({"id":id,"status":403,"end":true})
+                                    Err(err)=>json!({"id":id,"status":403,"error":err.to_string(),"end":true})
                                 };
                                 tx.send(response).await?;
                             }
@@ -491,11 +494,9 @@ pub(super) async fn serve(
                 }
                 let call:Call=serde_json::from_value(msg)?;
                 debug_assert_eq!(id,call.id);
-                let access = owner.as_ref().zip(call.management.as_ref())
-                    .and_then(|(owner,proof)| proof.verify(&challenge).ok().map(|key| (owner.clone(),key)));
                 let mut req=call.request(&user,&app.cfg.origin)?;
-                if let Some(access) = access {
-                    req.extensions_mut().insert(access);
+                if let Some(owner) = owner.clone() {
+                    req.extensions_mut().insert(owner);
                 }
                 let cancel=tokio_util::sync::CancellationToken::new();
                 pending.insert(id,cancel.clone());
@@ -537,8 +538,21 @@ mod tests {
             public: STANDARD.encode(key.public_key().as_ref()),
             signature: STANDARD.encode(key.sign(&rng, challenge).unwrap().as_ref()),
             code: None,
+            claim: None,
         };
         assert!(login(&mut db, challenge, proof(), None).is_err());
+        // Password sign-in works by default unless per-agent verification is enabled.
+        let pw_user = login(
+            &mut db,
+            challenge,
+            proof(),
+            Some(&format!("{scope}/password")),
+        )?;
+        assert!(pw_user.account);
+        db.execute(
+            "INSERT OR REPLACE INTO settings VALUES('require-verified','on')",
+            [],
+        )?;
         assert!(
             login(
                 &mut db,
@@ -582,7 +596,6 @@ mod tests {
             body: body.map(|s| STANDARD.encode(s)),
             revision: None,
             destination: None,
-            management: None,
         }
     }
 

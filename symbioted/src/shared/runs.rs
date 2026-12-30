@@ -38,6 +38,7 @@ pub(super) struct Live {
     rights: Rights,
     peer: Peer,
     remote: Option<Arc<super::provider::Remote>>,
+    fleet_owner: bool,
     browser_version: Option<String>,
     web: super::egress::Web,
     dir: PathBuf,
@@ -50,8 +51,16 @@ impl Tools for Live {
         self.prompt.layers()
     }
     fn command_tool(&self, name: &str) -> bool {
-        self.peer.tools.iter().any(|t| t == name)
-            && state::command_access(&self.rights, name, &self.scope.profile).is_some()
+        if !self.peer.tools.iter().any(|t| t == name) {
+            return false;
+        }
+        if state::command_access(&self.rights, name, &self.scope.profile).is_some() {
+            return true;
+        }
+        self.scope.profile.starts_with("fleet-")
+            && self.fleet_owner
+            && self.rights.contains("approve")
+            && self.rights.contains("output")
     }
     fn gateway_tool(&self, name: &str) -> bool {
         if name == "edit_prompt" {
@@ -87,7 +96,9 @@ pub(super) fn submit(
     let db = open(&app.dir)?;
     let scope = Scope::load(&db, &client, id, true)?;
     let rights = client.rights(&db, &scope.worker)?;
-    if !rights.contains(&format!("model-{}", scope.profile)) {
+    let is_fleet = scope.profile.starts_with("fleet-");
+    let fleet_owner = is_fleet && super::fleet::is_owner(&db, &client);
+    if !fleet_owner && !rights.contains(&format!("model-{}", scope.profile)) {
         if scope.provider_binding.is_some() {
             bail!(Problem::Revoked);
         }
@@ -109,20 +120,21 @@ pub(super) fn submit(
         && !app.cfg.profiles.contains_key(&scope.profile))
     .then(|| super::browser_profiles::version(&db, &client, &scope.profile))
     .transpose()?;
-    let (provider, remote, quota): (Arc<dyn agent::Provider>, _, _) =
-        if scope.provider_binding.is_some() {
-            let mut remote = app.hub.providers.resolve(&db, &client, &scope)?;
-            if let Some((_, bytes)) = image {
-                remote.attach(bytes)?;
-            }
-            let remote = Arc::new(remote);
-            (remote.clone(), Some(remote), None)
-        } else {
-            let (model, provider, quota) =
-                super::models::direct(app, &db, &client, &scope.profile)?;
-            ensure!(model.revision == scope.destination, "destination changed");
-            (provider.into(), None, Some(quota))
-        };
+    let (provider, remote, quota): (Arc<dyn agent::Provider>, _, _) = if is_fleet {
+        let fleet = app.fleet.resolve(&scope.profile, &scope.destination)?;
+        (Arc::new(fleet), None, None)
+    } else if scope.provider_binding.is_some() {
+        let mut remote = app.hub.providers.resolve(&db, &client, &scope)?;
+        if let Some((_, bytes)) = image {
+            remote.attach(bytes)?;
+        }
+        let remote = Arc::new(remote);
+        (remote.clone(), Some(remote), None)
+    } else {
+        let (model, provider, quota) = super::models::direct(app, &db, &client, &scope.profile)?;
+        ensure!(model.revision == scope.destination, "destination changed");
+        (provider.into(), None, Some(quota))
+    };
     let peer = app.hub.peer(&scope.worker)?;
     ensure!(peer.root == scope.root, "wrong workspace");
     let mut store = Store::shared(db, id);
@@ -177,6 +189,7 @@ pub(super) fn submit(
         rights,
         peer,
         remote,
+        fleet_owner,
         browser_version,
         web: app.cfg.web.clone(),
         dir: app.dir.clone(),
@@ -290,10 +303,13 @@ impl Live {
             }
             let rights = self.client.rights(&db, &self.scope.worker)?;
             ensure!(
-                rights.contains(&format!("model-{}", self.scope.profile))
-                    && (self.remote.as_ref().is_none_or(|r| !r.has_image())
-                        || rights.contains("image")),
+                (self.fleet_owner && super::fleet::is_owner(&db, &self.client))
+                    || rights.contains(&format!("model-{}", self.scope.profile)),
                 "model revoked"
+            );
+            ensure!(
+                self.remote.as_ref().is_none_or(|r| !r.has_image()) || rights.contains("image"),
+                "image revoked"
             );
             Ok(rights)
         };
@@ -315,12 +331,20 @@ impl Live {
                 ensure!(self.peer.tools.iter().any(|s| s == t.name()), "unavailable");
             }
             if command_kind(t.name()).is_some() {
-                let grant = state::command_access(&self.rights, t.name(), &self.scope.profile)
-                    .context("no command grant")?;
-                ensure!(
-                    state::command_access(&current, t.name(), &self.scope.profile) == Some(grant),
-                    "command grant changed"
-                );
+                if self.fleet_owner {
+                    ensure!(
+                        current.contains("approve") && current.contains("output"),
+                        "command grant changed"
+                    );
+                } else {
+                    let grant = state::command_access(&self.rights, t.name(), &self.scope.profile)
+                        .context("no command grant")?;
+                    ensure!(
+                        state::command_access(&current, t.name(), &self.scope.profile)
+                            == Some(grant),
+                        "command grant changed"
+                    );
+                }
             } else if t.effect() != Effect::Read {
                 ensure!(
                     current.contains(t.name())
@@ -504,9 +528,13 @@ impl Live {
             run: self.run.into(),
             call: call.into(),
             tool: tool.clone(),
-            approval: state::command_access(&self.rights, tool.name(), &self.scope.profile)
-                .unwrap_or_default()
-                .min(self.peer.approval),
+            approval: if self.fleet_owner {
+                self.peer.approval
+            } else {
+                state::command_access(&self.rights, tool.name(), &self.scope.profile)
+                    .unwrap_or_default()
+                    .min(self.peer.approval)
+            },
             policy: self.peer.policy.clone(),
             expires: now()
                 + deadline

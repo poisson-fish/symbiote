@@ -26,6 +26,10 @@ pub(super) struct Model {
 }
 
 impl Model {
+    pub fn context_tokens(&self) -> u64 {
+        self.profile.context_tokens
+    }
+
     // A remembered selector must still point to the same destination.
     // This opaque comparison value never substitutes for a grant.
     pub fn choice(&self, agent: &str) -> String {
@@ -206,30 +210,47 @@ pub(super) struct Catalog<'a> {
     app: &'a App,
     db: &'a Connection,
     client: &'a Client,
+    owner: bool,
     models: BTreeMap<String, Option<Model>>,
 }
 
 impl<'a> Catalog<'a> {
     pub fn new(app: &'a App, db: &'a Connection, client: &'a Client) -> Result<Self> {
-        let models = app
+        let mut models: BTreeMap<String, Option<Model>> = app
             .hub
             .providers
             .authorized(db, client)?
             .into_iter()
             .map(|m| (m.selector.clone(), Some(m)))
             .collect();
+        for model in app.fleet.authorized() {
+            models.insert(model.selector.clone(), Some(model));
+        }
         Ok(Self {
             app,
             db,
             client,
+            owner: super::fleet::is_owner(db, client),
             models,
         })
     }
 
+    pub fn fleet_selectors(&self) -> Vec<String> {
+        if !self.owner {
+            return vec![];
+        }
+        self.models
+            .keys()
+            .filter(|k| k.starts_with("fleet-"))
+            .cloned()
+            .collect()
+    }
+
     pub fn get(&mut self, rights: &Rights, selector: &str) -> Option<Model> {
+        let fleet_owner = self.owner && selector.starts_with("fleet-");
         if !rights.contains("read")
             || !rights.contains("history")
-            || !rights.contains(&format!("model-{selector}"))
+            || (!fleet_owner && !rights.contains(&format!("model-{selector}")))
         {
             return None;
         }

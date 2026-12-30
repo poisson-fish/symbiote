@@ -85,10 +85,7 @@ def package(target, worker_only, output):
                 shutil.copy("scripts/gateway-state.py", stage)
         if static:
             subprocess.run(["scripts/build-worker.sh", target], env=env, check=True)
-        else:
-            subprocess.run(build + ["-p", "symbioted", "--no-default-features", "--features", "remote-worker"],
-                           env=env, check=True)
-        shutil.copy(build_dir / ("symbioted" + suffix), stage / ("symbiote-worker" + suffix))
+            shutil.copy(build_dir / ("symbioted" + suffix), stage / ("symbiote-worker" + suffix))
         if mac:
             arch = "arm64" if target.startswith("aarch64") else "x86_64"
             subprocess.run(["swiftc", "-O", "-target", arch + "-apple-macos14.0",

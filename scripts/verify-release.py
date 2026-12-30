@@ -67,9 +67,11 @@ def verify(target, directory):
                 and manifest["worker_only"] == worker and manifest["cargo_lock"] in lock_hashes(target),
                 f"Incorrect manifest for {target}")
         files = manifest["files"]
-        expected = {"symbiote-worker.exe" if windows else "symbiote-worker"}
-        if not worker:
-            expected.update(["symbiote.exe", "symbioted.exe"] if windows else ["symbiote", "symbioted"])
+        expected = (
+            {"symbiote-worker.exe" if windows else "symbiote-worker"}
+            if worker
+            else ({"symbiote.exe", "symbioted.exe"} if windows else {"symbiote", "symbioted"})
+        )
         if "darwin" in target:
             expected.add("symbiote-attended")
         contents = expected | set(DOCUMENTS) | {"web/licenses.txt", "service.ps1" if windows else "service.py"}
@@ -97,38 +99,25 @@ if __name__ == "__main__":
     (directory / "SHA256SUMS").write_bytes(("\n".join(sums) + "\n").encode("ascii"))
     (ROOT / "target").mkdir(exist_ok=True)
     (ROOT / "target/release-notes.txt").write_text(
-        f"[Choose your download and set up a device](https://github.com/poisson-fish/symbiote/tree/{tag}#download)\n\n"
-        "Start typing while [Nexus](https://symbiote.nexus/) connects. Drafts stay in the tab "
-        "and reconnecting never resends a turn.\n\n"
-        f"[Use the gateway as a worker](https://github.com/poisson-fish/symbiote/blob/{tag}/docs/gateway.md#use-the-gateway-as-a-worker) "
-        "to share one project folder without a separate registration. Access starts read-only.\n\n"
-        f"[Manage providers](https://github.com/poisson-fish/symbiote/blob/{tag}/docs/gateway.md#configure-a-model-provider) "
-        "from the model picker or Nexus gateway settings. Upgrade the gateway, open local setup and opt in "
-        "under Model providers. Choose a streaming OpenAI-compatible endpoint or a preset. Eligible owners "
-        "can link a personal ChatGPT plan from local setup for prompt-only sessions. Gemini uses an AI Studio "
-        "API key. Live subscriptions and paid endpoints were not tested.\n\n"
-        "Choose Local only, Local network, Nexus relay or Tailscale during "
-        f"[guided setup](https://github.com/poisson-fish/symbiote/blob/{tag}/docs/gateway.md#guided-setup). "
-        "Nexus relay connects over outbound HTTPS. Register the gateway, workers and desktop chat "
-        "clients with your [Nexus team](https://symbiote.nexus/). Local and LAN modes handle "
-        "certificates automatically. Existing Tailscale setups can keep their settings.\n\n"
-        "Windows x64, Linux GNU and macOS include the gateway, chat, terminal and worker. "
+        f"[Choose your download and set up a machine](https://github.com/poisson-fish/symbiote/tree/{tag}#download)\n\n"
+        "Run `./symbioted up` (or `.\\symbioted.exe up` in Windows PowerShell) to spin up a unified Symbiote agent. "
+        "On first start it initializes private state in `~/.symbiote` and prints a one-time Nexus registration link. "
+        "Click the link to connect your machine to your [Nexus account](https://symbiote.nexus/) and manage folders, "
+        "workspace permissions, agent commands, model providers, and teammate sharing directly in Nexus.\n\n"
+        "Any connected machine can host local (Ollama, LM Studio) or HTTPS API models and enable **Share across fleet** "
+        "so every other machine in your Nexus team can invoke those models over pinned peer-to-peer mTLS without leaving "
+        "the hosting machine with your API keys or local endpoints.\n\n"
+        "Windows x64, Linux GNU, and macOS archives include the unified `symbioted` agent and `symbiote` terminal. "
         "Use the MSVC zip for Windows, or Linux GNU inside WSL 2. "
-        "The four musl archives contain static workers only.\n\n"
-        "Shared workers support optional [agent commands]"
-        f"(https://github.com/poisson-fish/symbiote/blob/{tag}/docs/gateway.md#agent-commands). "
-        "Commands start disabled. Choose a disposable Docker sandbox or the worker account’s "
-        "full PowerShell or Unix shell access. Review each script, approve a single task, "
-        "or explicitly grant unattended execution. Full host commands can access credentials "
-        "and change the account’s Symbiote settings.\n\n"
+        "The four musl archives contain static outbound workers for minimal Linux hosts.\n\n"
+        "Optional [agent commands]"
+        f"(https://github.com/poisson-fish/symbiote/blob/{tag}/docs/gateway.md#agent-commands) start disabled. "
+        "Choose a disposable Docker sandbox or the account’s full PowerShell or Unix shell access directly in Nexus, "
+        "with per-command, per-task, or explicit unattended approvals.\n\n"
         "Before extracting, save the [public key](https://symbiote.nexus/.well-known/symbiote.pub) "
         "as `symbiote.pub` alongside `SHA256SUMS` and `SHA256SUMS.minisig`. "
         "Run `minisign -V -p symbiote.pub -m SHA256SUMS`, then compare the SHA-256 "
         "of your exact archive with its entry. Stop if either check fails.\n\n"
-        "Run `./symbioted shared setup-gateway ~/.symbiote-gateway` or "
-        "`./symbiote-worker shared setup-worker ~/.symbiote-worker` on the respective machine. "
-        'In Windows PowerShell run `.\\symbioted.exe shared setup-gateway "$HOME\\.symbiote-gateway"` '
-        'or `.\\symbiote-worker.exe shared setup-worker "$HOME\\.symbiote-worker"`. '
-        "Use the one-time link printed locally. Never share this link.\n\n"
+        "Never share your one-time registration link. "
         "Experimental builds without Apple Developer ID, notarization or Windows Authenticode. "
         "Cross-builds do not establish hardware support.\n")

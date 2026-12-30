@@ -39,6 +39,8 @@ fn run_worker(path: &std::path::Path, access: Access) -> Result<()> {
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match args.as_slice() {
+        #[cfg(feature = "gateway")]
+        [cmd, rest @ ..] if cmd == "up" => symbioted::shared::up(rest),
         #[cfg(any(
             feature = "gateway",
             feature = "remote-worker",
@@ -85,7 +87,7 @@ fn main() -> Result<()> {
             )
         }
         _ => anyhow::bail!(
-            "expected worker WORKSPACE [--metadata SECTIONS], gateway WORKSPACE STATE_DIR [--metadata SECTIONS | --provider NAME --profiles FILE] or provider --profile NAME --profiles FILE with the corresponding feature enabled"
+            "expected `up [STATE_DIR] [--root DIR]`, `shared ...`, `worker WORKSPACE`, `gateway WORKSPACE STATE_DIR` or `provider --profile NAME --profiles FILE`"
         ),
     }
 }

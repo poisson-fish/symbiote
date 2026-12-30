@@ -13,6 +13,7 @@ import tempfile
 import time
 
 CLI = [sys.argv[1], "shared"]
+BIN = sys.argv[1]
 
 
 class SetupConnection(HTTPConnection):
@@ -40,9 +41,10 @@ def run(*args):
     return subprocess.check_output(CLI + list(args), text=True).strip()
 
 
-def start(stack, *args):
-    cli = [sys.argv[2], "shared"] if args[0] == "setup-worker" and len(sys.argv) > 2 else CLI
-    process = stack.enter_context(subprocess.Popen(cli + list(args), stdout=subprocess.PIPE, text=True))
+def start(stack, *args, env=None):
+    process = stack.enter_context(
+        subprocess.Popen(CLI + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    )
     stack.callback(process.terminate)
     return process
 
@@ -78,22 +80,63 @@ def setup(stack, role, path):
     return post
 
 
+def check_up(root, stack):
+    import re
+    state, files = root / "agent", root / "projects"
+    files.mkdir()
+    env = dict(os.environ, SYMBIOTE_NEXUS_ORIGIN="https://127.0.0.1:1")
+
+    def launch():
+        proc = stack.enter_context(
+            subprocess.Popen([BIN, "up", state, "--root", files], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, env=env)
+        )
+        stack.callback(proc.terminate)
+        lines = []
+        for _ in range(4):
+            line = proc.stdout.readline()
+            assert line, "symbioted up exited early"
+            lines.append(line.strip())
+            if "Waiting for Nexus registration" in line:
+                break
+        return proc, lines
+
+    proc, lines = launch()
+    assert lines[0].startswith("Symbiote agent started"), lines
+    url_line = next(line for line in lines if line.startswith("https://127.0.0.1:1/#connect=gateway."))
+    match = re.fullmatch(r"https://127\.0\.0\.1:1/#connect=gateway\.([A-Za-z0-9_-]+)\.([0-9a-f]{64})", url_line)
+    assert match, url_line
+    cert1, claim1 = match.groups()
+    cfg = json.loads((state / "gateway.json").read_text())
+    assert cfg["network"] == "nexus" and cfg["browser_providers"] is True
+    proc.terminate()
+    proc.wait(timeout=10)
+    proc2, lines2 = launch()
+    url_line2 = next(line for line in lines2 if line.startswith("https://127.0.0.1:1/#connect=gateway."))
+    match2 = re.fullmatch(r"https://127\.0\.0\.1:1/#connect=gateway\.([A-Za-z0-9_-]+)\.([0-9a-f]{64})", url_line2)
+    assert match2, url_line2
+    cert2, claim2 = match2.groups()
+    assert cert2 == cert1 and claim2 != claim1
+    proc2.terminate()
+    proc2.wait(timeout=10)
+    print("symbioted up initialization, clean registration link and claim rotation passed")
+
+
 def exercise(root, stack):
-    gateway, worker, relay, files = (root / name for name in ("gateway", "worker", "relay", "project"))
+    gateway, client, relay, files = (root / name for name in ("gateway", "client", "relay", "project"))
     files.mkdir()
     os.environ["SYMBIOTE_PICKER_ROOT"] = str(root)
     run("identity", gateway, "gateway.example.test")
     for suffix in ("pem", "key"):
         (gateway / ("identity." + suffix)).rename(gateway / ("https." + suffix))
     g = setup(stack, "gateway", gateway)
-    w = setup(stack, "worker", worker)
-    assert "project" in {entry["name"] for entry in w("directories")["entries"]}
-    assert w("directories",folder="project")["parent"] == ""
-    w("directories",400,folder="../")
-    w("directories",400,folder="worker")
+    assert "project" in {entry["name"] for entry in g("directories")["entries"]}
+    assert g("directories", folder="project")["parent"] == ""
+    g("directories", 400, folder="../")
+    g("directories", 400, folder="gateway")
     if os.name != "nt":
-        (root/"alias").symlink_to(files)
-        w("directories",400,folder="alias")
+        (root / "alias").symlink_to(files)
+        g("directories", 400, folder="alias")
     g("initialize", 400, ip="127.0.0.1", owner="ari", origin="https://gateway.example.test")
     g("initialize", ip="100.64.0.42", owner="ari", origin="https://gateway.example.test:8443")
     profile = dict(endpoint="http://example.test/v1", model="test", destination="local",
@@ -113,93 +156,47 @@ def exercise(root, stack):
     profile["secret_file"] = str(key)
     g("profile", 400, id="chat", owner="ari", daily_runs=5, profile=profile)
     alias.unlink()
-    profile.update(outbound="workspace",features=["read","host","sandbox"])
+    profile.update(outbound="workspace", features=["read", "host", "sandbox"])
     g("profile", id="chat", owner="ari", daily_runs=5, profile=profile)
     g("profile", 400, id="chat", owner="ari", daily_runs=5, profile=profile)
+
+    if g("info")["combined"]:
+        g("local_workspace", worker="alpha", workspace=str(files))
+        access = dict(actor="ari", segment="lab", model="chat", worker="alpha")
+        g("grant", **access)
+        assert not g("info")["commands"]
+        g("grant", 400, execution="host", approval="unattended,manage", **access)
+        for execution, approval in [("host", "unattended"), ("sandbox", "task"), ("host", "ask")]:
+            change = dict(access, execution=execution, approval=approval)
+            g("grant", **change)
+            assert g("info")["commands"] == [change]
+        g("grant", execution="disabled", **access)
+        assert not g("info")["commands"]
 
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         address = "127.0.0.1:" + str(probe.getsockname()[1])
     pin = run("relay-init", relay)
     pem = (relay / "identity.pem").read_text()
-    g("relay", 400, address=address, pin="0"*64, pem=pem)
+    g("relay", 400, address=address, pin="0" * 64, pem=pem)
     g("relay", address=address, pin=pin, pem=pem)
-    request = w("request", worker="alpha")
-    assert g("preview", code=request["code"])["check"] == request["check"]
-    g("approve", 400, code=request["code"], check="wrong")
-    assert not g("info")["targets"]
-    first = g("approve", relay=True, **request)
-    reply = g("approve", relay=True, **request)
-    assert first != reply
-    assert w("preview", worker="alpha", code=reply["code"])["check"] == reply["check"]
-    w("preview", 400, worker="beta", code=reply["code"])
-    policy = dict(worker="alpha", sections=[], independent=False, patch=False, test=False)
-    w("accept", 400, workspace=str(files), label=" ", **reply, **policy)
-    w("accept", 400, workspace=str(root), label="Project", **reply, **policy)
-    assert not (worker / "worker.json").exists()
-    w("accept", workspace=str(files), label="Project", **reply, **policy)
-    w("policy", id="alpha", workspace=str(root), **policy)
-    assert w("info")["policy"]["workspace"] == str(files)
-    assert w("info")["policy"]["label"] == "Project"
-    assert w("info")["policy"]["execution"] == "disabled"
-    w("policy", 400, id="alpha", execution="invalid", **policy)
-    w("policy", 400, id="alpha", execution="host", approval="anything", **policy)
-    w("policy", id="alpha", execution="sandbox", approval="ask", **policy)
-    assert w("info")["policy"]["execution"] == "sandbox"
-    w("policy", id="alpha", execution="host", approval="task", **policy)
-    assert w("info")["policy"]["approval"] == "task"
-    access = dict(actor="ari", segment="lab", model="chat", worker="alpha")
-    g("grant", **access)
-    assert not g("info")["commands"]
-    g("grant", 400, execution="host", approval="unattended,manage", **access)
-    for execution, approval in [("host","unattended"), ("sandbox","task"), ("host","ask")]:
-        change = dict(access, execution=execution, approval=approval)
-        g("grant", **change)
-        assert g("info")["commands"] == [change]
-    g("grant", execution="disabled", **access)
-    assert not g("info")["commands"]
-
-    agent = g("info")["link"]["pin"]
-    run("relay-register", relay, gateway / "link/identity.pem", agent)
-    run("relay-register", relay, worker / "link/identity.pem", w("info")["link"]["pin"], agent)
-    start(stack, "relay-serve", relay, address)
-    start(stack, "serve", gateway, "--relay-only", gateway / "link")
-    w("start", relay=True)
-    for _ in range(200):
-        if not (worker / "invite").exists():
-            break
-        time.sleep(.1)
-    assert not (worker / "invite").exists(), "Gateway did not accept the worker"
-    g("approve", 400, relay=True, **request)
-    w.process.terminate()
-    w.process.wait(timeout=10)
-    w = setup(stack, "worker", worker)
-    original = w("info")["policy"]
-    additional = w("request", worker="alpha")
-    g("approve",400,**additional)
-    answer = g("approve",publish=True,**additional)
-    w("accept",worker="alpha",**answer)
-    assert w("info")["publishing"] and w("info")["policy"] == original
-    assert not (worker / "invite").exists()
-    print("Existing machine enabled publishing without changing its workspace")
-    other = root / "other"
-    other.mkdir()
-    folder_id = w("add_folder",label="Other",workspace=str(other))["id"]
-    w("policy",id=folder_id,**policy)
-    w("remove_folder",id="alpha")
-    assert w("info")["publishing"] and "workspace" not in w("info")["policy"]
-    assert w("info")["workspaces"][0]["worker"] == folder_id
-    w("remove_folder",id=folder_id)
-    assert not w("info")["workspaces"]
-    assert files.exists() and other.exists()
-    print("One-use setup, origins, profiles, immutable root, relay and mTLS pairing passed")
+    c = setup(stack, "client", client)
+    request = c("info")
+    g("preview", 400, code=request["code"])
+    nexus_gw = setup(stack, "gateway", root / "nexus-gw")
+    nexus_gw("initialize", network="nexus", owner="ari")
+    assert nexus_gw("preview", code=request["code"])["check"] == request["check"]
+    nexus_gw("approve", 400, code=request["code"], check="wrong")
+    reply = nexus_gw("approve", code=request["code"], check=request["check"])
+    assert c("preview", code=reply["code"])["check"] == reply["check"]
+    c("accept", **reply)
+    print("One-use setup, origins, profiles, directories, relay and chat client pairing passed")
 
 
 def direct(root, stack, network):
-    gateway, worker, files = (root / name for name in ("gateway", "worker", "files"))
+    gateway, files = (root / name for name in ("gateway", "files"))
     files.mkdir()
     g = setup(stack, "gateway", gateway)
-    w = setup(stack, "worker", worker)
     for mode, ip in [("lan", "0.0.0.0"), ("lan", "8.8.8.8"), ("lan", "100.64.1.1"),
                      ("local", "10.1.2.3"), ("nexus", "127.0.0.1"), ("bad", "127.0.0.1")]:
         g("initialize", 400, network=mode, owner="ari", ip=ip)
@@ -224,7 +221,7 @@ def direct(root, stack, network):
             g("local_workspace", worker="local", workspace=str(project))
             assert g("info")["workspaces"][0]["execution"] == "disabled"
             g("local_workspace", 400, worker="local", workspace=str(files))
-            g("local_workspace", worker="local",enabled=False)
+            g("local_workspace", worker="local", enabled=False)
             assert not g("info")["workspaces"][0]["enabled"]
             g("local_workspace", worker="local", enabled=True)
             assert g("info")["workspaces"][0]["enabled"]
@@ -249,19 +246,10 @@ def direct(root, stack, network):
             finally:
                 http.close()
         assert not (gateway / "chatgpt.json").exists()
-        print("Gateway worker, private provider files and single-use callback denial passed")
+        print("Gateway workspace, private provider files and single-use callback denial passed")
     url = urlsplit(cfg["origin"])
     assert url.scheme == "http" and url.hostname.endswith(".localhost")
-    request = w("request", worker="studio")
-    g("approve", 400, relay=True, **request)
-    reply = g("approve", **request)
-    assert w("preview", worker="studio", code=reply["code"])["network"] == network
-    w("accept", worker="studio", label="Project", workspace=str(files), sections=[], patch=False, test=False,
-      independent=False, **reply)
-    assert w("info")["policy"]["network"] == network
-    g("grant", worker="studio", actor="ari", segment="lab", model="mock")
     g("start", 400, relay=True)
-    w("start", 400, relay=True)
     if network == "lan":
         client = root / "chat"
         c = setup(stack, "client", client)
@@ -272,17 +260,16 @@ def direct(root, stack, network):
         c("start")
     else:
         g("start")
-    w("start")
     for _ in range(100):
-        if not (worker / "invite").exists():
-            break
-        time.sleep(.1)
-    assert not (worker / "invite").exists(), "worker not enrolled"
+        with socket.socket() as probe:
+            if probe.connect_ex(("127.0.0.1", url.port)) == 0:
+                break
+        time.sleep(0.05)
 
     def chat(host, origin):
         conn = SetupConnection("127.0.0.1", url.port, timeout=8)
         conn.request("POST", "/auth", json.dumps(dict(op="begin", user="ari", invite=invite)),
-                     {"Host":host, "Origin":origin, "Content-Type":"application/json"})
+                     {"Host": host, "Origin": origin, "Content-Type": "application/json"})
         response = conn.getresponse()
         result = response.status, response.read()
         conn.close()
@@ -292,12 +279,14 @@ def direct(root, stack, network):
     assert chat(url.netloc, "http://other.localhost")[0] == 403
     status, body = chat(url.netloc, cfg["origin"])
     assert status == 200 and json.loads(body)["options"]["publicKey"]["rp"]["id"] == url.hostname
-    print(network, "setup, mTLS worker, chat origin protection and registration challenge passed")
+    print(network, "setup, chat origin protection and registration challenge passed")
 
 
 if __name__ == "__main__":
     if os.name != "nt":
         os.umask(0o077)
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        check_up(Path(tmp), stack)
     for mode in ["local"] + (["lan"] if os.environ.get("SYMBIOTE_TEST_LAN") else []):
         with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             direct(Path(tmp), stack, mode)

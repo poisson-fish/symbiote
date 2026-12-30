@@ -90,21 +90,18 @@
 <small>Stop this service before adding or pausing workspaces. Full host commands require a linked machine.</small>
 </details>
 <details id="pairWorker">
-<summary id="pairTitle">Pair a machine</summary>
+<summary id="pairTitle">Pair a desktop chat client</summary>
 <form id="approve">
-<p id="pairHint">Run machine setup on the other machine. Compare the full SHA-256 check directly with that machine.</p>
-<p id="clientHint" hidden>For an optional desktop client, run <code id="clientCommand"></code> there. A chat client still needs a gateway passkey. It shares no files.</p>
-<label>Pairing request<textarea name="code" required spellcheck="false" placeholder="sym1-worker-…" maxlength="12000"></textarea></label>
-<label id="allowPublishing" class="check" hidden><input name="publish" type="checkbox">Allow this machine to offer models to the chat host owner. Each workspace needs a separate model grant.</label>
+<p id="pairHint">Run <code id="clientCommand"></code> on the computer running the browser. Paste the request here and compare every SHA-256 group directly with that device.</p>
+<label>Pairing request<textarea name="code" required spellcheck="false" placeholder="sym1-client-…" maxlength="12000"></textarea></label>
 <div id="workerCheck"></div>
-<label class="check" id="relayOption" hidden><input type="checkbox" name="relay">Also authorize this machine’s relay link and send routing settings</label>
+<label class="check" id="relayOption" hidden><input type="checkbox" name="relay">Also authorize this device’s relay link and send routing settings</label>
 <button class="primary">Review request</button>
 </form>
 <div id="reply" hidden>
-<h3 id="returnTitle">Return this approval to the machine</h3>
+<h3 id="returnTitle">Return this approval to the chat client</h3>
 <p id="replyHint"></p>
 <div id="approval"></div>
-<p id="grantHint">Grant an account access below, then start both machines.</p>
 </div>
 </details>
 <details id="profiles">
@@ -202,92 +199,12 @@
 <section id="client" hidden>
 <form id="chatPair">
 <h2>Connect to a gateway</h2>
-<p>Copy this request to Pair a machine or chat client in gateway setup. Compare the check before approving.</p>
+<p>Copy this request to Pair a desktop chat client in gateway setup. Compare the check before approving.</p>
 <div id="clientRequest"></div>
 <label>Gateway approval<textarea name="code" required spellcheck="false" placeholder="sym1-chat-…" maxlength="12000"></textarea></label>
 <div id="chatCheck"></div>
 <button class="primary">Review gateway</button>
 </form>
-</section>
-
-<section id="worker" hidden>
-<form id="request">
-<h2>1. Identify this machine</h2>
-<p>Pair this machine once. Add more workspaces after pairing.</p>
-<label>Machine name<input name="worker" placeholder="studio" required pattern="[A-Za-z0-9_\-]{1,48}"></label>
-<button class="primary">Create pairing request</button>
-</form>
-<div class="card" id="outgoing" hidden>
-<h2>2. Get gateway approval</h2>
-<p>In gateway setup, open Pair a machine and paste this request. Compare the full check on both machines.</p>
-<div id="workerRequest"></div>
-</div>
-<form id="accept" hidden>
-<h2 id="policyTitle">3. Choose what to share</h2>
-<div id="incoming">
-<label>Private gateway approval<textarea name="code" required spellcheck="false" placeholder="sym1-approval-…" maxlength="18000"></textarea></label>
-<div id="gatewayCheck"></div>
-</div>
-<label class="check" id="modelsOnly"><input type="checkbox" name="models_only">Offer models only. The chat host must approve publishing.</label>
-<div id="initialFolder">
-<label id="initialName">Workspace name<input name="label" placeholder="Name shown in chat" maxlength="80" required></label>
-<label>Workspace folder<input name="workspace" required placeholder="/absolute/path/to/project"></label>
-<p id="workspaceHint">The gateway can read this folder. Choose a project directory without secrets, separate from device state. Additional workspaces can be selected after pairing.</p>
-<div class="grid">
-<label>Agent commands<select name="execution">
-<option value="disabled">Off</option>
-<option value="sandbox">Sandbox · Docker</option>
-<option value="host">Full host · account permissions</option>
-</select></label>
-<label id="acceptApproval">Command approvals<select name="approval">
-<option value="ask">Ask every time</option>
-<option value="task">Ask once per task</option>
-<option value="unattended">Unattended</option>
-</select></label>
-</div>
-<p id="acceptScope" hidden></p>
-<p id="acceptTrust" hidden>Unattended allows future tasks without prompting, including after a restart. Enable only for a trusted account and model.</p>
-<p>One task is one user request. The gateway must also grant command access. The linked machine can always require more frequent approval.</p>
-<details>
-<summary>Additional tools and inspection</summary>
-<div id="writeTools">
-<label class="check"><input type="checkbox" name="patch">Allow reviewed edits</label>
-<label class="check" id="tests"><input type="checkbox" name="test">Allow isolated Python tests</label>
-</div>
-<label class="check"><input type="checkbox" name="independent">Require independent local consent as well. A gateway on this machine must then run under a separate account.</label>
-<h3>Device information</h3>
-<div class="grid" id="sections"></div>
-<p>The gateway must grant each additional capability separately. Saving changes cancels active work.</p>
-</details>
-</div>
-<button class="primary">Review gateway</button>
-</form>
-<details id="extraFolders" hidden>
-<summary>Shared workspaces</summary>
-<div id="extraList"></div>
-<form id="extraFolder">
-<label>Workspace name<input name="label" maxlength="80" required></label>
-<label>Folder on this machine<input name="workspace" placeholder="/absolute/path/to/project" required></label>
-<p>New folders start read only. Grant access on the chat host after connecting.</p>
-<button class="primary">Add workspace</button>
-</form>
-</details>
-<details id="publishing" hidden>
-<summary>Model providers</summary>
-<p>This machine keeps the credentials and calls the endpoint. Only the paired host owner can use these profiles, in the lab segment. Default quota per profile is 100 calls and one million tokens per day.</p>
-<div id="publications"></div>
-<form id="publish">
-<div class="grid">
-<label>Profile name<input name="id" pattern="[a-zA-Z0-9_\-]{1,48}" required></label>
-<label>Model ID<input name="model" required maxlength="128"></label>
-</div>
-<label>Destination<select name="destination"><option value="local">Local model</option><option value="hosted">Hosted · HTTPS</option></select></label>
-<label>Chat Completions endpoint<input type="url" name="endpoint" value="http://127.0.0.1:11434/v1" required></label>
-<label>API key<input name="key" type="password" maxlength="4096" autocomplete="new-password"></label>
-<label class="check"><input type="checkbox" name="read">Allow the model to receive workspace results</label>
-<button class="primary">Publish model</button>
-</form>
-</details>
 </section>
 
 <details hidden id="nexus">

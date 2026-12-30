@@ -4,7 +4,7 @@ Chat runs in Nexus, on the gateway’s local chat origin or at its configured Ta
 
 ## Chat in Nexus
 
-With a [matching gateway and Nexus build](gateway.md#chat-in-nexus), sign in and use the **Chat host** switcher above **Workspaces**. Link your Nexus account during gateway setup to use verified sign-in on any browser. Strict pairing is available for individual browsers. Choose a folder in **Workspaces** to start a new session or reopen one from its recent sessions. The secondary label identifies the machine sharing a remote folder. Nexus streams the same session events and uses the same gateway permissions as local chat. The gateway can run headless after setup.
+Run `./symbioted up` (or `.\symbioted.exe up` on Windows) on any machine and click the printed Nexus registration link to connect it to your [Nexus account](https://symbiote.nexus/). Use the **Machine** switcher above **Workspaces** to move between connected machines, attach project folders, configure workspace permissions and model providers (including **Share across fleet**), and start or reopen conversations. Standard email + password sign-in works out of the box, with an optional **Verified sign-in (Recommended)** or **Two-factor authentication required** policy in **Settings → Account → Sign-in and security**. Strict pairing remains available for independently configured gateways. Nexus streams the same session events and enforces the same local permissions as direct chat while the agent runs headless.
 
 ## Try the interface
 

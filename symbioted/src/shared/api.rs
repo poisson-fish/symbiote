@@ -42,6 +42,7 @@ pub(super) struct App {
     pub(super) host_pin: String,
     uploads: Arc<Semaphore>,
     pub manager: management::Manager,
+    pub fleet: fleet::Fleet,
     pub dir: PathBuf,
     pub cfg: Config,
     pub terminals: super::terminal::Sessions,
@@ -184,6 +185,24 @@ pub(super) fn https(dir: &Path) -> Result<TlsAcceptor> {
 }
 
 pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -> Result<()> {
+    serve_inner(dir, relay_dir, direct, None, false).await
+}
+
+pub(super) async fn serve_managed(
+    dir: PathBuf,
+    browse_root: Option<PathBuf>,
+    desktop_app: bool,
+) -> Result<()> {
+    serve_inner(dir, None, false, browse_root, desktop_app).await
+}
+
+async fn serve_inner(
+    dir: PathBuf,
+    relay_dir: Option<&str>,
+    direct: bool,
+    browse_root: Option<PathBuf>,
+    desktop_app: bool,
+) -> Result<()> {
     let _lock = lock(&dir)?;
     let mut cfg: Config = state::config(&dir)?;
     let network = cfg.network;
@@ -229,9 +248,14 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
     super::key(&dir)?;
     let db = state::init(&dir)?;
     state::check_peer_keys(&db, &identity)?;
+    let host_pin = digest(identity);
+    let link_pin = cert(&dir.join("link/identity.pem"))
+        .map(digest)
+        .unwrap_or_else(|_| host_pin.clone());
     let app = Arc::new(App {
-        manager: management::Manager::new(&db)?,
-        host_pin: digest(identity),
+        manager: management::Manager::new(&db, browse_root, desktop_app)?,
+        fleet: fleet::Fleet::new(dir.clone(), link_pin),
+        host_pin,
         uploads: Arc::new(Semaphore::new(4)),
         dir,
         cfg,
@@ -264,7 +288,13 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
         None
     };
     let incoming = link
-        .map(|route| relay::listen(route, app.hub.relay_leases.clone()))
+        .map(|route| {
+            relay::listen(
+                route,
+                app.hub.relay_leases.clone(),
+                app.manager.claimed.clone(),
+            )
+        })
         .transpose()?;
     if clients.is_some() {
         println!("Open chat: {}", app.cfg.origin);
@@ -358,6 +388,13 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
             });
         }
     };
+    let fleet_task = {
+        let app = app.clone();
+        async move {
+            fleet::supervise(app).await;
+            std::future::pending::<Result<()>>().await
+        }
+    };
     let relayed = async {
         let Some(mut incoming) = incoming else {
             return std::future::pending().await;
@@ -371,6 +408,13 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
                     });
                 }
                 relay::Incoming::Browser(..) => (),
+                relay::Incoming::Fleet(io, pin) if network == Network::Nexus => {
+                    let app = app.clone();
+                    tokio::spawn(async move {
+                        let _ = fleet::serve(app, io, pin).await;
+                    });
+                }
+                relay::Incoming::Fleet(..) => (),
                 relay::Incoming::Client(io) => {
                     tokio::spawn(serve_chat(io, accept.clone(), router.clone()));
                 }
@@ -390,6 +434,7 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
         r=lan_chat=>r,
         r=private=>r,
         r=relayed=>r,
+        r=fleet_task=>r,
         _=monitor=>bail!("monitor stopped")
     }
 }
@@ -694,7 +739,7 @@ struct CatalogQuery {
 async fn discover(
     State(app): State<Arc<App>>,
     Query(query): Query<CatalogQuery>,
-    access: Option<axum::Extension<(management::Owner, String)>>,
+    access: Option<axum::Extension<management::Owner>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     let (db, c) = app.client(&headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
@@ -703,10 +748,8 @@ async fn discover(
         .unchecked_transaction()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let mut result = discovery_page(&app, &db, &c, query.after.as_deref())?;
-    if app.manager.desktop
-        && !access.is_some_and(|axum::Extension((owner, key))| {
-            owner.client == c.id && owner.allowed(&db, &key)
-        })
+    if app.manager.managed
+        && !access.is_some_and(|axum::Extension(owner)| owner.client == c.id && owner.allowed(&db))
     {
         result
             .0
@@ -784,12 +827,19 @@ fn discovery_page(
                 .peer(&name)
                 .ok()
                 .filter(|p| enabled && p.root == binding);
-            let models = rights
+            let mut selectors: std::collections::BTreeSet<String> = rights
                 .iter()
-                .filter_map(|p| p.strip_prefix("model-"))
+                .filter_map(|p| p.strip_prefix("model-").map(str::to_owned))
+                .collect();
+            for fleet_id in catalog.fleet_selectors() {
+                selectors.insert(fleet_id);
+            }
+            let models = selectors
+                .iter()
                 .filter_map(|id| catalog.get(&rights, id))
                 .collect::<Vec<_>>();
             let profiles = models.iter().map(|m| &m.selector).collect::<Vec<_>>();
+            let fleet_owner = fleet::is_owner(db, c);
             let tools = peer
                 .iter()
                 .flat_map(|p| p.tools.iter())
@@ -799,10 +849,16 @@ fn discovery_page(
                             "terminal" => rights.contains("terminal"),
                             "desktop" => rights.contains("desktop"),
                             "transfer" => rights.contains("transfer") && rights.contains("approve"),
-                            "powershell" | "shell" | "sandbox" => rights
-                                .iter()
-                                .filter_map(|p| p.strip_prefix("model-"))
-                                .any(|model| state::command_access(&rights, t, model).is_some()),
+                            "powershell" | "shell" | "sandbox" => {
+                                rights
+                                    .iter()
+                                    .filter_map(|p| p.strip_prefix("model-"))
+                                    .any(|model| state::command_access(&rights, t, model).is_some())
+                                    || (fleet_owner
+                                        && rights.contains("approve")
+                                        && rights.contains("output")
+                                        && models.iter().any(|m| m.selector.starts_with("fleet-")))
+                            }
                             "test" | "patch" => {
                                 rights.contains(*t)
                                     && rights.contains("output")

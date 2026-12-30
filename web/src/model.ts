@@ -37,7 +37,13 @@ export interface ManagedProfile {
     endpoint: string
     destination: string
     read: boolean
+    patch?: boolean
+    test?: boolean
+    sandbox?: boolean
+    host?: boolean
     usage: boolean
+    command_approval?: "ask" | "task" | "unattended"
+    share_fleet?: boolean
     daily_runs: number
     context_tokens: number
     reply_tokens: number

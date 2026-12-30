@@ -6,11 +6,11 @@ These packages are for evaluation. Test installation, service startup and backup
 
 | Target | Package contents | Available when configured and permitted | Runtime evidence |
 | --- | --- | --- | --- |
-| Linux x86-64 and ARM64 GNU | Gateway, terminal, separate outbound worker, user service | Reads, inspection, patches, transfers, Python tests with isolation. Gateway web tools with a browser probe on Debian-layout hosts | Linux automation only. Verify service installation separately |
-| Linux x86-64 and ARM64 musl | Static outbound worker and user service | Same worker checks as GNU Linux | No Pi measurements or reboot check |
-| Linux RISC-V 64 and ARMv7 hard float musl | Static outbound worker and user service | Reads, inspection, patches, transfers. No test runner on these architectures | Cross-build only, hardware unverified |
-| macOS Apple silicon and Intel | Gateway, terminal, separate outbound worker, LaunchAgent, attended helper | Reads, inspection, patches, transfers, gateway search and retrieval. Attended helper needs macOS 14+ | Shared gateway tested. Service installation unverified |
-| Windows x86-64 | [Shared gateway preview](windows-and-wsl.md#host-a-native-gateway), standalone and paired terminal, outbound worker, user logon tasks | Gateway chat and pairing. Worker reads, granted inspection, optional host PowerShell and Docker sandbox. Windows ACL checks, protected consent pipe | Cross-build only, runtime unverified |
+| Linux x86-64 and ARM64 GNU | Unified agent (`symbioted`), terminal (`symbiote`), user service | Workspaces, reads, inspection, patches, Python tests with isolation, Docker/host commands, fleet-shared models, gateway web tools on Debian-layout hosts | Linux automation only. Verify service installation separately |
+| Linux x86-64 and ARM64 musl | Static outbound worker (`symbiote-worker`) and user service | Same worker checks as GNU Linux | No Pi measurements or reboot check |
+| Linux RISC-V 64 and ARMv7 hard float musl | Static outbound worker (`symbiote-worker`) and user service | Reads, inspection, patches, transfers. No test runner on these architectures | Cross-build only, hardware unverified |
+| macOS Apple silicon and Intel | Unified agent (`symbioted`), terminal (`symbiote`), LaunchAgent, attended helper | Workspaces, reads, inspection, patches, Docker/host commands, fleet-shared models, gateway search and retrieval. Attended helper needs macOS 14+ | Unified agent and Nexus onboarding tested. Service installation unverified |
+| Windows x86-64 | [Native unified agent](windows-and-wsl.md#host-a-native-gateway) (`symbioted.exe`), terminal (`symbiote.exe`), user logon tasks | Workspaces, chat, fleet-shared models, reads, granted inspection, optional host PowerShell and Docker sandbox, Windows ACL checks | Cross-build only, runtime unverified |
 | WSL 2 | Linux package inside distro | Distro filesystem, interop and namespace checks apply | [Distro setup](windows-and-wsl.md#enroll-two-workers) unverified |
 
 Optional tools default to off. A build or an advertised tool does not establish support on an untested machine. See [agent commands](gateway.md#agent-commands) for optional host or sandbox execution on shared workers. Use an ordinary account and keep state, executables, service definitions and secrets outside workspaces. Full host commands have access to all resources available to the worker account.
@@ -100,26 +100,26 @@ done
 
 Use `--worker-only` for a standalone outbound worker package on any listed full target. Musl always packages only that worker. Archives in `target/packages` have a SHA-256 sidecar and an internal file manifest. Compare the digest with a trusted copy before extraction. Use `sha256sum -c ARCHIVE.sha256` on Linux, `shasum -a 256 -c ARCHIVE.sha256` on macOS or `Get-FileHash ARCHIVE -Algorithm SHA256` on Windows. Local sidecars detect corruption. Published releases also include a Minisign signature over the full checksum file.
 
-Extract to a private, versioned installation directory. Run `symbiote` from there or put that directory on the PATH. Follow the [shared guide](gateway.md) to prepare state. For worker commands in the guide substitute the packaged `symbiote-worker` for `symbioted`. The worker package needs no model or search key. Keep the TUI credential under its owner's account.
+Extract to a private, versioned installation directory. Run `./symbioted up` (or `.\symbioted.exe up` on Windows) to initialize `~/.symbiote` and register with [Nexus](https://symbiote.nexus/), or follow the [shared guide](gateway.md) for offline/Tailscale setups. Keep state and credentials under the owner's account outside any workspace folder.
 
-Linux uses systemd user units. macOS uses a LaunchAgent in the user's GUI session. Run each role under its designated account from the install directory. Install starts the service and registers it for future logins. For Linux startup at boot arrange user lingering for the dedicated account. Use `worker` with its state path in place of `gateway` and `$G` for an outbound service.
+Linux uses systemd user units. macOS uses a LaunchAgent in the user's GUI session. Run the service under its designated account from the install directory. Install starts the service (`symbioted up`) and registers it for future logins. For Linux startup at boot arrange user lingering for the dedicated account. Use `gateway` instead of `agent` for a legacy standalone gateway state directory.
 
 ```sh
-python3 service.py install gateway "$G"
-python3 service.py restart gateway
-python3 service.py stop gateway
-python3 service.py start gateway
-python3 service.py remove gateway
+python3 service.py install agent "$HOME/.symbiote"
+python3 service.py restart agent
+python3 service.py stop agent
+python3 service.py start agent
+python3 service.py remove agent
 ```
 
-On Windows use the role owner's ordinary PowerShell session after guided setup. The scheduled task runs with that user's limited token at logon. Retain the owner-only ACL on the state directory and credentials. For the worker, omit `-Role gateway` and use its own state directory. The tasks use direct connections.
+On Windows use the owner's ordinary PowerShell session. The scheduled task runs `symbioted.exe up` with that user's limited token at logon. Retain the owner-only ACL on the state directory and credentials.
 
 ```powershell
-.\service.ps1 install -Role gateway -State "$HOME\.symbiote-gateway"
-.\service.ps1 restart -Role gateway
-.\service.ps1 stop -Role gateway
-.\service.ps1 start -Role gateway
-.\service.ps1 remove -Role gateway
+.\service.ps1 install -Role agent -State "$HOME\.symbiote"
+.\service.ps1 restart -Role agent
+.\service.ps1 stop -Role agent
+.\service.ps1 start -Role agent
+.\service.ps1 remove -Role agent
 ```
 
 Removal unregisters the service and leaves state untouched. Remove the install directory separately. To upgrade, first [verify the new release](../README.md#download) with the existing trusted key. Use the exact new tag with `scripts/download-release.py` from a trusted checkout or check the signature and SHA-256 manually. Stop the service, back up the gateway and retain the previous package. Install the new version against the same state, preserving worker identities, journals and roots. Upgrade the gateway before enabling new worker capabilities. Reinstall the prior package with its matching snapshot to roll back incompatible state changes.

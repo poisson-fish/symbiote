@@ -2,61 +2,62 @@
 
 # Symbiote
 
-Run an agent on your own machines. A chat host keeps your history. Each machine can share multiple workspaces and offer its own models.
+Run a unified Symbiote agent on your own machines. Every agent can host chats, share project workspaces, and publish local or API model providers across your entire Nexus fleet.
 
-**Upgrade all machines together.** The workspace protocol changed in alpha.8. Stop the services and back up private state before upgrading. Start the chat host first, then reconnect linked machines and clients using the same release. The host converts existing folders and chat collections on first start.
+**Upgrade all machines together.** Stop running agents and back up private state before upgrading. Run `./symbioted up` (or `.\symbioted.exe up` on Windows) to start the unified agent and manage everything through [Symbiote Nexus](https://symbiote.nexus/).
 
 ## Download
 
-[Private alpha 0.1.0-alpha.8](https://github.com/poisson-fish/symbiote/releases/tag/v0.1.0-alpha.8) · [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.8/SHA256SUMS) · [Signature](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.8/SHA256SUMS.minisig) · [Public key](https://symbiote.nexus/.well-known/symbiote.pub) · [All releases](https://github.com/poisson-fish/symbiote/releases)
+[Private alpha 0.1.0-alpha.9](https://github.com/poisson-fish/symbiote/releases/tag/v0.1.0-alpha.9) · [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.9/SHA256SUMS) · [Signature](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.9/SHA256SUMS.minisig) · [Public key](https://symbiote.nexus/.well-known/symbiote.pub) · [All releases](https://github.com/poisson-fish/symbiote/releases)
 
 Sign in to GitHub with repository access. Choose the machine that will run the software. On Unix, `uname -m` prints the CPU. Skip the “Source code” downloads unless you plan to build from source.
 
 **Verified download from a trusted checkout** · With Python 3.10+, [Minisign](https://jedisct1.github.io/minisign/) and GitHub CLI signed in, run the following from the repository root. It downloads the native full package and checks the release signature, version, platform and SHA-256 before saving it. For static workers or another machine, add `--target` with a target such as `aarch64-unknown-linux-musl`.
 
 ```sh
-python3 scripts/download-release.py v0.1.0-alpha.8
+python3 scripts/download-release.py v0.1.0-alpha.9
 ```
 
 **Browser download** · Pick one archive and [verify it](#verify-a-browser-download) before extraction.
 
 | Machine | Download | Includes |
 | --- | --- | --- |
-| macOS | [Apple silicon](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.8/symbiote-0.1.0-alpha.8-aarch64-apple-darwin.tar.gz) · [Intel](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.8/symbiote-0.1.0-alpha.8-x86_64-apple-darwin.tar.gz) | Gateway, terminal and worker |
-| Linux with glibc or WSL 2 | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.8/symbiote-0.1.0-alpha.8-x86_64-unknown-linux-gnu.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.8/symbiote-0.1.0-alpha.8-aarch64-unknown-linux-gnu.tar.gz) | Gateway, terminal and worker |
-| Windows x64 | [Windows ZIP](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.8/symbiote-0.1.0-alpha.8-x86_64-pc-windows-msvc.zip) · [MinGW alternative](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.8/symbiote-0.1.0-alpha.8-x86_64-pc-windows-gnu.zip) | Native gateway, PowerShell worker and terminal |
-| Linux static | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.8/worker-0.1.0-alpha.8-x86_64-unknown-linux-musl.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.8/worker-0.1.0-alpha.8-aarch64-unknown-linux-musl.tar.gz) · [ARMv7 hard float](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.8/worker-0.1.0-alpha.8-armv7-unknown-linux-musleabihf.tar.gz) · [RISC-V 64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.8/worker-0.1.0-alpha.8-riscv64gc-unknown-linux-musl.tar.gz) | Worker only |
+| macOS | [Apple silicon](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.9/symbiote-0.1.0-alpha.9-aarch64-apple-darwin.tar.gz) · [Intel](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.9/symbiote-0.1.0-alpha.9-x86_64-apple-darwin.tar.gz) | Unified agent and terminal |
+| Linux with glibc or WSL 2 | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.9/symbiote-0.1.0-alpha.9-x86_64-unknown-linux-gnu.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.9/symbiote-0.1.0-alpha.9-aarch64-unknown-linux-gnu.tar.gz) | Unified agent and terminal |
+| Windows x64 | [Windows ZIP](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.9/symbiote-0.1.0-alpha.9-x86_64-pc-windows-msvc.zip) · [MinGW alternative](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.9/symbiote-0.1.0-alpha.9-x86_64-pc-windows-gnu.zip) | Native unified agent and terminal |
+| Linux static | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.9/worker-0.1.0-alpha.9-x86_64-unknown-linux-musl.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.9/worker-0.1.0-alpha.9-aarch64-unknown-linux-musl.tar.gz) · [ARMv7 hard float](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.9/worker-0.1.0-alpha.9-armv7-unknown-linux-musleabihf.tar.gz) · [RISC-V 64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.9/worker-0.1.0-alpha.9-riscv64gc-unknown-linux-musl.tar.gz) | Static worker only |
 
-Both Windows ZIPs include the [native gateway](docs/windows-and-wsl.md#host-a-native-gateway). Use the MSVC build by default. Host PowerShell works without WSL. The optional disposable sandbox requires Docker with Linux containers.
+Both Windows ZIPs include the [native agent](docs/windows-and-wsl.md#host-a-native-gateway). Use the MSVC build by default. Host PowerShell works without WSL. The optional disposable sandbox requires Docker with Linux containers.
 
 ### Verify a browser download
 
-1. Save [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.8/SHA256SUMS) and [SHA256SUMS.minisig](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.8/SHA256SUMS.minisig) next to your archive. Save the [independently hosted public key](https://symbiote.nexus/.well-known/symbiote.pub) as `symbiote.pub`. Keep this key for upgrades.
+1. Save [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.9/SHA256SUMS) and [SHA256SUMS.minisig](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.9/SHA256SUMS.minisig) next to your archive. Save the [independently hosted public key](https://symbiote.nexus/.well-known/symbiote.pub) as `symbiote.pub`. Keep this key for upgrades.
 2. In that folder, run `minisign -V -p symbiote.pub -m SHA256SUMS`. Stop on any error.
 3. Run `shasum -a 256 FILE` on macOS, `sha256sum FILE` on Linux or `Get-FileHash FILE -Algorithm SHA256` in PowerShell. Replace `FILE` with the archive name. Extract only when the digest matches the entry for the exact version and platform.
 
 The release signature covers every archive through its checksum. The binaries lack Apple Developer ID, notarization and Windows Authenticode. See [platform limits](docs/operations.md#capability-matrix).
 
-## Add a gateway or worker
+## Start an agent
 
-For the workspace catalog, use the same source revision on each machine. Build the [chat client and host](docs/chat.md#build-the-gateway) or the linked machine alone with `cargo build --locked --release -p symbioted --no-default-features --features remote-worker`. From the release output directory run **one command on each machine**. Open the private link printed on that machine.
+From the extracted release directory, run **one command on each machine**:
 
-| Role | Command |
+| Platform | Command |
 | --- | --- |
-| Gateway on macOS or Linux | `./symbioted shared setup-gateway ~/.symbiote-gateway` |
-| Gateway on Windows x64 (preview) | `.\symbioted.exe shared setup-gateway "$HOME\.symbiote-gateway"` |
-| Linked machine on macOS or Linux | `./symbioted shared setup-worker ~/.symbiote-worker` |
-| Linked machine on Windows | `.\symbioted.exe shared setup-worker "$HOME\.symbiote-worker"` |
+| macOS or Linux | `./symbioted up` |
+| Windows x64 | `.\symbioted.exe up` |
 
-Choose **Local only** for one computer, **Local network** for a trusted LAN, **Nexus relay** for remote access (the default), or **Tailscale** for an existing tailnet. The first three handle certificates automatically. Only Nexus relay needs a [Nexus account](https://symbiote.nexus/). Existing Tailscale installations can keep their settings.
+Optionally pass a custom state directory or folder-browsing root (`./symbioted up ~/.symbiote --root ~/projects`).
 
-Choose folders and models on the machines that will supply them. Exchange the request and approval in the two setup pages, compare their checks, then grant account access. [Follow the setup walkthrough](docs/gateway.md#guided-setup).
+On first launch, `symbioted up` initializes private state in `~/.symbiote`, starts the headless agent, and prints a one-use registration link (`https://symbiote.nexus/#connect=...`). Click that link in your browser to link the machine to your [Nexus account](https://symbiote.nexus/).
 
-With the full package, [use the gateway as a worker](docs/gateway.md#use-the-gateway-as-a-worker) to share multiple folders without a second process. The gateway owner can also [manage API providers in chat](docs/gateway.md#configure-a-model-provider) or link a personal ChatGPT plan from gateway setup.
+Once linked, **all configuration happens in Nexus**:
 
-For [chat in Nexus](docs/gateway.md#chat-in-nexus), review your account in local setup and sign in on any browser with a passkey, a linked provider or a password and authenticator code. For strict pairing or an older alpha.4 gateway, use a private code from **Browser chat**. Select a **Chat host**, then open a session or choose a folder under **Workspaces**. The gateway keeps history and controls tool access.
+- **Workspaces**: Browse and attach folders on the machine, rename, pause, or disconnect them.
+- **Permissions & tools**: Enable reviewed file edits (`patch`), isolated tests (`test`), Docker sandbox or full host commands (`ask`, `task`, or `unattended`), and live diagnostic sections per workspace.
+- **Models & fleet sharing**: Configure local (Ollama, LM Studio) or HTTPS API providers privately on any machine. Toggle **Share across fleet** to make a model usable from every other connected machine in your team over pinned peer-to-peer mTLS — credentials and local endpoints stay strictly on the hosting machine.
+- **Team access & security**: Share workspaces with teammates using explicit models and permissions. Standard email + password sign-in works by default; Nexus recommends adding a passkey, linked provider, or authenticator app in **Settings → Account → Sign-in and security**, where you can opt into requiring verified sign-in or 2FA.
 
-Preview builds support [agent commands](docs/gateway.md#agent-commands) on shared workers. Choose a disposable Docker sandbox or full host access through Windows PowerShell or `/bin/sh`. Commands start disabled. You can ask every time, approve a task, or authorize unattended commands for a specific account, worker and model. Full host commands can access everything the worker account can, including Symbiote state.
+For offline/self-hosted LAN or Tailscale setups without Nexus, `./symbioted shared setup-gateway ~/.symbiote-gateway` remains available.
 
 ## More ways to use Symbiote
 

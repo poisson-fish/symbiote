@@ -16,6 +16,8 @@ mod devices;
 #[cfg(feature = "gateway")]
 mod egress;
 #[cfg(feature = "gateway")]
+mod fleet;
+#[cfg(feature = "gateway")]
 mod hosted;
 #[cfg(feature = "gateway")]
 mod hub;
@@ -43,7 +45,7 @@ mod provider;
 mod relay;
 #[cfg(feature = "gateway")]
 mod runs;
-#[cfg(any(feature = "gateway", feature = "remote-worker"))]
+#[cfg(feature = "gateway")]
 mod setup;
 #[cfg(feature = "gateway")]
 mod state;
@@ -112,7 +114,7 @@ fn name(s: &str) -> Result<()> {
     );
     Ok(())
 }
-#[cfg(any(feature = "gateway", feature = "remote-worker"))]
+#[cfg(feature = "gateway")]
 fn display_label(s: &str) -> Result<&str> {
     let s = s.trim();
     ensure!((1..=80).contains(&s.chars().count()) && !s.chars().any(|c| c.is_control()
@@ -221,7 +223,7 @@ fn cert(path: &Path) -> Result<CertificateDer<'static>> {
 // Reserved certificate role marker. The TLS identity is always the pinned leaf.
 const PROVIDER_ROLE: &str = "provider.symbiote.invalid";
 
-fn identity(dir: &Path, host: &str) -> Result<()> {
+fn create_identity(dir: &Path, host: &str) -> Result<String> {
     let key = rcgen::KeyPair::generate()?;
     let mut params = rcgen::CertificateParams::new(vec![host.to_owned()])?;
     // A shared issuer name makes all self-signed peers candidates for every
@@ -233,7 +235,11 @@ fn identity(dir: &Path, host: &str) -> Result<()> {
     let cert = params.self_signed(&key)?;
     create(&dir.join("identity.key"), key.serialize_pem().as_bytes())?;
     create(&dir.join("identity.pem"), cert.pem().as_bytes())?;
-    println!("{}", digest(cert.der()));
+    Ok(digest(cert.der()))
+}
+
+fn identity(dir: &Path, host: &str) -> Result<()> {
+    println!("{}", create_identity(dir, host)?);
     Ok(())
 }
 
@@ -445,6 +451,42 @@ async fn receive_sized<S: AsyncRead + AsyncWrite + Unpin, T: DeserializeOwned>(
     Ok((decode(&bytes)?, bytes.len()))
 }
 
+#[cfg(feature = "gateway")]
+pub fn up(args: &[std::ffi::OsString]) -> Result<()> {
+    let mut state_dir: Option<PathBuf> = None;
+    let mut root_dir: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].to_str().context("invalid argument")?;
+        match arg {
+            "--dir" => {
+                i += 1;
+                let value = args.get(i).context("missing --dir path")?;
+                state_dir = Some(PathBuf::from(value));
+            }
+            "--root" => {
+                i += 1;
+                let value = args.get(i).context("missing --root path")?;
+                root_dir = Some(PathBuf::from(value));
+            }
+            flag if flag.starts_with('-') => bail!("unknown option: {flag}"),
+            path if state_dir.is_none() => state_dir = Some(PathBuf::from(path)),
+            extra => bail!("unexpected argument: {extra}"),
+        }
+        i += 1;
+    }
+    let dir = match state_dir {
+        Some(path) => path,
+        None => std::env::home_dir()
+            .context("could not locate home directory; pass a state directory")?
+            .join(".symbiote"),
+    };
+    let dir = private_dir(&dir)?;
+    #[cfg(windows)]
+    let _pinned = symbiote_windows::pin(&dir)?;
+    management::up(&dir, root_dir, false)
+}
+
 pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
     let args = args
         .iter()
@@ -458,15 +500,17 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
     let _pinned = symbiote_windows::pin(&dir)?;
     match (*cmd, rest) {
         #[cfg(feature = "gateway")]
+        ("up", []) => management::up(&dir, None, false),
+        #[cfg(feature = "gateway")]
+        ("up", ["--root", root]) => management::up(&dir, Some(PathBuf::from(root)), false),
+        #[cfg(feature = "gateway")]
         ("setup-client", []) => setup::run(&dir, setup::Role::Client),
         #[cfg(feature = "gateway")]
         ("browse", []) => runtime()?.block_on(relay::Browser::load(&dir)?.serve(&dir)),
         #[cfg(feature = "gateway")]
-        ("desktop", []) => management::desktop(&dir),
+        ("desktop", []) => management::up(&dir, None, true),
         #[cfg(feature = "gateway")]
         ("setup-gateway", []) => setup::run(&dir, setup::Role::Gateway),
-        #[cfg(feature = "remote-worker")]
-        ("setup-worker", []) => setup::run(&dir, setup::Role::Worker),
         (cmd, rest) if cmd.starts_with("relay-") => relay::cli(&dir, cmd, rest),
         ("identity", [host]) => {
             ensure!(
@@ -492,14 +536,6 @@ pub fn cli(args: &[std::ffi::OsString]) -> Result<()> {
         }
         #[cfg(feature = "remote-worker")]
         ("consent", []) => node::consent(&dir),
-        #[cfg(feature = "remote-worker")]
-        ("workspace-add", [label, folder]) => {
-            node::add_folder(&dir, label, Path::new(folder)).map(|id| println!("{id}"))
-        }
-        #[cfg(feature = "remote-worker")]
-        ("workspace-list", []) => node::list_folders(&dir),
-        #[cfg(feature = "remote-worker")]
-        ("workspace-remove", [id]) => node::remove_folder(&dir, id),
         #[cfg(feature = "remote-worker")]
         ("connect", [] | ["--relay", _]) => {
             let (_, relay) = relay::options(rest)?;

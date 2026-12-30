@@ -134,7 +134,7 @@ pub(super) fn segments(db: &Connection, actor: &str) -> Result<Vec<String>> {
                      WHERE g.actor=? AND g.permission='member'
                      AND EXISTS(SELECT 1 FROM grants d WHERE d.actor=g.actor AND d.segment=g.segment
                      AND d.worker=g.worker AND d.permission='discover')
-                     UNION SELECT 'lab' FROM accounts WHERE name=?1 AND owner AND EXISTS(SELECT 1 FROM settings WHERE name='desktop-owner')
+                     UNION SELECT 'lab' FROM accounts WHERE name=?1 AND owner AND EXISTS(SELECT 1 FROM settings WHERE name IN ('managed-owner','desktop-owner'))
                      ORDER BY 1 LIMIT 256")?;
     let segments = q
         .query_map([actor], |r| r.get::<_, String>(0))?

@@ -4,13 +4,14 @@ A terminal can use several independently paired agent hosts. Each chat stays on 
 
 ## Choose the roles
 
-A machine can host chats, share folders and offer models. The default build includes these capabilities. [Guided setup](gateway.md#guided-setup) pairs a linked machine once and starts its workspace and model connections together. Each connection uses a separate private key. The commands below also support a dedicated provider with separate state.
+A unified Symbiote agent (`symbioted up`) can host chats, share local project folders, and publish local or HTTPS model providers to every other agent in your Nexus team over pinned peer-to-peer mTLS. The default build includes all of these capabilities. For self-hosted or Tailscale deployments without Nexus, the commands below also support dedicated single-role builds with separate state.
 
 | Role | Feature and command | Required setup |
 | --- | --- | --- |
-| Agent host | `gateway` · `symbioted shared serve "$G"` | [Start the gateway](gateway.md#start-the-gateway). Omit `profiles` to accept only separately enrolled providers. Configure direct profiles explicitly to run inference here. |
-| Provider | `remote-provider` · `symbioted shared connect-provider "$P"` | [Enroll the provider](gateway.md#enroll-a-provider) and [publish profiles](gateway.md#publish-profiles-and-pin-sessions). This is where credentials stay. |
-| Worker | `remote-worker` · `symbioted shared connect "$W"` | [Enroll the worker](gateway.md#enroll-a-worker) with a fixed root and local policy per workspace. The worker has the final decision on every tool. |
+| Unified agent | Default (`gateway` + `remote-worker`) · `symbioted up` | Run `./symbioted up` and click the printed Nexus registration link. Configure folders, permissions, and fleet-shared models in Nexus. |
+| Standalone gateway | `gateway` · `symbioted shared serve "$G"` | [Start the gateway](gateway.md#start-the-gateway). Omit `profiles` to accept only separately enrolled providers. Configure direct profiles explicitly to run inference here. |
+| Dedicated provider | `remote-provider` · `symbioted shared connect-provider "$P"` | [Enroll the provider](gateway.md#enroll-a-provider) and [publish profiles](gateway.md#publish-profiles-and-pin-sessions). This is where credentials stay. |
+| Static worker | `remote-worker` · `symbioted shared connect "$W"` | [Enroll the worker](gateway.md#enroll-a-worker) with a fixed root and local policy per workspace. The worker has the final decision on every tool. |
 
 To run all three on one computer, build with `cargo build --locked --release -p symbioted --features remote-provider`. Start each service independently on the private network. For three computers, use [single-role builds](../README.md#build-a-single-role) with the same commands. For an offline chat without shared services, use [standalone mode](../README.md#try-it).
 

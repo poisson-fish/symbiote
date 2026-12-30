@@ -25,6 +25,7 @@ pub(super) fn attach(
     db: &mut Connection,
     folder: &Path,
     requested: Option<&str>,
+    label_override: Option<&str>,
     sandbox: bool,
 ) -> Result<String> {
     use rusqlite::OptionalExtension;
@@ -41,7 +42,10 @@ pub(super) fn attach(
         .unwrap_or_else(|| format!("ws-{id}"));
     name(&worker)?;
     ensure!(!worker.starts_with("phone-"), "Reserved name");
-    let label = requested
+    let label = label_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(requested)
         .or_else(|| path.file_name()?.to_str())
         .unwrap_or("Workspace");
     let label = display_label(label)?;
@@ -115,30 +119,144 @@ pub(super) fn attach(
 }
 
 #[cfg(feature = "remote-worker")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn update_policy(
+    dir: &Path,
+    db: &mut Connection,
+    binding: &str,
+    patch: bool,
+    test: bool,
+    execution: &str,
+    approval: ApprovalMode,
+    sections: &[crate::metadata::Section],
+) -> Result<()> {
+    ensure!(
+        matches!(execution, "disabled" | "sandbox" | "host"),
+        "Invalid command mode"
+    );
+    if cfg!(windows) {
+        ensure!(
+            !patch && !test,
+            "Patch and isolated Linux tests are unavailable on Windows"
+        );
+    }
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let (worker, directory): (String, String) = tx.query_row(
+        "SELECT name,directory FROM workspaces WHERE binding=? AND directory IS NOT NULL",
+        [binding],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let local = private_dir(&dir.join(&directory))?;
+    let mut policy: Value = serde_json::from_slice(&read(&local.join("worker.json"))?)?;
+    policy["patch"] = json!(patch);
+    policy["test"] = json!(test);
+    policy["execution"] = json!(execution);
+    policy["approval"] = json!(approval);
+    policy["sections"] = json!(sections);
+    let data = serde_json::to_vec_pretty(&policy)?;
+    node::local_root(&local, &data)?;
+    setup::replace(&local, "worker.json", &policy)?;
+    let owner: String = tx.query_row("SELECT name FROM accounts WHERE owner", [], |r| r.get(0))?;
+    // Refresh owner's workspace tool, diagnostic and command grants cleanly.
+    tx.execute(
+        "DELETE FROM grants WHERE actor=? AND segment='lab' AND worker=?
+         AND (permission IN ('patch','test','approve','output')
+              OR permission LIKE 'inspect-%'
+              OR instr(permission,':')>0)",
+        params![owner, worker],
+    )?;
+    if patch || test || execution != "disabled" {
+        for right in ["approve", "output"] {
+            tx.execute(
+                "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,?)",
+                params![owner, worker, right],
+            )?;
+        }
+    }
+    if patch {
+        tx.execute(
+            "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,'patch')",
+            params![owner, worker],
+        )?;
+    }
+    if test {
+        tx.execute(
+            "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,'test')",
+            params![owner, worker],
+        )?;
+    }
+    for section in sections {
+        let perm = format!("inspect-{section:?}").to_ascii_lowercase();
+        tx.execute(
+            "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,?)",
+            params![owner, worker, perm],
+        )?;
+    }
+    if execution != "disabled" {
+        let specs = browser_profiles::owner_profile_specs(&tx, "lab")?;
+        for (id, sandbox, host, profile_mode) in specs {
+            let has_model: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM grants WHERE actor=? AND segment='lab' AND worker=? AND permission=?)",
+                params![owner, worker, format!("model-{id}")],
+                |r| r.get(0),
+            )?;
+            if !has_model {
+                continue;
+            }
+            let mode = match profile_mode.min(approval) {
+                ApprovalMode::Ask => "ask",
+                ApprovalMode::Task => "task",
+                ApprovalMode::Unattended => "unattended",
+            };
+            if execution == "sandbox" && sandbox {
+                tx.execute(
+                    "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,?)",
+                    params![owner, worker, format!("{mode}-sandbox:{id}")],
+                )?;
+            } else if execution == "host" && host {
+                tx.execute(
+                    "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,?)",
+                    params![owner, worker, format!("{mode}-host:{id}")],
+                )?;
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(feature = "remote-worker")]
 pub(super) async fn supervise(app: &api::App) -> Result<()> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use tokio::sync::watch;
     let mut changes = app.manager.changes.subscribe();
     let mut tasks = futures_util::stream::FuturesUnordered::new();
-    let mut running = HashMap::<String, watch::Sender<bool>>::new();
+    let mut running = HashMap::<String, (String, watch::Sender<bool>)>::new();
     let db = state::open(&app.dir)?;
     loop {
         changes.borrow_and_update();
-        let wanted = db
+        let wanted_dirs: Vec<String> = db
             .prepare("SELECT directory FROM workspaces WHERE directory IS NOT NULL AND enabled")?
             .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<HashSet<String>>>()?;
-        for (key, stop) in &running {
-            if !wanted.contains(key) {
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        let mut wanted = HashMap::new();
+        for key in wanted_dirs {
+            let hash = read(&app.dir.join(&key).join("worker.json"))
+                .map(digest)
+                .unwrap_or_default();
+            wanted.insert(key, hash);
+        }
+        for (key, (hash, stop)) in &running {
+            if wanted.get(key) != Some(hash) {
                 stop.send_replace(true);
             }
         }
-        for key in wanted {
+        for (key, hash) in wanted {
             if running.contains_key(&key) {
                 continue;
             }
             let (stop, mut signal) = watch::channel(false);
-            running.insert(key.clone(), stop);
+            running.insert(key.clone(), (hash, stop));
             tasks.push(async move {
                 if let Err(err)=node::local(&app.dir,&key,&app.hub,&mut signal).await{
                     eprintln!("Workspace offline: {err}");

@@ -106,7 +106,14 @@ export function ProviderEditor(p: { chat: Chat }) {
               {(item) => (
                 <div class="flex items-center gap-2 border-t border-edge pt-3">
                   <div class="min-w-0 flex-1">
-                    <div class="truncate font-medium">{item.id}</div>
+                    <div class="flex items-center gap-2 truncate font-medium">
+                      <span class="truncate">{item.id}</span>
+                      <Show when={item.spec.share_fleet}>
+                        <span class="shrink-0 rounded bg-lilac/15 px-1.5 py-0.5 text-[11px] font-normal text-lilac">
+                          Fleet
+                        </span>
+                      </Show>
+                    </div>
                     <div class="truncate text-xs text-muted">
                       {item.spec.model} · {item.spec.daily_runs} runs/day
                     </div>
@@ -147,7 +154,9 @@ export function ProviderEditor(p: { chat: Chat }) {
           const presets = settings()?.presets
           // A visibility refresh may replace the selected worker object
           // while the user is copying a key. Seed these checkboxes once.
-          const selectedWorkers = current?.workers ?? [c.worker()?.workspace_id]
+          const selectedWorkers = current?.workers ?? bindings()
+          const [sandboxOn, setSandboxOn] = createSignal(!!spec?.sandbox)
+          const [hostOn, setHostOn] = createSignal(!!spec?.host)
           let key!: HTMLInputElement
           return (
             <form
@@ -202,7 +211,13 @@ export function ProviderEditor(p: { chat: Chat }) {
                     context_tokens: Number(data.get("context_tokens")),
                     reply_tokens: Number(data.get("reply_tokens")),
                     read: data.has("read"),
+                    patch: data.has("patch"),
+                    test: data.has("test"),
+                    sandbox: data.has("sandbox"),
+                    host: data.has("host"),
                     usage: data.has("usage"),
+                    command_approval: String(data.get("command_approval") || "ask"),
+                    share_fleet: data.has("share_fleet"),
                   },
                 })
               }}
@@ -356,8 +371,66 @@ export function ProviderEditor(p: { chat: Chat }) {
                   Request streamed token usage
                 </label>
                 <label class="flex items-center gap-2">
-                  <input class="!m-0 !size-4 shrink-0" name="read" type="checkbox" checked={spec?.read} />
+                  <input
+                    class="!m-0 !size-4 shrink-0"
+                    name="read"
+                    type="checkbox"
+                    checked={current ? spec?.read : true}
+                  />
                   Allow workspace reads and send results to this model
+                </label>
+                <label class="flex items-center gap-2">
+                  <input class="!m-0 !size-4 shrink-0" name="patch" type="checkbox" checked={spec?.patch} />
+                  Allow reviewed file edits
+                </label>
+                <label class="flex items-center gap-2">
+                  <input class="!m-0 !size-4 shrink-0" name="test" type="checkbox" checked={spec?.test} />
+                  Allow isolated tests
+                </label>
+                <label class="flex items-center gap-2">
+                  <input
+                    class="!m-0 !size-4 shrink-0"
+                    name="sandbox"
+                    type="checkbox"
+                    checked={sandboxOn()}
+                    onChange={(e) => setSandboxOn(e.currentTarget.checked)}
+                  />
+                  Allow sandbox commands (Docker)
+                </label>
+                <label class="flex items-center gap-2">
+                  <input
+                    class="!m-0 !size-4 shrink-0"
+                    name="host"
+                    type="checkbox"
+                    checked={hostOn()}
+                    onChange={(e) => setHostOn(e.currentTarget.checked)}
+                  />
+                  Allow full host commands
+                </label>
+                <Show when={sandboxOn() || hostOn()}>
+                  <label class="block">
+                    Command approval mode
+                    <select class={input} name="command_approval" value={spec?.command_approval ?? "ask"}>
+                      <option value="ask">Ask every time</option>
+                      <option value="task">Ask once per task</option>
+                      <option value="unattended">Unattended</option>
+                    </select>
+                  </label>
+                </Show>
+                <label class="flex items-start gap-2 border-t border-edge pt-3">
+                  <input
+                    class="!m-0 mt-0.5 !size-4 shrink-0"
+                    name="share_fleet"
+                    type="checkbox"
+                    checked={spec?.share_fleet}
+                  />
+                  <span>
+                    <strong class="font-medium">Share across fleet</strong>
+                    <span class="mt-0.5 block text-xs text-muted">
+                      Make this model available to your other connected machines. Credentials and local
+                      endpoints stay on this machine.
+                    </span>
+                  </span>
                 </label>
                 <fieldset class="space-y-2 border-t border-edge pt-2">
                   <legend class="pr-2 font-medium">Allow in workspaces</legend>

@@ -4,11 +4,12 @@ use super::{
     registry::{self, Role},
     *,
 };
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use tokio::{io::DuplexStream, sync::mpsc, task::JoinSet, time::sleep};
 
 pub(crate) enum Incoming {
     Browser(DuplexStream, Option<String>, Option<u64>),
+    Fleet(DuplexStream, String),
     Client(DuplexStream),
     Peer(DuplexStream),
 }
@@ -16,6 +17,7 @@ pub(crate) enum Incoming {
 pub(crate) fn listen(
     route: Link,
     leases: Arc<hub::LeaseMetrics>,
+    claimed: Arc<AtomicBool>,
 ) -> Result<mpsc::Receiver<Incoming>> {
     let dir = route.dir.clone();
     let guard = lock(&dir)?;
@@ -39,8 +41,12 @@ pub(crate) fn listen(
             let mut retry = presence::Backoff::default();
             loop {
                 let _ = host(&route, &dir, &tx, &changes, &leases, &mut retry).await;
-                eprintln!("Relay disconnected. Check enrollment and connectivity. Retrying.");
-                sleep(retry.next()).await;
+                if claimed.load(Relaxed) {
+                    eprintln!("Relay disconnected. Check enrollment and connectivity. Retrying.");
+                    sleep(retry.next()).await;
+                } else {
+                    sleep(Duration::from_secs(2)).await;
+                }
             }
         };
         tokio::select! {
@@ -91,13 +97,24 @@ async fn host(
                     .and_then(|h|h.to_str().ok()).and_then(|s|s.parse().ok());
                 let principal = request.headers().get("symbiote-account")
                     .and_then(|h|h.to_str().ok()).map(str::to_owned);
+                let is_fleet = request.headers().get("symbiote-fleet")
+                    .and_then(|h|h.to_str().ok()).is_some_and(|v| v == "1");
                 if let Ok((stream, pin)) = mux::Stream::accept(request, reply) {
                     let (dir, changes, tx) = (dir.to_owned(), changes.clone(), tx.clone());
                     let browser = pin == mux::BROWSER && matches!(route.via, Via::Nexus);
+                    let fleet = is_fleet && matches!(route.via, Via::Nexus);
                     streams.spawn(async move {
                         if browser {
                             let (mut pipe, socket) = tokio::io::duplex(MAX_FRAME);
                             if tx.try_send(Incoming::Browser(socket,principal,owner)).is_ok() {
+                                let mut stream = stream;
+                                let _ = tokio::io::copy_bidirectional(&mut stream, &mut pipe).await;
+                            }
+                            return;
+                        }
+                        if fleet {
+                            let (mut pipe, socket) = tokio::io::duplex(MAX_FRAME);
+                            if tx.try_send(Incoming::Fleet(socket, pin)).is_ok() {
                                 let mut stream = stream;
                                 let _ = tokio::io::copy_bidirectional(&mut stream, &mut pipe).await;
                             }

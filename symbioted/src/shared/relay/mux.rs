@@ -94,16 +94,36 @@ impl Stream {
     }
 
     pub async fn open(sender: Sender, pin: &str) -> Result<Self> {
-        Self::open_as(sender, pin, None, None).await
+        Self::open_inner(sender, pin, None, None, false).await
     }
 
+    #[allow(dead_code)]
+    pub(super) async fn open_fleet(sender: Sender, pin: &str) -> Result<Self> {
+        Self::open_inner(sender, pin, None, None, true).await
+    }
+
+    #[allow(dead_code)]
     pub(super) async fn open_as(
         sender: Sender,
         pin: &str,
         principal: Option<&str>,
         owner_until: Option<i64>,
     ) -> Result<Self> {
+        Self::open_inner(sender, pin, principal, owner_until, false).await
+    }
+
+    async fn open_inner(
+        sender: Sender,
+        pin: &str,
+        principal: Option<&str>,
+        owner_until: Option<i64>,
+        fleet: bool,
+    ) -> Result<Self> {
         let mut request = Request::post("https://device.symbiote.invalid/link").header(PIN, pin);
+        if fleet {
+            ensure!(pin != BROWSER, "unexpected fleet browser pin");
+            request = request.header("symbiote-fleet", "1");
+        }
         if let Some(value) = principal {
             ensure!(pin == BROWSER, "unexpected browser principal");
             request = request.header("symbiote-account", value);

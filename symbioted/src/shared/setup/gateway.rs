@@ -1,5 +1,5 @@
 use super::*;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 fn config(dir: &Path) -> Result<Value> {
     state::config_value(dir)
@@ -113,7 +113,7 @@ pub(in crate::shared) fn initialize(dir: &Path, input: &Value) -> Result<Value> 
     if network == Network::Nexus {
         save_nexus(dir, &agent, true)?;
     }
-    identity(dir, &ip.to_string())?;
+    create_identity(dir, &ip.to_string())?;
     let invite = state::administer(dir, "bootstrap", &[owner])?;
     create(
         &dir.join("gateway.json"),
@@ -141,7 +141,14 @@ fn local_workspace(dir: &Path, input: &Value) -> Result<Value> {
         return Ok(json!({}));
     }
     let folder = Path::new(field(input, "workspace")?);
-    let id = workspaces::attach(dir, &mut db, folder, Some(worker), input["sandbox"] == true)?;
+    let id = workspaces::attach(
+        dir,
+        &mut db,
+        folder,
+        Some(worker),
+        None,
+        input["sandbox"] == true,
+    )?;
     Ok(json!({"id":id}))
 }
 
@@ -214,17 +221,6 @@ fn add_profile(dir: &Path, input: &Value) -> Result<Value> {
     Ok(json!({}))
 }
 
-fn route(dir: &Path) -> Result<Route> {
-    let link = dir.join("link");
-    relay::Link::load(link.to_str().context("Invalid path")?, true)?;
-    let cfg: Value = serde_json::from_slice(&read(&link.join("link.json"))?)?;
-    Ok(Route {
-        address: serde_json::from_value(cfg["address"].clone())?,
-        relay: URL.encode(cert(&link.join("relay.pem"))?),
-        agent: URL.encode(cert(&link.join("identity.pem"))?),
-    })
-}
-
 pub(super) fn allow_link(dir: &Path, role: &str, link: &str, pin: &str) -> Result<()> {
     let tmp = dir.join(Uuid::new_v4().to_string());
     create(&tmp, link.as_bytes())?;
@@ -241,120 +237,9 @@ pub(in crate::shared) fn approve(dir: &Path, input: &Value, preview: bool) -> Re
     if field(input, "code")?.trim().starts_with("sym1-client-") {
         return client::approve(dir, input, preview);
     }
-    let (request, check) = decode_code::<WorkerRequest>("worker", input)?;
-    let worker = &request.worker;
-    name(worker)?;
-    ensure!(!worker.starts_with("phone-"), "Reserved worker name");
-    let certificate = CertificateDer::from(URL.decode(request.certificate)?);
-    let pin = digest(&certificate);
-    let link = pem(&request.link)?;
-    let link_pin = digest(URL.decode(&request.link)?);
-    ensure!(pin != link_pin, "Use separate worker and link identities");
-    if preview {
-        return Ok(json!({"worker":worker,"check":check}));
-    }
-    ensure!(input["check"] == check, "Verify the request on the worker");
-    let cfg = state::config(dir)?;
-    let mut db = state::init(dir)?;
-    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let invite = state::token();
-    let expires = now() + 600_000;
-    let prior: Option<(String, bool)> = tx
-        .query_row(
-            "SELECT fingerprint,invite IS NOT NULL FROM workers WHERE name=?",
-            [worker],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    if request.add_publisher {
-        // The owner reviews the full new provider fingerprint on both machines.
-        // No new workspace, invitation or network route is granted here.
-        ensure!(
-            input["publish"] == true && prior.as_ref() == Some(&(pin.clone(), false)),
-            "Approve publishing for the original machine"
-        );
-    } else if let Some((old, pending)) = &prior {
-        ensure!(
-            *pending && old == &pin,
-            "Already paired or name in use. Choose another worker name"
-        );
-        tx.execute(
-            "UPDATE workers SET invite=?,expires=? WHERE name=?",
-            params![digest(&invite), expires as i64, worker],
-        )?;
-    } else {
-        let der = state::checked_identity(&tx, dir, certificate, &pin, false)?;
-        tx.execute(
-            "INSERT INTO workers(name,fingerprint,cert,invite,expires) VALUES(?,?,?,?,?)",
-            params![worker, pin, der.as_ref(), digest(&invite), expires as i64],
-        )?;
-    }
-    if tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM settings WHERE name='desktop-owner')",
-        [],
-        |r| r.get::<_, bool>(0),
-    )? && prior.is_none()
-    {
-        workspaces::grant_owner(&tx, worker)?;
-    }
-    let provider_account = if input["publish"] == true {
-        let der = CertificateDer::from(URL.decode(request.provider)?);
-        let pin = digest(&der);
-        ensure!(pin != link_pin, "Provider key must be separate");
-        let current=tx.query_row("SELECT fingerprint FROM machine_providers m JOIN providers p ON p.name=m.provider WHERE m.machine=?",[worker],|r|r.get::<_,String>(0)).optional()?;
-        if let Some(current) = current {
-            ensure!(current == pin, "Provider identity changed");
-        } else {
-            let der = state::checked_identity(&tx, dir, der, &pin, true)?;
-            tx.execute(
-                "INSERT INTO providers(name,fingerprint,cert) VALUES(?,?,?)",
-                params![worker, pin, der.as_ref()],
-            )?;
-            tx.execute("INSERT INTO machine_providers VALUES(?1,?1)", [worker])?;
-        }
-        let account: String =
-            tx.query_row("SELECT uid FROM accounts WHERE owner", [], |r| r.get(0))?;
-        tx.execute(
-            "INSERT OR IGNORE INTO provider_grants VALUES(?,?)",
-            params![worker, account],
-        )?;
-        Some(account.parse()?)
-    } else {
-        tx.execute("DELETE FROM machine_providers WHERE machine=?", [worker])?;
-        None
-    };
-    cfg.network.validate(cfg.ip)?;
-    let mut nexus_agent = None;
-    let mut route = None;
-    if cfg.network == Network::Nexus {
-        relay::Link::managed(dir, true)?;
-        nexus_agent = Some(URL.encode(cert(&dir.join("link/identity.pem"))?));
-    } else if input["relay"] == true {
-        ensure!(
-            cfg.network == Network::Tailscale,
-            "This mode requires a direct connection"
-        );
-        route = Some(self::route(dir)?);
-    }
-    if !request.add_publisher && (nexus_agent.is_some() || route.is_some()) {
-        allow_link(dir, "peer", &link, &link_pin)?;
-    }
-    let value = encode(
-        "approval",
-        &Approval {
-            provider_account,
-            network: cfg.network,
-            nexus_agent,
-            request: check,
-            certificate: URL.encode(cert(&dir.join("identity.pem"))?),
-            gateway: SocketAddrV4::new(cfg.ip, cfg.workers_port),
-            expires,
-            invite,
-            route,
-        },
-    )?;
-    tx.commit()?;
-    Ok(value)
+    bail!(
+        "Worker-only pairing has been retired. Run `symbioted up` on each machine to join Nexus directly."
+    )
 }
 
 fn access(dir: &Path, input: &Value) -> Result<Value> {

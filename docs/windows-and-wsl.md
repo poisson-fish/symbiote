@@ -2,7 +2,13 @@
 
 ## Host a native gateway
 
-The Windows x64 gateway runs in PowerShell without WSL. This preview has been cross-compiled. Verify it on Windows with disposable state before relying on it. The signed alpha.1 Windows packages predate the gateway. With a full build that includes `symbioted.exe`, start in the extracted program folder and skip the build steps.
+The Windows x64 unified agent runs in PowerShell without WSL. With a full build that includes `symbioted.exe`, extract the archive and run:
+
+```powershell
+.\symbioted.exe up
+```
+
+On first launch, `symbioted.exe up` initializes an owner-only state directory at `$HOME\.symbiote` and prints a one-use Nexus registration link (`https://symbiote.nexus/#connect=...`). Click the link in your browser to connect the machine to your Nexus account, then attach folders, configure permissions or PowerShell/Docker commands, and add local or API models (optionally shared across your fleet) directly in Nexus.
 
 To build from this checkout, use Rust 1.93 or later with the x64 MSVC toolchain and Visual Studio C++ build tools, plus Node.js 24 and npm. From the repository root run the following commands.
 
@@ -10,25 +16,23 @@ To build from this checkout, use Rust 1.93 or later with the x64 MSVC toolchain 
 rustup target add wasm32-unknown-unknown
 npm --prefix web ci
 npm --prefix web run build
-cargo build --locked --release -p symbioted --no-default-features --features gateway
+cargo build --locked --release -p symbioted
 Set-Location .\target\release
 ```
 
-Choose a [connection mode](gateway.md#choose-a-connection). Use an ordinary Windows account, a fixed local NTFS drive and an existing trusted parent outside all worker projects. Let setup create the state directory with its owner-only access control list.
+For offline, LAN, or Tailscale setups without Nexus, use an ordinary Windows account on a fixed local NTFS drive and run guided setup:
 
 ```powershell
 .\symbioted.exe shared setup-gateway "$HOME\.symbiote-gateway"
 ```
 
-Open the one-use link on this machine. Choose from local, LAN, Nexus relay and Tailscale modes. For Nexus, register each device from setup. For Tailscale only, create the trusted HTTPS chain `https.pem` and private key `https.key` inside the new directory. If using Tailscale certificates, run the command shown in setup from that directory in a second PowerShell window. New files should inherit access for your account alone. Moving a file from another directory can preserve its old permissions. Keep API key files private too.
-
-Continue with [guided setup](gateway.md#guided-setup) to choose the model, pair a worker, grant access and [connect your Nexus account](gateway.md#chat-in-nexus) or register a local passkey. For later starts run the command below or [install a logon task](operations.md#build-and-install).
+Open the one-use link on this machine. Choose from local, LAN, Nexus relay and Tailscale modes. For Tailscale only, create the trusted HTTPS chain `https.pem` and private key `https.key` inside the new directory. For later starts of a standalone gateway run the command below or [install a logon task](operations.md#build-and-install).
 
 ```powershell
 .\symbioted.exe shared serve "$HOME\.symbiote-gateway"
 ```
 
-Nexus relay starts automatically with its saved settings. For an older self-hosted private relay append `--relay "$HOME\.symbiote-gateway\link"`. Windows supports the gateway side of relay connections. The terminal's local `relay-client` socket and the separate outbound provider role require Unix. The preview worker supports both PowerShell and a disposable sandbox.
+Windows supports unified Nexus-managed agents (`symbioted.exe up`) as well as direct gateways and optional host PowerShell or Docker sandbox commands. The terminal's local `relay-client` socket and the separate outbound provider role require Unix.
 
 ## Use the terminal locally
 
@@ -41,19 +45,13 @@ With the full preview bundle, open PowerShell in the extracted folder. Use a loc
 
 The terminal connects to its own child process through anonymous pipes. Standalone Windows workspace tools allow reads and inspection. For agent commands, use an enrolled worker.
 
-## Choose a worker
+## Agent commands on Windows
 
-With the preview bundle use your normal Windows account and a separate worker state folder.
+After running `.\symbioted.exe up` and linking your Windows machine in Nexus, attach a project folder under **Overview → Add folder**, then open **Permissions** for that workspace.
 
-```powershell
-.\symbiote-worker.exe shared setup-worker "$HOME\.symbiote-worker"
-```
+For [agent commands](gateway.md#agent-commands), choose **Full host** and **Ask every time** on the workspace and enable host commands on the model profile. Ask the agent to run `Get-Location` in Windows PowerShell. Check the exact script before approving it. PowerShell runs without a profile or interactive input and has your Windows account’s permissions, which can read or change Symbiote files owned by that account.
 
-To build the worker separately, run `cargo build --locked --release -p symbioted --no-default-features --features remote-worker` from source. Copy its `target\release\symbioted.exe` to `symbiote-worker.exe` before building the gateway into the same directory.
-
-For [agent commands](gateway.md#agent-commands), choose **Full host** and **Ask every time** on the worker and gateway and enable host commands on the model profile. Ask the agent to run `Get-Location` in Windows PowerShell. Check the exact script before approving it. PowerShell runs without a profile or interactive input and has the worker account’s permissions. The gateway, worker and their credentials can live under your usual account. Full host commands can read or change that account’s Symbiote files.
-
-Choose **Sandbox** on both sides for disposable Linux shell commands. This needs Docker with Linux containers and the local Debian image. The Linux paired interactive terminal and isolated Python test runner remain separate features. A WSL 2 worker is optional for those workflows.
+Choose **Sandbox** for disposable Linux shell commands. This needs Docker Desktop with Linux containers and the local `debian:bookworm-slim` image. The Linux paired interactive terminal and isolated Python test runner remain Linux features; run the Linux GNU package inside WSL 2 if you need them.
 
 The Windows binaries have been cross-compiled. Native installation, access controls and WSL networking have yet to be verified on physical devices.
 

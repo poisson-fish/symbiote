@@ -39,8 +39,22 @@ struct Spec {
     context_tokens: u32,
     reply_tokens: u32,
     daily_runs: u32,
+    #[serde(default)]
     read: bool,
+    #[serde(default)]
+    patch: bool,
+    #[serde(default)]
+    test: bool,
+    #[serde(default)]
+    sandbox: bool,
+    #[serde(default)]
+    host: bool,
+    #[serde(default)]
     usage: bool,
+    #[serde(default)]
+    command_approval: ApprovalMode,
+    #[serde(default)]
+    share_fleet: bool,
 }
 
 impl Spec {
@@ -56,13 +70,26 @@ impl Spec {
         if self.read {
             features.push("read");
         }
+        if self.patch {
+            features.push("patch");
+        }
+        if self.test {
+            features.push("test");
+        }
+        if self.sandbox {
+            features.push("sandbox");
+        }
+        if self.host {
+            features.push("host");
+        }
+        let workspace_data = self.read || self.patch || self.test || self.sandbox || self.host;
         if self.usage {
             features.push("usage");
         }
         let mut profile = json!({
             "endpoint": self.endpoint, "destination": self.destination, "model": self.model,
             "context_tokens": self.context_tokens, "features": features,
-            "outbound": if self.read { "workspace" } else { "prompt_only" },
+            "outbound": if workspace_data { "workspace" } else { "prompt_only" },
             "limits": {"reply_tokens": self.reply_tokens, "run_tokens":self.context_tokens}
         });
         if let Some(key) = key {
@@ -72,13 +99,101 @@ impl Spec {
     }
 }
 
+pub(super) struct SharedProfile {
+    pub id: String,
+    pub profile: crate::protocol::provider::PublicProfile,
+    pub limits: crate::agent::Limits,
+    pub revision: String,
+    pub daily_runs: u32,
+}
+
+pub(super) fn shared_for_fleet(dir: &Path, db: &Connection) -> Result<Vec<SharedProfile>> {
+    use crate::agent::Provider;
+    let mut stmt =
+        db.prepare("SELECT id,config,key_id,binding FROM browser_profiles ORDER BY id")?;
+    let mut rows = stmt.query([])?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let raw: String = row.get(1)?;
+        let key: Option<String> = row.get(2)?;
+        let binding: String = row.get(3)?;
+        let Ok(spec) = serde_json::from_str::<Spec>(&raw) else {
+            continue;
+        };
+        if !spec.share_fleet {
+            continue;
+        }
+        let Ok(model) = spec.build(dir, &id, key.as_deref()) else {
+            continue;
+        };
+        let revision = digest(serde_json::to_vec(&(binding, model.scope()))?);
+        let limits = model.limits();
+        items.push(SharedProfile {
+            id,
+            profile: model.profile,
+            limits,
+            revision,
+            daily_runs: spec.daily_runs,
+        });
+    }
+    Ok(items)
+}
+
+pub(super) fn resolve_fleet(
+    dir: &Path,
+    db: &Connection,
+    id: &str,
+) -> Result<(ChatCompletions, u32, String)> {
+    use crate::agent::Provider;
+    let (raw, key, binding): (String, Option<String>, String) = db.query_row(
+        "SELECT config,key_id,binding FROM browser_profiles WHERE id=?",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let spec: Spec = serde_json::from_str(&raw)?;
+    ensure!(spec.share_fleet, "profile not shared with fleet");
+    let model = spec.build(dir, id, key.as_deref())?;
+    let revision = digest(serde_json::to_vec(&(binding, model.scope()))?);
+    Ok((model, spec.daily_runs, revision))
+}
+
+pub(super) fn has_fleet_profiles(db: &Connection) -> Result<bool> {
+    let mut stmt = db.prepare("SELECT config FROM browser_profiles")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        if serde_json::from_str::<Spec>(&raw).is_ok_and(|s| s.share_fleet) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(feature = "remote-worker")]
+pub(super) fn owner_profile_specs(
+    db: &Connection,
+    segment: &str,
+) -> Result<Vec<(String, bool, bool, ApprovalMode)>> {
+    let mut stmt = db.prepare("SELECT id,config FROM browser_profiles WHERE segment=?")?;
+    let mut rows = stmt.query([segment])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let raw: String = row.get(1)?;
+        if let Ok(spec) = serde_json::from_str::<Spec>(&raw) {
+            out.push((id, spec.sandbox, spec.host, spec.command_approval));
+        }
+    }
+    Ok(out)
+}
+
 // Keep each in-flight request tied to the settings and key it started
 // with. The session itself may survive limit changes and key rotations.
 pub(super) fn version(db: &Connection, client: &Client, id: &str) -> Result<String> {
     Ok(db.query_row(
-        "SELECT version FROM browser_profiles b JOIN accounts a ON b.uid=a.uid
-         WHERE a.owner AND a.name=? AND b.segment=? AND b.id=?",
-        params![client.actor, client.segment, id],
+        "SELECT version FROM browser_profiles WHERE segment=? AND id=?",
+        params![client.segment, id],
         |r| r.get(0),
     )?)
 }
@@ -90,9 +205,8 @@ pub(super) fn resolve(
     id: &str,
 ) -> Result<(ChatCompletions, u32, String)> {
     let (raw, key, binding): (String, Option<String>, String) = db.query_row(
-        "SELECT config,key_id,binding FROM browser_profiles b JOIN accounts a ON b.uid=a.uid
-         WHERE a.owner AND a.name=? AND b.segment=? AND b.id=?",
-        params![client.actor, client.segment, id],
+        "SELECT config,key_id,binding FROM browser_profiles WHERE segment=? AND id=?",
+        params![client.segment, id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     let spec: Spec = serde_json::from_str(&raw)?;
@@ -234,7 +348,7 @@ pub(super) async fn change(
     headers: HeaderMap,
     Json(input): Json<Change>,
 ) -> Result<StatusCode, StatusCode> {
-    if app.manager.desktop || !app.cfg.browser_providers {
+    if app.manager.managed || !app.cfg.browser_providers {
         return Err(StatusCode::FORBIDDEN);
     }
     let (mut db, c) = app.client(&headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
@@ -264,7 +378,7 @@ pub(super) fn managed_change(
     check: impl FnOnce(&Connection) -> Result<()>,
 ) -> Result<()> {
     ensure!(
-        app.manager.desktop
+        app.manager.managed
             && app.cfg.browser_providers
             && !app.cfg.profiles.contains_key(&input.id),
         "Provider changes disabled"
@@ -320,17 +434,26 @@ fn apply_checked(
             params![permission,format!(":{id}")], |r|r.get::<_,bool>(0))?, "Name reserved or limit reached");
     }
     tx.execute(
-        "DELETE FROM grants WHERE actor=? AND segment=? AND permission=?",
-        params![c.actor, c.segment, permission],
+        "DELETE FROM grants WHERE actor=? AND segment=? AND (permission=? OR substr(permission,instr(permission,':'))=?)",
+        params![c.actor, c.segment, permission, format!(":{id}")],
     )?;
     let mut new_key = None;
     if input.remove {
         ensure!(existing.is_some(), "Unknown profile");
+        tx.execute(
+            "DELETE FROM grants WHERE segment=? AND (permission=? OR substr(permission,instr(permission,':'))=?)",
+            params![c.segment, permission, format!(":{id}")],
+        )?;
         tx.execute("DELETE FROM browser_profiles WHERE id=?", [&id])?;
     } else {
         let spec = input.spec.context("Missing configuration")?;
         let workers = input.workers.context("Select workspaces")?;
         ensure!(workers.len() <= 256, "Select workspaces");
+        let mode = match spec.command_approval {
+            ApprovalMode::Ask => "ask",
+            ApprovalMode::Task => "task",
+            ApprovalMode::Unattended => "unattended",
+        };
         for binding in workers {
             let worker: String = tx.query_row(
                 "SELECT name FROM available_workspaces WHERE binding=?",
@@ -346,6 +469,26 @@ fn apply_checked(
                 "INSERT INTO grants VALUES(?,?,?,?)",
                 params![c.actor, c.segment, worker, permission],
             )?;
+            if spec.sandbox || spec.host {
+                for extra in ["approve", "output"] {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO grants VALUES(?,?,?,?)",
+                        params![c.actor, c.segment, worker, extra],
+                    )?;
+                }
+                if spec.sandbox {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO grants VALUES(?,?,?,?)",
+                        params![c.actor, c.segment, worker, format!("{mode}-sandbox:{id}")],
+                    )?;
+                }
+                if spec.host {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO grants VALUES(?,?,?,?)",
+                        params![c.actor, c.segment, worker, format!("{mode}-host:{id}")],
+                    )?;
+                }
+            }
         }
         if let Some((raw, _, _)) = &existing {
             let old: Spec = serde_json::from_str(raw)?;
@@ -472,7 +615,7 @@ mod tests {
         let info = settings(&db, &ari)?;
         assert!(!info.to_string().contains("fixture-private-key"));
         assert_eq!(info["profiles"][0]["has_key"], true);
-        assert!(resolve(dir, &db, &sam, "web-local").is_err());
+        assert!(resolve(dir, &db, &ari, "web-local").is_ok());
         let prior = version(&db, &ari, "web-local")?;
         let (_, quota, binding) = resolve(dir, &db, &ari, "web-local")?;
         assert_eq!(quota, 7);

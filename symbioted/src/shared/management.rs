@@ -1,17 +1,20 @@
-//! Opt-in desktop mode. All gateway operations share the browser's inner TLS
-//! session. No loopback HTTP server, configurable executable, path or raw RPC.
+//! Nexus-managed agent mode. All configuration runs through the owner's
+//! encrypted Nexus browser session with no local setup server required.
 use super::*;
-use base64::{
-    Engine,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
-};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::sync::{Arc, Mutex};
+#[cfg(feature = "remote-worker")]
+use std::sync::Mutex;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::watch;
 
-const MARKER: &str = "desktop-owner";
-const WINDOW: u64 = 600_000;
+const MARKER: &str = "managed-owner";
+const LEGACY_MARKER: &str = "desktop-owner";
+const CLAIM_WINDOW: u64 = 3_600_000;
 
 fn helper() -> Result<PathBuf> {
     let binary = std::env::current_exe()?;
@@ -22,11 +25,17 @@ fn helper() -> Result<PathBuf> {
     }))
 }
 
-// The helper is bundled with the daemon and owned by the device user. It
-// opens the web UI and handles only OS confirmation and folder selection.
-pub(super) fn desktop(dir: &Path) -> Result<()> {
-    if std::env::var_os("SYMBIOTE_DESKTOP_PIPE").is_some() {
-        // The launcher exclusively owns the write end. No periodic heartbeat.
+fn hostname() -> String {
+    sysinfo::System::host_name()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.chars().count() <= 64)
+        .unwrap_or_else(|| "Symbiote Agent".to_owned())
+}
+
+// One-command startup for both CLI (`symbioted up`) and optional desktop app.
+// Fresh state initializes automatically and prints a single-use Nexus register URL.
+pub(super) fn up(dir: &Path, root: Option<PathBuf>, desktop_app: bool) -> Result<()> {
+    if desktop_app && std::env::var_os("SYMBIOTE_DESKTOP_PIPE").is_some() {
         std::thread::spawn(|| {
             use std::io::Read;
             let _ = std::io::stdin().read_exact(&mut [0u8]);
@@ -34,10 +43,18 @@ pub(super) fn desktop(dir: &Path) -> Result<()> {
         });
     }
     let _start = lock(&private_dir(&dir.join("setup"))?)?;
-    ensure!(
-        helper()?.is_file(),
-        "Desktop app is missing its permission helper"
-    );
+    if desktop_app {
+        ensure!(
+            helper()?.is_file(),
+            "Desktop app is missing its permission helper"
+        );
+    }
+    if let Some(ref browse_root) = root {
+        ensure!(
+            browse_root.is_dir(),
+            "Browse root must be an existing directory"
+        );
+    }
     let link = private_dir(&dir.join("link"))?;
     let fresh = !dir.join("gateway.json").try_exists()?;
     if fresh {
@@ -47,9 +64,7 @@ pub(super) fn desktop(dir: &Path) -> Result<()> {
                 && !dir.join("browser.json").try_exists()?,
             "Existing installation requires recovery"
         );
-        if !link.join("identity.pem").try_exists()? {
-            relay::cli(&link, "relay-identity", &[])?;
-        }
+        relay::ensure_identity(&link)?;
         setup::gateway::initialize(
             dir,
             &json!({"network":"nexus","owner":"owner","browser_providers":true}),
@@ -59,7 +74,7 @@ pub(super) fn desktop(dir: &Path) -> Result<()> {
     let cfg: state::Config = state::config(dir)?;
     ensure!(
         cfg.network == Network::Nexus,
-        "Keep the original network mode"
+        "Use a fresh directory or Nexus relay mode for `symbioted up`"
     );
     let mut db = state::init(dir)?;
     let tx = db.transaction()?;
@@ -75,30 +90,50 @@ pub(super) fn desktop(dir: &Path) -> Result<()> {
             "INSERT INTO settings SELECT ?,uid FROM accounts WHERE owner",
             [MARKER],
         )?;
-        tx.execute("INSERT INTO settings VALUES('desktop-unclaimed','1')", [])?;
-    }
-    ensure!(
-        enabled(&tx)?,
-        "Use a fresh desktop installation or upgrade from the original computer"
-    );
-    let pending = unclaimed(&tx)?;
-    if pending {
+        tx.execute("INSERT INTO settings VALUES('claim-unclaimed','1')", [])?;
+    } else if !enabled(&tx)? {
+        // Upgrade an existing Nexus-mode installation into Nexus-managed mode.
         tx.execute(
-            "INSERT OR REPLACE INTO settings VALUES('desktop-until',?)",
-            [(now() + WINDOW).to_string()],
+            "INSERT OR IGNORE INTO settings SELECT ?,uid FROM accounts WHERE owner",
+            [MARKER],
         )?;
+        let linked: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM nexus_access)", [], |r| {
+            r.get(0)
+        })?;
+        if !linked {
+            tx.execute(
+                "INSERT OR IGNORE INTO settings VALUES('claim-unclaimed','1')",
+                [],
+            )?;
+        }
     }
+    ensure!(enabled(&tx)?, "Owner account missing from agent state");
+    let pending = unclaimed(&tx)?;
+    let claim_secret = if pending {
+        let secret = state::token();
+        tx.execute(
+            "INSERT OR REPLACE INTO settings VALUES('claim-secret',?)",
+            [digest(&secret)],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO settings VALUES('claim-until',?)",
+            [(now() + CLAIM_WINDOW).to_string()],
+        )?;
+        Some(secret)
+    } else {
+        None
+    };
     tx.commit()?;
     let origin = relay::nexus_origin()?;
-    let url = if pending {
+    let url = if let Some(secret) = claim_secret {
         let certificate = URL_SAFE_NO_PAD.encode(cert(&link.join("identity.pem"))?);
-        format!("{origin}/#connect=gateway.{certificate}")
+        format!("{origin}/#connect=gateway.{certificate}.{secret}")
     } else {
         let principal: Option<String> = db
             .query_row(
                 "SELECT principal FROM nexus_access n JOIN settings s ON s.value=n.uid
-             WHERE s.name=? AND n.origin=?",
-                params![MARKER, origin],
+                 WHERE s.name IN (?,?) AND n.origin=?",
+                params![MARKER, LEGACY_MARKER, origin],
                 |r| r.get(0),
             )
             .optional()?;
@@ -108,7 +143,18 @@ pub(super) fn desktop(dir: &Path) -> Result<()> {
         }
     };
     drop(db);
-    if pending || std::env::var_os("SYMBIOTE_BACKGROUND").is_none() {
+    if pending {
+        println!(
+            "Symbiote agent started ({})\nRegister this agent in Nexus:\n  {url}\nWaiting for Nexus registration...",
+            dir.display()
+        );
+    } else {
+        println!(
+            "Symbiote agent running ({})\nOpen in Nexus:\n  {url}",
+            dir.display()
+        );
+    }
+    if desktop_app && (pending || std::env::var_os("SYMBIOTE_BACKGROUND").is_none()) {
         ensure!(
             std::process::Command::new(helper()?)
                 .args(["open", &url])
@@ -120,138 +166,133 @@ pub(super) fn desktop(dir: &Path) -> Result<()> {
     }
     drop(guard);
     drop(_start);
-    runtime()?.block_on(api::serve(dir.to_owned(), None, false))
+    runtime()?.block_on(api::serve_managed(dir.to_owned(), root, desktop_app))
 }
 
-fn enabled(db: &Connection) -> Result<bool> {
-    Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM settings s JOIN accounts a ON a.uid=s.value WHERE s.name=? AND a.owner)",[MARKER],|r|r.get(0))?)
+pub(super) fn enabled(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings s JOIN accounts a ON a.uid=s.value
+         WHERE s.name IN (?,?) AND a.owner)",
+        params![MARKER, LEGACY_MARKER],
+        |r| r.get(0),
+    )?)
 }
+
 pub(super) fn unclaimed(db: &Connection) -> Result<bool> {
     Ok(db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM settings WHERE name='desktop-unclaimed')",
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE name IN ('claim-unclaimed','desktop-unclaimed'))",
         [],
         |r| r.get(0),
     )?)
 }
+
 pub(super) fn pending(db: &Connection) -> Result<bool> {
-    Ok(enabled(db)? && unclaimed(db)? && db.query_row("SELECT EXISTS(SELECT 1 FROM settings WHERE name='desktop-until' AND CAST(value AS INTEGER)>?)",[now() as i64],|r|r.get::<_,bool>(0))?)
+    Ok(enabled(db)?
+        && unclaimed(db)?
+        && db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM settings
+             WHERE name IN ('claim-until','desktop-until') AND CAST(value AS INTEGER)>?)",
+            [now() as i64],
+            |r| r.get::<_, bool>(0),
+        )?)
+}
+
+pub(super) fn require_verified(db: &Connection) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE name='require-verified' AND value='on')",
+        [],
+        |r| r.get(0),
+    )?)
 }
 
 pub(super) struct Manager {
-    pub desktop: bool,
+    pub managed: bool,
+    pub native_picker: bool,
+    pub claimed: Arc<AtomicBool>,
+    pub browse_root: Option<PathBuf>,
     pub changes: watch::Sender<u64>,
     writer: tokio::sync::Mutex<()>,
-    prompt: Arc<Mutex<Option<std::time::Instant>>>,
+    #[cfg(feature = "remote-worker")]
+    prompt: Arc<Mutex<()>>,
 }
+
 impl Manager {
-    pub fn new(db: &Connection) -> Result<Self> {
+    pub fn new(db: &Connection, browse_root: Option<PathBuf>, desktop_app: bool) -> Result<Self> {
+        let managed = enabled(db)?;
+        let is_claimed = !unclaimed(db)?;
+        let native_picker = desktop_app && helper().is_ok_and(|p| p.is_file());
         Ok(Self {
-            desktop: db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM settings WHERE name=?)",
-                [MARKER],
-                |r| r.get(0),
-            )?,
+            managed,
+            native_picker,
+            claimed: Arc::new(AtomicBool::new(is_claimed)),
+            browse_root,
             changes: watch::channel(0).0,
             writer: Default::default(),
+            #[cfg(feature = "remote-worker")]
             prompt: Default::default(),
         })
     }
+
     pub fn changed(&self) {
         self.changes.send_modify(|v| *v += 1);
     }
-    async fn ask(&self, action: &'static str, code: String) -> Result<String> {
+
+    #[cfg(feature = "remote-worker")]
+    async fn native_folder(&self) -> Result<String> {
+        ensure!(self.native_picker, "Native folder picker unavailable");
         let prompt = self.prompt.clone();
         let mut task = tokio::task::spawn_blocking(move || -> Result<String> {
-            let mut previous = prompt
+            let _lock = prompt
                 .try_lock()
-                .map_err(|_| anyhow::anyhow!("Approval in progress"))?;
-            if action == "trust" {
-                ensure!(
-                    previous.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)),
-                    "Wait before asking again"
-                );
-                *previous = Some(std::time::Instant::now());
-            }
+                .map_err(|_| anyhow::anyhow!("Folder picker already open"))?;
             let reply = std::process::Command::new(helper()?)
-                .args([action, &code])
+                .args(["folder", "00000000"])
                 .output()?;
             ensure!(
                 reply.status.success() && reply.stdout.len() <= 8192,
-                "Permission declined"
+                "Folder selection cancelled"
             );
             let value = String::from_utf8(reply.stdout)?;
-            if action == "trust" && value.trim() == "allow" {
-                *previous = None;
-            }
-            // Strip only the helper's record separator. A path can end in a newline.
             Ok(value.strip_suffix('\n').unwrap_or(&value).to_owned())
         });
         tokio::time::timeout(Duration::from_secs(100), &mut task).await??
     }
 }
 
-// A domain-separated signature on the TLS exporter is never a chat proof.
-// The key is checked against the live owner grant at each use.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Proof {
-    public: String,
-    signature: String,
-}
-impl Proof {
-    pub fn verify(&self, challenge: &[u8]) -> Result<String> {
-        let public = STANDARD.decode(&self.public)?;
-        let data = [b"Symbiote management v1\0".as_slice(), challenge].concat();
-        ring::signature::UnparsedPublicKey::new(&ring::signature::ECDSA_P256_SHA256_FIXED, &public)
-            .verify(&data, &STANDARD.decode(&self.signature)?)
-            .map_err(|_| anyhow::anyhow!("Invalid management proof"))?;
-        Ok(digest(public))
-    }
-}
-fn add_key(db: &Connection, client: &str, key: &str) -> Result<()> {
-    ensure!(
-        db.query_row("SELECT count(*) FROM management_keys", [], |r| r
-            .get::<_, i64>(0))?
-            < 32,
-        "Too many browsers"
-    );
-    db.execute(
-        "INSERT INTO management_keys VALUES(?,?,?)",
-        params![client, key, now() as i64],
-    )?;
-    Ok(())
-}
-pub(super) async fn activate(app: &api::App, scope: &str, key: &str, fresh: u64) -> Result<()> {
-    ensure!(
-        fresh >= now() && pending(&state::open(&app.dir)?)?,
-        "Reopen the desktop app or sign in again"
-    );
-    ensure!(
-        app.manager.ask("trust", key[..8].to_owned()).await? == "allow",
-        "Declined"
-    );
+pub(super) fn activate(app: &api::App, scope: &str, claim_secret: &str) -> Result<()> {
     let mut db = state::open(&app.dir)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    ensure!(fresh >= now() && pending(&tx)?, "Approval expired");
+    ensure!(
+        pending(&tx)?,
+        "Registration expired. Restart `symbioted up` for a new link."
+    );
+    let expected: String = tx
+        .query_row(
+            "SELECT value FROM settings WHERE name='claim-secret'",
+            [],
+            |r| r.get(0),
+        )
+        .context("Missing registration secret")?;
+    ensure!(
+        claim_secret.len() == 64 && digest(claim_secret) == expected,
+        "Invalid registration link"
+    );
     let origin = relay::nexus_origin()?;
     let actor: String = tx.query_row("SELECT name FROM accounts WHERE owner", [], |r| r.get(0))?;
     ensure!(
-        !tx.query_row("SELECT EXISTS(SELECT 1 FROM nexus_access)", [], |r| r
-            .get::<_, bool>(0))?,
+        !tx.query_row("SELECT EXISTS(SELECT 1 FROM nexus_access)", [], |r| {
+            r.get::<_, bool>(0)
+        })?,
         "Already linked"
     );
     hosted::set_access(&tx, &origin, &actor, scope)?;
-    let client: String = tx.query_row(
-        "SELECT client FROM nexus_access WHERE principal=?",
-        [scope],
-        |r| r.get(0),
-    )?;
-    add_key(&tx, &client, key)?;
     tx.execute(
-        "DELETE FROM settings WHERE name IN ('desktop-unclaimed','desktop-until')",
+        "DELETE FROM settings WHERE name IN ('claim-unclaimed','claim-secret','claim-until','desktop-unclaimed','desktop-until')",
         [],
     )?;
     tx.commit()?;
+    app.manager.claimed.store(true, Ordering::Relaxed);
+    println!("Linked to Nexus.");
     Ok(())
 }
 
@@ -260,37 +301,46 @@ pub(super) struct Owner {
     pub client: String,
     pub scope: String,
     pub actor: String,
-    pub fresh: u64,
+    pub verified: bool,
 }
+
 impl Owner {
-    fn check(&self, db: &Connection, key: Option<&str>) -> Result<()> {
-        ensure!(enabled(db)? && db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM nexus_access n JOIN clients c ON n.client=c.id JOIN accounts a ON n.uid=a.uid
-         WHERE n.client=? AND n.origin=? AND n.principal=? AND c.actor=? AND a.name=c.actor AND a.owner
-         AND c.label='nexus-account' AND c.expires>? AND (?6 IS NULL OR EXISTS(
-         SELECT 1 FROM management_keys k WHERE k.client=c.id AND k.fingerprint=?6)))",
-            params![self.client,relay::nexus_origin()?,self.scope,self.actor,now() as i64,key],|r|r.get::<_,bool>(0))?,"Management not approved");
+    pub(super) fn check(&self, db: &Connection) -> Result<()> {
+        ensure!(
+            enabled(db)?
+                && (!require_verified(db)? || self.verified)
+                && db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM nexus_access n JOIN clients c ON n.client=c.id JOIN accounts a ON n.uid=a.uid
+                     WHERE n.client=? AND n.origin=? AND n.principal=? AND c.actor=? AND a.name=c.actor AND a.owner
+                     AND c.label='nexus-account' AND c.expires>?)",
+                    params![self.client, relay::nexus_origin()?, self.scope, self.actor, now() as i64],
+                    |r| r.get::<_, bool>(0)
+                )?,
+            "Management access denied"
+        );
         Ok(())
     }
-    pub fn allowed(&self, db: &Connection, key: &str) -> bool {
-        self.check(db, Some(key)).is_ok()
+
+    pub fn allowed(&self, db: &Connection) -> bool {
+        self.check(db).is_ok()
     }
 }
+
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
     Describe {},
-    Trust {},
-    Revoke {
-        fingerprint: String,
+    ListDirectories {
+        folder: Option<String>,
+        offset: Option<usize>,
+    },
+    #[cfg(feature = "remote-worker")]
+    AttachFolder {
+        path: String,
+        label: Option<String>,
     },
     #[cfg(feature = "remote-worker")]
     ChooseFolder {},
-    Pair {
-        code: String,
-        check: Option<String>,
-        publish: bool,
-    },
     #[cfg(feature = "remote-worker")]
     Detach {
         id: String,
@@ -302,27 +352,52 @@ enum Action {
     Hosting {
         enabled: bool,
     },
+    Security {
+        require_verified: bool,
+    },
     Workspace {
         id: String,
         enabled: bool,
+    },
+    #[cfg(feature = "remote-worker")]
+    WorkspacePolicy {
+        id: String,
+        patch: bool,
+        test: bool,
+        execution: String,
+        approval: ApprovalMode,
+        sections: Vec<crate::metadata::Section>,
     },
     Member {
         id: String,
         account: Uuid,
         enabled: bool,
+        #[serde(default)]
+        models: Option<Vec<String>>,
+        #[serde(default)]
+        patch: Option<bool>,
+        #[serde(default)]
+        test: Option<bool>,
+        #[serde(default)]
+        execution: Option<String>,
+        #[serde(default)]
+        approval: Option<ApprovalMode>,
+        #[serde(default)]
+        sections: Option<Vec<crate::metadata::Section>>,
     },
     Provider {
         segment: String,
         change: browser_profiles::Change,
     },
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Command {
-    proof: Proof,
     operation: Action,
     revision: Option<u64>,
 }
+
 fn resolve(db: &Connection, id: &str) -> Result<String> {
     Ok(db.query_row(
         "SELECT name FROM available_workspaces WHERE binding=?",
@@ -332,16 +407,23 @@ fn resolve(db: &Connection, id: &str) -> Result<String> {
 }
 
 fn cleanup(db: &Connection) -> Result<()> {
-    db.execute("DELETE FROM clients WHERE actor IN (SELECT a.name FROM accounts a JOIN managed_members m USING(uid)
-        WHERE NOT EXISTS(SELECT 1 FROM grants WHERE actor=a.name))",[])?;
+    db.execute(
+        "DELETE FROM clients WHERE actor IN (SELECT a.name FROM accounts a JOIN managed_members m USING(uid)
+         WHERE NOT EXISTS(SELECT 1 FROM grants WHERE actor=a.name))",
+        [],
+    )?;
     Ok(())
 }
 
 #[cfg(feature = "remote-worker")]
-fn detach(app: &api::App, db: &mut Connection, owner: &Owner, key: &str, id: &str) -> Result<()> {
+fn detach(app: &api::App, db: &mut Connection, owner: &Owner, id: &str) -> Result<()> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    owner.check(&tx, Some(key))?;
-    let (worker,directory):(String,String)=tx.query_row("SELECT name,directory FROM workspaces WHERE binding=? AND NOT enabled AND directory IS NOT NULL",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
+    owner.check(&tx)?;
+    let (worker, directory): (String, String) = tx.query_row(
+        "SELECT name,directory FROM workspaces WHERE binding=? AND NOT enabled AND directory IS NOT NULL",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     ensure!(!app.hub.connected(&worker), "Wait until paused");
     let local = app.dir.join(directory);
     let _guard = lock(&local)?;
@@ -353,58 +435,210 @@ fn detach(app: &api::App, db: &mut Connection, owner: &Owner, key: &str, id: &st
     Ok(())
 }
 
-fn describe(app: &api::App, db: &Connection, owner: &Owner, key: &str) -> Result<Value> {
-    let keys = db
-        .prepare(
-            "SELECT fingerprint,approved FROM management_keys WHERE client=? ORDER BY approved",
-        )?
-        .query_map([&owner.client], |r| {
-            Ok(json!({"id":r.get::<_,String>(0)?,"approved":r.get::<_,i64>(1)?}))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+fn browse_base(app: &api::App) -> Result<PathBuf> {
+    app.manager
+        .browse_root
+        .clone()
+        .or_else(|| std::env::var_os("SYMBIOTE_PICKER_ROOT").map(PathBuf::from))
+        .or_else(std::env::home_dir)
+        .context("No browsable root directory configured")?
+        .canonicalize()
+        .map_err(Into::into)
+}
+
+fn list_directories(app: &api::App, folder: Option<&str>, offset: usize) -> Result<Value> {
+    let base = browse_base(app)?;
+    let mut current = base.clone();
+    if let Some(relative) = folder {
+        for part in Path::new(relative).components() {
+            let std::path::Component::Normal(part) = part else {
+                bail!("Invalid directory")
+            };
+            ensure!(!part.to_string_lossy().starts_with('.'), "Hidden directory");
+            current.push(part);
+            ensure!(
+                fs::symlink_metadata(&current)?.is_dir(),
+                "Invalid directory"
+            );
+        }
+    }
+    let current = current.canonicalize()?;
+    ensure!(
+        current.starts_with(&base) && !current.starts_with(&app.dir),
+        "Private directory"
+    );
+    let mut children = Vec::new();
+    for item in fs::read_dir(&current)?.flatten() {
+        if let Ok(name) = item.file_name().into_string()
+            && !name.starts_with('.')
+            && !name.chars().any(char::is_control)
+            && item.file_type().is_ok_and(|t| t.is_dir())
+            && !item.path().starts_with(&app.dir)
+        {
+            children.push(name);
+        }
+    }
+    children.sort();
+    let relative = current.strip_prefix(&base)?;
+    let entries = children
+        .iter()
+        .skip(offset)
+        .take(100)
+        .map(|name| json!({"name": name, "folder": relative.join(name)}))
+        .collect::<Vec<_>>();
+    Ok(json!({
+        "path": current,
+        "parent": relative.parent(),
+        "folder": relative,
+        "entries": entries,
+        "more": offset.saturating_add(entries.len()) < children.len()
+    }))
+}
+
+fn member_entry(db: &Connection, worker: &str, actor: &str, account: &str) -> Result<Value> {
+    let mut stmt = db.prepare(
+        "SELECT permission FROM grants WHERE actor=? AND segment='lab' AND worker=? ORDER BY permission",
+    )?;
+    let perms: Vec<String> = stmt
+        .query_map(params![actor, worker], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let models: Vec<String> = perms
+        .iter()
+        .filter_map(|p| p.strip_prefix("model-").map(str::to_owned))
+        .collect();
+    let sections: Vec<String> = perms
+        .iter()
+        .filter_map(|p| p.strip_prefix("inspect-").map(str::to_owned))
+        .collect();
+    let mut execution = "disabled";
+    let mut approval = ApprovalMode::Ask;
+    for p in &perms {
+        if let Some((_, kind, mode)) = state::command_grant(p) {
+            execution = kind;
+            approval = mode;
+            break;
+        }
+    }
+    Ok(json!({
+        "account": account,
+        "models": models,
+        "patch": perms.iter().any(|p| p == "patch"),
+        "test": perms.iter().any(|p| p == "test"),
+        "execution": execution,
+        "approval": approval,
+        "sections": sections
+    }))
+}
+
+fn describe(app: &api::App, db: &Connection) -> Result<Value> {
     let mut grants = db.prepare(
-        "SELECT m.account FROM managed_members m JOIN accounts a USING(uid)
-      JOIN grants g ON g.actor=a.name JOIN nexus_access n ON n.uid=m.uid
-      WHERE g.worker=? AND g.segment='lab' AND g.permission='member' ORDER BY m.account",
+        "SELECT m.account, a.name FROM managed_members m JOIN accounts a USING(uid)
+         JOIN grants g ON g.actor=a.name JOIN nexus_access n ON n.uid=m.uid
+         WHERE g.worker=? AND g.segment='lab' AND g.permission='member' ORDER BY m.account",
     )?;
     let mut workspaces = vec![];
-    let mut stmt=db.prepare("SELECT name,binding,label,enabled,directory IS NOT NULL,machine FROM available_workspaces ORDER BY label COLLATE NOCASE,name")?;
+    let mut stmt = db.prepare(
+        "SELECT name,binding,label,enabled,directory,machine FROM available_workspaces ORDER BY label COLLATE NOCASE,name",
+    )?;
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let worker: String = row.get(0)?;
-        let members = grants
-            .query_map([&worker], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let local: bool = row.get(4)?;
-        workspaces.push(json!({"id":row.get::<_,String>(1)?,"worker":worker,"label":row.get::<_,String>(2)?,
-         "enabled":row.get::<_,bool>(3)?,"local":local,"machine":(!local).then(||row.get::<_,String>(5)).transpose()?,
-         "online":if local{app.hub.connected(&worker)}else{app.hub.peer(&worker).is_ok()},"members":members}));
+        let directory: Option<String> = row.get(4)?;
+        let local = directory.is_some();
+        let member_rows: Vec<(String, String)> = grants
+            .query_map([&worker], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut members = Vec::with_capacity(member_rows.len());
+        let mut member_ids = Vec::with_capacity(member_rows.len());
+        for (account, actor) in member_rows {
+            member_ids.push(account.clone());
+            members.push(member_entry(db, &worker, &actor, &account)?);
+        }
+        let mut path_str: Option<String> = None;
+        let mut policy_json = json!({
+            "patch": false,
+            "test": false,
+            "execution": "disabled",
+            "approval": "ask",
+            "sections": []
+        });
+        if let Some(dir_name) = &directory
+            && let Ok(bytes) = read(&app.dir.join(dir_name).join("worker.json"))
+            && let Ok(raw) = serde_json::from_slice::<Value>(&bytes)
+        {
+            path_str = raw["workspace"].as_str().map(str::to_owned);
+            policy_json = json!({
+                "patch": raw["patch"].as_bool().unwrap_or(false),
+                "test": raw["test"].as_bool().unwrap_or(false),
+                "execution": raw["execution"].as_str().unwrap_or("disabled"),
+                "approval": raw["approval"].as_str().unwrap_or("ask"),
+                "sections": raw["sections"].as_array().cloned().unwrap_or_default()
+            });
+        }
+        workspaces.push(json!({
+            "id": row.get::<_, String>(1)?,
+            "worker": worker,
+            "label": row.get::<_, String>(2)?,
+            "path": path_str,
+            "enabled": row.get::<_, bool>(3)?,
+            "local": local,
+            "machine": (!local).then(|| row.get::<_, String>(5)).transpose()?,
+            "online": if local { app.hub.connected(&worker) } else { app.hub.peer(&worker).is_ok() },
+            "policy": policy_json,
+            "members": member_ids,
+            "member_grants": members
+        }));
     }
-    Ok(
-        json!({"revision":*app.manager.changes.borrow(),"keys":keys,"current":key,"workspaces":workspaces,
-       "hosting":state::hosting(db)?,"combined":cfg!(feature="remote-worker"),"fresh":owner.fresh>=now()}),
-    )
+    let root = browse_base(app)
+        .ok()
+        .and_then(|p| p.to_str().map(str::to_owned));
+    Ok(json!({
+        "revision": *app.manager.changes.borrow(),
+        "hostname": hostname(),
+        "platform": std::env::consts::OS,
+        "root": root,
+        "native_picker": app.manager.native_picker,
+        "workspaces": workspaces,
+        "hosting": state::hosting(db)?,
+        "require_verified": require_verified(db)?,
+        "share_providers": browser_profiles::has_fleet_profiles(db)?,
+        "combined": cfg!(feature = "remote-worker"),
+        "fleet_models": app.fleet.authorized()
+    }))
 }
 
-// Dedicated identities only. Never replace an existing user's grant. This
-// limited role grants read-only demo access and no paid inference.
+#[allow(clippy::too_many_arguments)]
 fn member(
     db: &mut Connection,
     owner: &Owner,
-    key: &str,
     account: Uuid,
     enable: bool,
     worker: &str,
+    models: Option<Vec<String>>,
+    patch: bool,
+    test: bool,
+    execution: &str,
+    approval: ApprovalMode,
+    sections: &[crate::metadata::Section],
 ) -> Result<()> {
     let (base, admin) = owner.scope.rsplit_once('/').context("Bad owner")?;
     ensure!(admin != account.to_string(), "Owner cannot be reassigned");
+    ensure!(
+        matches!(execution, "disabled" | "sandbox" | "host"),
+        "Invalid command mode"
+    );
     let principal = format!("{base}/{account}");
     let account = account.to_string();
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    owner.check(&tx, Some(key))?;
-    let row:Option<(String,String)>=tx.query_row("SELECT a.uid,a.name FROM managed_members m JOIN accounts a ON a.uid=m.uid WHERE m.account=? AND NOT a.owner",[&account],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    owner.check(&tx)?;
+    let row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT a.uid,a.name FROM managed_members m JOIN accounts a ON a.uid=m.uid WHERE m.account=? AND NOT a.owner",
+            [&account],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
     if enable {
-        ensure!(owner.fresh >= now(), "Recent verification required");
         let actor = if let Some((_, actor)) = row {
             actor
         } else {
@@ -420,13 +654,72 @@ fn member(
             )?;
             actor
         };
-        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM nexus_access n JOIN accounts a USING(uid) WHERE a.name=? AND n.principal=?)",params![actor,principal],|r|r.get::<_,bool>(0))?{
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nexus_access n JOIN accounts a USING(uid) WHERE a.name=? AND n.principal=?)",
+            params![actor, principal],
+            |r| r.get::<_, bool>(0),
+        )? {
             hosted::set_access(&tx, &relay::nexus_origin()?, &actor, &principal)?;
         }
-        for right in ["member", "discover", "read", "history", "model-mock"] {
+        tx.execute(
+            "DELETE FROM grants WHERE actor=? AND worker=? AND segment='lab'",
+            params![actor, worker],
+        )?;
+        for right in ["member", "discover", "read", "history"] {
             tx.execute(
                 "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,?)",
                 params![actor, worker, right],
+            )?;
+        }
+        let chosen = models.unwrap_or_else(|| vec!["mock".into()]);
+        let mode = match approval {
+            ApprovalMode::Ask => "ask",
+            ApprovalMode::Task => "task",
+            ApprovalMode::Unattended => "unattended",
+        };
+        for model_id in &chosen {
+            if let Some((prefix, rest)) = model_id.split_once('/') {
+                name(prefix)?;
+                name(rest)?;
+            } else {
+                name(model_id)?;
+            }
+            tx.execute(
+                "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,?)",
+                params![actor, worker, format!("model-{model_id}")],
+            )?;
+            if execution != "disabled" {
+                tx.execute(
+                    "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,?)",
+                    params![actor, worker, format!("{mode}-{execution}:{model_id}")],
+                )?;
+            }
+        }
+        if patch || test || execution != "disabled" {
+            for extra in ["approve", "output"] {
+                tx.execute(
+                    "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,?)",
+                    params![actor, worker, extra],
+                )?;
+            }
+        }
+        if patch {
+            tx.execute(
+                "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,'patch')",
+                params![actor, worker],
+            )?;
+        }
+        if test {
+            tx.execute(
+                "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,'test')",
+                params![actor, worker],
+            )?;
+        }
+        for section in sections {
+            let perm = format!("inspect-{section:?}").to_ascii_lowercase();
+            tx.execute(
+                "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,?)",
+                params![actor, worker, perm],
             )?;
         }
     } else {
@@ -442,93 +735,59 @@ fn member(
     Ok(())
 }
 
-pub(super) async fn execute(
-    app: &api::App,
-    owner: &Owner,
-    challenge: &[u8],
-    cmd: Command,
-) -> Result<Value> {
-    let key = cmd.proof.verify(challenge)?;
+pub(super) async fn execute(app: &api::App, owner: &Owner, cmd: Command) -> Result<Value> {
     let manager = &app.manager;
-    let trust = matches!(cmd.operation, Action::Trust {});
-    let check = |db: &Connection| owner.check(db, (!trust).then_some(key.as_str()));
     let db = state::open(&app.dir)?;
-    check(&db)?;
-    if matches!(cmd.operation, Action::Describe {}) {
-        return describe(app, &db, owner, &key);
+    owner.check(&db)?;
+    match cmd.operation {
+        Action::Describe {} => return describe(app, &db),
+        Action::ListDirectories { folder, offset } => {
+            return list_directories(app, folder.as_deref(), offset.unwrap_or(0));
+        }
+        _ => (),
     }
     drop(db);
     let _guard = manager.writer.try_lock().context("Settings busy")?;
-    if trust {
-        ensure!(
-            owner.fresh >= now()
-                && manager.ask("trust", key[..8].to_owned()).await? == "allow"
-                && owner.fresh >= now(),
-            "Approval expired"
-        );
-    } else {
-        ensure!(
-            cmd.revision == Some(*manager.changes.borrow()),
-            "Stale settings"
-        );
-    }
+    ensure!(
+        cmd.revision == Some(*manager.changes.borrow()),
+        "Stale settings"
+    );
     #[cfg(feature = "remote-worker")]
-    let selection = if matches!(cmd.operation, Action::ChooseFolder {}) {
-        let selected = manager.ask("folder", key[..8].to_owned()).await?;
+    let native_selection = if matches!(cmd.operation, Action::ChooseFolder {}) {
+        let selected = manager.native_folder().await?;
         ensure!(Path::new(&selected).is_absolute(), "No folder selected");
         Some(selected)
     } else {
         None
     };
     let mut db = state::open(&app.dir)?;
-    check(&db)?;
-    let mut pairing = None;
+    owner.check(&db)?;
     match cmd.operation {
-        Action::Describe {} => unreachable!(),
-        Action::Pair {
-            code,
-            check,
-            publish,
-        } => {
+        Action::Describe {} | Action::ListDirectories { .. } => unreachable!(),
+        #[cfg(feature = "remote-worker")]
+        Action::AttachFolder { path, label } => {
+            let target = Path::new(&path);
+            let base = browse_base(app)?;
+            let resolved = target.canonicalize()?;
             ensure!(
-                owner.fresh >= now() && code.starts_with("sym1-worker-") && code.len() <= 12000,
-                "Confirm a fresh machine request"
+                resolved.starts_with(&base) && !resolved.starts_with(&app.dir),
+                "Choose a folder inside the agent browse root and outside agent state"
             );
-            let preview = check.is_none();
-            let result = setup::gateway::approve(
-                &app.dir,
-                &json!({"code":code,"check":check,"publish":publish}),
-                preview,
-            )?;
-            if preview {
-                let mut data = describe(app, &db, owner, &key)?;
-                data["pairing"] = result;
-                return Ok(data);
-            }
-            pairing = Some(result);
-        }
-        Action::Trust {} => add_key(&db, &owner.client, &key)?,
-        Action::Revoke { fingerprint } => {
-            ensure!(
-                db.execute(
-                    "DELETE FROM management_keys WHERE client=? AND fingerprint=?",
-                    params![owner.client, fingerprint]
-                )? == 1,
-                "Unknown browser"
-            );
+            workspaces::attach(&app.dir, &mut db, &resolved, None, label.as_deref(), false)?;
         }
         #[cfg(feature = "remote-worker")]
         Action::ChooseFolder {} => {
             workspaces::attach(
                 &app.dir,
                 &mut db,
-                Path::new(&selection.context("No selection")?),
+                Path::new(&native_selection.context("No selection")?),
+                None,
                 None,
                 false,
             )?;
         }
         #[cfg(feature = "remote-worker")]
-        Action::Detach { id } => detach(app, &mut db, owner, &key, &id)?,
+        Action::Detach { id } => detach(app, &mut db, owner, &id)?,
         Action::Workspace { id, enabled } => {
             ensure!(
                 db.execute(
@@ -538,6 +797,19 @@ pub(super) async fn execute(
                 "Unknown workspace"
             );
             app.hub.enable(&id, enabled);
+        }
+        #[cfg(feature = "remote-worker")]
+        Action::WorkspacePolicy {
+            id,
+            patch,
+            test,
+            execution,
+            approval,
+            sections,
+        } => {
+            workspaces::update_policy(
+                &app.dir, &mut db, &id, patch, test, &execution, approval, &sections,
+            )?;
         }
         Action::Rename { id, label } => {
             ensure!(
@@ -554,13 +826,43 @@ pub(super) async fn execute(
                 [if enabled { "on" } else { "off" }],
             )?;
         }
+        Action::Security { require_verified } => {
+            if require_verified {
+                ensure!(
+                    owner.verified,
+                    "Sign in with a passkey, linked provider or authenticator before requiring verified sign-in"
+                );
+            }
+            db.execute(
+                "INSERT OR REPLACE INTO settings VALUES('require-verified',?)",
+                [if require_verified { "on" } else { "off" }],
+            )?;
+        }
         Action::Member {
             account,
             enabled,
             id,
+            models,
+            patch,
+            test,
+            execution,
+            approval,
+            sections,
         } => {
             let worker = resolve(&db, &id)?;
-            member(&mut db, owner, &key, account, enabled, &worker)?;
+            member(
+                &mut db,
+                owner,
+                account,
+                enabled,
+                &worker,
+                models,
+                patch.unwrap_or(false),
+                test.unwrap_or(false),
+                execution.as_deref().unwrap_or("disabled"),
+                approval.unwrap_or_default(),
+                sections.as_deref().unwrap_or(&[]),
+            )?;
         }
         Action::Provider { segment, change } => {
             name(&segment)?;
@@ -570,18 +872,15 @@ pub(super) async fn execute(
                 segment,
                 browser: true,
             };
-            browser_profiles::managed_change(app, &mut db, &client, change, |tx| check(tx))?;
+            browser_profiles::managed_change(app, &mut db, &client, change, |tx| owner.check(tx))?;
+            app.fleet.refresh();
         }
     }
     manager.changed();
-    if owner.allowed(&db, &key) {
-        let mut data = describe(app, &db, owner, &key)?;
-        if let Some(result) = pairing {
-            data["pairing"] = result;
-        }
-        Ok(data)
+    if owner.allowed(&db) {
+        describe(app, &db)
     } else {
-        Ok(json!({"revoked":true}))
+        Ok(json!({"revoked": true}))
     }
 }
 
@@ -590,31 +889,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn management_proofs_are_distinct_and_session_bound() {
-        use ring::signature::{self, KeyPair};
-        let rng = ring::rand::SystemRandom::new();
-        let alg = &signature::ECDSA_P256_SHA256_FIXED_SIGNING;
-        let der = signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
-        let key = signature::EcdsaKeyPair::from_pkcs8(alg, der.as_ref(), &rng).unwrap();
-        let proof = |data| Proof {
-            public: STANDARD.encode(key.public_key().as_ref()),
-            signature: STANDARD.encode(key.sign(&rng, data).unwrap().as_ref()),
-        };
-        assert!(proof(b"chat").verify(b"chat").is_err());
-        let management = proof(b"Symbiote management v1\0chat");
-        assert!(management.verify(b"chat").is_ok());
-        assert!(management.verify(b"another session").is_err());
-        for op in [
-            json!({"action":"choose_folder","path":"/"}),
-            json!({"action":"worker","enabled":true,"execution":"host"}),
-            json!({"action":"shell","command":"whoami"}),
-        ] {
-            assert!(serde_json::from_value::<Action>(op).is_err());
-        }
-    }
-
-    #[test]
-    fn only_approved_owner_keys_can_share_a_project() -> Result<()> {
+    fn managed_owner_controls_members_and_respects_verification_override() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path().canonicalize()?;
         state::administer(&dir, "bootstrap", &["alex"])?;
@@ -628,65 +903,86 @@ mod tests {
         let account = Uuid::new_v4();
         let scope = format!("{team}/{gateway}/{account}");
         hosted::set_access(&db, &relay::nexus_origin()?, "alex", &scope)?;
+        let client: String = db.query_row("SELECT client FROM nexus_access", [], |r| r.get(0))?;
         let owner = Owner {
             actor: "alex".into(),
-            fresh: now() + 60_000,
-            scope,
-            client: db.query_row("SELECT client FROM nexus_access", [], |r| r.get(0))?,
+            verified: false,
+            scope: scope.clone(),
+            client: client.clone(),
         };
-        assert!(!owner.allowed(&db, "browser"));
-        add_key(&db, &owner.client, "browser")?;
-        assert!(owner.allowed(&db, "browser"));
-        assert!(!owner.allowed(&db, "other"));
+        assert!(owner.allowed(&db));
+        db.execute(
+            "INSERT OR REPLACE INTO settings VALUES('require-verified','on')",
+            [],
+        )?;
+        assert!(!owner.allowed(&db));
+        let verified_owner = Owner {
+            verified: true,
+            ..owner.clone()
+        };
+        assert!(verified_owner.allowed(&db));
         let other = Owner {
             scope: format!("{team}/{}/{account}", Uuid::new_v4()),
-            ..owner.clone()
+            ..verified_owner.clone()
         };
-        assert!(!other.allowed(&db, "browser"));
+        assert!(!other.allowed(&db));
         let id = Uuid::new_v4();
-        let stale = Owner {
-            fresh: 0,
-            ..owner.clone()
-        };
-        assert!(member(&mut db, &stale, "browser", id, true, "project").is_err());
-        assert!(member(&mut db, &owner, "browser", account, true, "project").is_err());
-        member(&mut db, &owner, "browser", id, true, "project")?;
-        let count = |db: &Connection| {
-            db.query_row(
-                "SELECT count(*) FROM grants WHERE worker='project'",
-                [],
-                |r| r.get::<_, i64>(0),
+        assert!(
+            member(
+                &mut db,
+                &verified_owner,
+                account,
+                true,
+                "project",
+                None,
+                false,
+                false,
+                "disabled",
+                ApprovalMode::Ask,
+                &[],
             )
-        };
-        assert_eq!(count(&db)?, 5);
-        let linked_client =
-            |db: &Connection| {
-                db.query_row(
-            "SELECT client FROM nexus_access JOIN managed_members USING(uid) WHERE account=?",
-            [id.to_string()],|r|r.get::<_,String>(0))
-            };
-        let original = linked_client(&db)?;
-        member(&mut db, &owner, "browser", id, true, "second")?;
-        member(&mut db, &stale, "browser", id, false, "project")?;
-        assert_eq!(count(&db)?, 0);
-        assert_eq!(linked_client(&db)?, original);
-        assert_eq!(
-            db.query_row(
-                "SELECT count(*) FROM grants WHERE worker='second'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )?,
-            5
+            .is_err()
         );
-        member(&mut db, &stale, "browser", id, false, "second")?;
-        assert!(linked_client(&db).optional()?.is_none());
-        db.execute("DELETE FROM clients WHERE id=?", [&owner.client])?;
-        assert!(!owner.allowed(&db, "browser"));
-        assert_eq!(
-            db.query_row("SELECT count(*) FROM management_keys", [], |r| r
-                .get::<_, i64>(0))?,
-            0
-        );
+        member(
+            &mut db,
+            &verified_owner,
+            id,
+            true,
+            "project",
+            Some(vec!["mock".into(), "web-claude".into()]),
+            true,
+            false,
+            "sandbox",
+            ApprovalMode::Task,
+            &[crate::metadata::Section::System],
+        )?;
+        let count: i64 = db.query_row(
+            "SELECT count(*) FROM grants WHERE worker='project'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert!(count >= 9);
+        member(
+            &mut db,
+            &verified_owner,
+            id,
+            false,
+            "project",
+            None,
+            false,
+            false,
+            "disabled",
+            ApprovalMode::Ask,
+            &[],
+        )?;
+        let left: i64 = db.query_row(
+            "SELECT count(*) FROM grants WHERE worker='project'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(left, 0);
+        db.execute("DELETE FROM clients WHERE id=?", [&client])?;
+        assert!(!verified_owner.allowed(&db));
         Ok(())
     }
 }

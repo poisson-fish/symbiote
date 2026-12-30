@@ -67,10 +67,6 @@ struct Policy {
     #[serde(default)]
     independent: bool,
 }
-pub(super) fn validate_setup(dir: &Path, data: &[u8]) -> Result<()> {
-    Node::from_data(dir, None, data).map(drop)
-}
-
 #[cfg(feature = "gateway")]
 pub(super) fn local_root(dir: &Path, data: &[u8]) -> Result<String> {
     Ok(local_node(dir, data)?.root)
@@ -90,15 +86,14 @@ fn local_node(dir: &Path, data: &[u8]) -> Result<Node> {
     let gateway = gateway.as_path();
     ensure!(
         !path.starts_with(gateway) && !gateway.starts_with(&path),
-        "Choose a folder separate from gateway state"
+        "Choose a folder separate from agent state"
     );
     ensure!(
         !node.policy.independent
             && !node.policy.terminal
             && !node.policy.desktop
-            && !node.policy.transfer
-            && node.policy.execution != Execution::Host,
-        "Use a separate worker for privileged access"
+            && !node.policy.transfer,
+        "Unsupported local workspace feature"
     );
     let cfg: serde_json::Value = serde_json::from_slice(&read(&gateway.join("gateway.json"))?)?;
     if let Some(file) = cfg["web"]["search"]["secret_file"].as_str() {
@@ -624,6 +619,7 @@ fn local_consent(
     let _ = fs::remove_file(path);
     result
 }
+
 pub(super) fn consent(dir: &Path) -> Result<()> {
     #[cfg(windows)]
     let mut stream = pipe::client(dir)?;
@@ -684,9 +680,7 @@ impl Machine {
     }
 }
 
-// Additional roots have private journals and independent policies. One
-// machine credential authenticates the complete inventory at connection time.
-pub(super) fn folders(dir: &Path) -> Result<Vec<PathBuf>> {
+fn folders(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut paths = vec![];
     let base = dir.join("workspaces");
     if base.try_exists()? {
@@ -700,82 +694,6 @@ pub(super) fn folders(dir: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(paths)
-}
-
-pub(super) fn add_folder(dir: &Path, label: &str, folder: &Path) -> Result<String> {
-    let _guard = lock(dir)?;
-    ensure!(
-        folder.is_absolute() && folder.is_dir(),
-        "Select an absolute folder"
-    );
-    let label = display_label(label)?;
-    let path = folder.canonicalize()?;
-    let machine = Machine::load(dir)?;
-    let paths = machine.paths(dir)?;
-    ensure!(paths.len() < 256, "Too many workspaces");
-    for existing in paths {
-        let policy: Policy = serde_json::from_slice(&read(&existing.join("worker.json"))?)?;
-        let other = policy.workspace.canonicalize()?;
-        if path == other {
-            return Ok(policy.worker);
-        }
-        ensure!(
-            !path.starts_with(&other) && !other.starts_with(&path),
-            "Overlapping workspaces"
-        );
-    }
-    ensure!(
-        !path.starts_with(dir) && !dir.starts_with(&path),
-        "Private directory"
-    );
-    let id = format!("ws-{}", Uuid::new_v4().simple());
-    let target = private_dir(&private_dir(&dir.join("workspaces"))?.join(&id))?;
-    let policy = serde_json::json!({"network":machine.network,"gateway":machine.gateway,
-        "fingerprint":machine.fingerprint,"worker":id,"label":label,"workspace":path});
-    validate_setup(&target, &serde_json::to_vec(&policy)?)?;
-    setup::replace(&target, "worker.json", &policy)?;
-    Ok(id)
-}
-pub(super) fn list_folders(dir: &Path) -> Result<()> {
-    for path in Machine::load(dir)?.paths(dir)? {
-        let policy: Policy = serde_json::from_slice(&read(&path.join("worker.json"))?)?;
-        println!(
-            "{}\t{}\t{}",
-            policy.worker,
-            policy.label.as_deref().unwrap_or(&policy.worker),
-            policy.workspace.display()
-        );
-    }
-    Ok(())
-}
-pub(super) fn folder_state(dir: &Path, id: &str) -> Result<PathBuf> {
-    name(id)?;
-    let machine = Machine::load(dir)?;
-    if machine.worker == id && machine.workspace.is_some() {
-        return Ok(dir.to_owned());
-    }
-    let target = dir.join("workspaces").join(id);
-    ensure!(folders(dir)?.contains(&target), "Unknown workspace");
-    Ok(target)
-}
-pub(super) fn remove_folder(dir: &Path, id: &str) -> Result<()> {
-    let _guard = lock(dir)?;
-    let target = folder_state(dir, id)?;
-    if target == dir {
-        ensure!(!dir.join("invite").try_exists()?, "Finish pairing first");
-        let machine = Machine::load(dir)?;
-        // Retain only the connection. A later folder gets a new id and journal.
-        return setup::replace(
-            dir,
-            "worker.json",
-            &serde_json::json!({
-                "worker":machine.worker,"network":machine.network,"gateway":machine.gateway,"fingerprint":machine.fingerprint
-            }),
-        );
-    }
-    let retired = private_dir(&dir.join("retired"))?;
-    fs::rename(target, retired.join(Uuid::new_v4().to_string()))?;
-    Ok(())
 }
 
 pub(super) async fn connect(dir: &Path, relay: Option<relay::Link>) -> Result<()> {
@@ -809,6 +727,7 @@ pub(super) async fn connect(dir: &Path, relay: Option<relay::Link>) -> Result<()
     };
     tokio::select! {result=publish=>result,result=connect_folders(dir,relay.as_ref())=>result}
 }
+
 async fn connect_folders(dir: &Path, relay: Option<&relay::Link>) -> Result<()> {
     let mut retry = presence::Backoff::default();
     loop {
@@ -924,6 +843,7 @@ impl Drop for Lease {
         self.cancel.store(true, Ordering::Release)
     }
 }
+
 async fn session(
     dir: &Path,
     machine: &Machine,

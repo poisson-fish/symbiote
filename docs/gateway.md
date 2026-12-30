@@ -1,67 +1,64 @@
-# Shared gateway
+# Shared agent and gateway
 
-## Manage a Mac in Nexus
+## Connect a machine in Nexus (recommended)
 
-New managed installations use the Symbiote menu bar app on macOS 14 or later. Start in Nexus on that computer. Download the app, open it and confirm your team and computer in the browser. Confirm the matching code on the Mac. Use **Overview** to choose a folder, **Model providers** to configure a model and **Access** to approve browsers and manage sharing. The only local prompts are OS consent and the folder picker. A second browser can chat with a linked account and needs its own approval to manage settings.
+Every machine runs the same unified Symbiote agent binary (`symbioted`). One command initializes private state, starts the headless agent, and links it to your [Nexus account](https://symbiote.nexus/):
 
-The desktop app stores its own state in `~/.symbiote-desktop`. It starts the gateway in outbound Nexus mode without a local web listener. Open at Login is optional in the menu bar. Restarting from the menu renews an incomplete ten-minute approval. The app leaves existing standalone installations alone. Never start another gateway against the same directory.
+```sh
+./symbioted up
+```
 
-Use **Overview → Add folder** for each workspace on this Mac. Re-selecting a folder keeps its identity. Search, rename, pause or resume workspaces independently. Choose the workspace in **Access** before sharing it. New folders are read only with commands off. Pause before disconnecting a folder. Disconnection retires its identity and grants and makes prior sessions unavailable. Files and access to other folders stay in place. **Pause hosting** stops new turns while keeping authorized history and management available.
+In Windows PowerShell:
 
-Choose **Link another machine** to approve its pairing request. Check the fingerprints on both machines. Enable publishing for a machine that will supply models. The model credentials remain on that machine. Finish registration in Nexus and use **Model providers** to grant workspace access.
+```powershell
+.\symbioted.exe up
+```
 
-For maintainers, `python3 scripts/package-desktop.py` produces a universal ad hoc ZIP under `target/desktop` for local testing. Check the local archive with `python3 scripts/check-desktop.py target/desktop/Symbiote-local.zip`. Pass `--identity` to the packager with a Developer ID Application identity for release builds. Notarize, staple and repackage before staging the archive on Nexus. The local test package is unsuitable for distribution.
+Optional flags: pass a custom state directory or `--dir PATH` (defaults to `~/.symbiote`), and `--root DIR` to limit which directory tree Nexus may browse when attaching folders (defaults to `$HOME`).
+
+1. **Click the registration link.** On first start, `symbioted up` prints a one-time registration link (`https://symbiote.nexus/#connect=gateway.<cert>.<claim>`). Open it in your browser, confirm your team and machine name, and select **Connect agent**. The single-use claim secret stays in the URL fragment and is redeemed inside the end-to-end encrypted inner TLS tunnel to bind your Nexus owner account automatically.
+2. **Add folders in Nexus.** Use **Overview → Add folder** to browse directories on the machine and attach workspaces. New folders start read-only with commands disabled. You can rename, pause, resume, or disconnect folders independently. Disconnecting a folder retires its identity and grants while leaving files on disk untouched.
+3. **Configure permissions and commands.** Open **Permissions** on any workspace to toggle reviewed file edits (`patch`), isolated Python tests (`test`), Docker sandbox or full host commands (`ask`, `task`, or `unattended`), and live diagnostic sections. Changes apply live without restarting the agent manually.
+4. **Configure models and share across your fleet.** Open **Model providers** to add local (Ollama, LM Studio) or HTTPS API providers. Credentials and local endpoints stay strictly on the hosting machine. Toggle **Share across fleet** on any provider to make it available to every other connected machine in your Nexus team over pinned peer-to-peer mTLS (`PEER_DIAL`) through the Nexus relay.
+5. **Security and teammate access.** Standard email + password sign-in works by default. Under **Settings → Account → Sign-in and security**, Nexus recommends adding a passkey, Google/GitHub sign-in, or authenticator app, and lets you switch **Agent sign-in requirement** to **Verified sign-in (Recommended)** or **Two-factor authentication required**. Under a machine’s **Access** tab, you can also enable **Require verified sign-in for this agent** and grant teammates access to specific workspaces, models, and command permissions.
+
+On macOS 14+, the optional menu bar app (`scripts/package-desktop.py`) wraps `symbioted shared desktop ~/.symbiote-desktop`, opens the same one-click registration URL automatically, and offers a native OS folder picker alongside the in-browser folder picker. For maintainers, check a local universal build with `python3 scripts/check-desktop.py target/desktop/Symbiote-local.zip`. Pass `--identity` with a Developer ID Application identity, notarize, and staple before staging on Nexus.
 
 ## Standalone installations
 
-Shared mode is opt-in. Run a Linux, macOS or native Windows x64 gateway. The combined build hosts chats, shares workspaces and configures models. One linked machine can supply multiple folders, models or both. See [Windows and WSL 2](windows-and-wsl.md) for the platform-specific setup and limitations. A session selects one segment, worker root and model destination. Reopening it keeps that selection. Use a fresh session for another workspace or segment. Start a turn in the terminal or the [browser chat](chat.md). Both use the same gateway session and worker authorization.
+For offline, LAN, or Tailscale deployments without Nexus, Symbiote also supports standalone gateways. The combined build hosts chats, shares local workspaces, and configures model profiles. See [Windows and WSL 2](windows-and-wsl.md) for Windows-specific setup and limitations. A session selects one segment, workspace root, and model destination. Reopening it keeps that selection. Use a fresh session for another workspace or segment. Start a turn in the terminal or [browser chat](chat.md).
 
-For a disposable rehearsal with no account setup, see [Verify](#verify). The instructions below describe a persistent deployment. Use only machines and directories you are authorized to share.
+For a disposable rehearsal with no account setup, see [Verify](../README.md#verify). The instructions below describe a persistent standalone deployment. Use only machines and directories you are authorized to share.
 
-For optional [web tools, attended desktop control and file transfers](operations.md), enable only the corresponding grants and settings. [Installation and recovery](operations.md#build-and-install) cover the user services and the packaged worker binary.
+For optional [web tools, attended desktop control and file transfers](operations.md), enable only the corresponding grants and settings. [Installation and recovery](operations.md#build-and-install) cover the user services and packaged binaries.
 
 ## Choose a connection
 
-Use matching builds for the gateway, workers and desktop chat clients. The new catalog protocol requires matching source builds. Back up state before upgrading. On first start the host converts its existing folder bindings and chat collections in place. Existing [Tailscale installations](#prepare-the-private-network) can keep their settings. For Nexus relay, register each device with your team at [Symbiote Nexus](https://symbiote.nexus/).
+Use matching builds across your machines and terminal clients. Back up private state before upgrading. Existing [Tailscale installations](#prepare-the-private-network) can keep their settings. For managed remote access, run `./symbioted up` and connect through [Symbiote Nexus](https://symbiote.nexus/).
 
 | Mode | Where to use it | What to provide |
 | --- | --- | --- |
-| Local only | Gateway and workers on this computer | Owner name. No network account. |
-| Local network | Multiple computers on a trusted LAN | Owner name and a private interface from the list. No network account. |
-| Nexus relay (default) | Remote access | Owner name and Nexus team registration. All devices connect out over HTTPS. |
-| Tailscale | Existing tailnet | Owner name, Tailscale IPv4, trusted HTTPS name and certificate files. |
+| Nexus managed (`symbioted up`, default) | Remote access across machines & fleet-wide models | Click the printed registration link and sign in to Nexus. All devices connect out over HTTPS. |
+| Local only (`setup-gateway`) | Chats and workspaces on this computer | Owner name. No network account. |
+| Local network (`setup-gateway`) | Multiple computers on a trusted LAN | Owner name and a private interface from the list. No network account. |
+| Tailscale (`setup-gateway` or manual) | Existing tailnet | Owner name, Tailscale IPv4, trusted HTTPS name and certificate files. |
 
-Local only limits shared connections to loopback. Local network listens for mutually authenticated connections on the selected private IPv4 interface. Limit firewall access to trusted peers on the worker port (9443) and the generated chat port in `gateway.json`. Keep the interface address stable. Neither mode contacts Nexus. Network selection does not change a model's endpoint, worker permissions or optional web tools.
+Local only limits shared connections to loopback. Local network listens for mutually authenticated connections on the selected private IPv4 interface. Limit firewall access to trusted peers on the worker port (9443) and the generated chat port in `gateway.json`. Keep the interface address stable. Neither mode contacts Nexus. Network selection does not change a model's endpoint, workspace permissions or optional web tools.
 
-## Guided setup
+## Guided setup (standalone / offline)
 
-Use matching builds on every computer. With a combined source build, substitute `./symbioted` for `./symbiote-worker`. For Windows see [Host a native gateway](windows-and-wsl.md#host-a-native-gateway). Keep state, binaries, key files and service definitions outside every shared folder. Use an ordinary account and separate state directories. Independent local consent and Linux interactive terminals require separate accounts when co-hosted.
+For Nexus-managed machines, use `./symbioted up` above instead. Use guided local setup when you want **Local only**, **Local network**, **Tailscale**, or a **strictly paired** offline gateway. Keep state, binaries, key files, and service definitions outside every shared folder.
 
 1. **Start gateway setup.** Run `./symbioted shared setup-gateway ~/.symbiote-gateway` or, in PowerShell, `.\symbioted.exe shared setup-gateway "$HOME\.symbiote-gateway"`. Open the printed link once on that computer. Setup closes after 15 minutes. Enter the owner, choose a connection and select **Create gateway**. Keep the owner invitation for passkey registration. For Tailscale only, [prepare the private network](#prepare-the-private-network) and install the matching HTTPS files before creating the gateway.
-2. **For Nexus relay, select Register in Nexus.** Sign in as a team owner, or send that public enrollment link to one. Register the gateway first. Compare the fingerprint with setup and confirm metering. Return to local setup. Keep your setup link, private approvals and owner invitation off Nexus.
-3. **Choose a model.** Start with the offline `mock` or [configure a provider](#configure-a-model-provider). For a folder on the gateway itself, [enable the built-in worker](#use-the-gateway-as-a-worker) and skip to step 6. Steps 4 and 5 are for separate workers.
-4. **Prepare the worker.** Run `./symbiote-worker shared setup-worker ~/.symbiote-worker` or, in Windows PowerShell, `.\symbiote-worker.exe shared setup-worker "$HOME\.symbiote-worker"`. Open its own local link, name the worker and copy the request to **Pair a machine** on the gateway. Review it. Compare all SHA-256 groups directly with the other machine or over an independent trusted channel. Enable model publishing here if needed. Approve only an exact match.
-5. **Return the private approval.** Paste it on the worker. Select a directory with **Browse folders** or enter an absolute path. Confirm the workspace name to show in chat. The picker suggests the folder name. Select **Offer models only** for a machine with no shared folder. Compare the approval check with the host. For Nexus relay, also select **Register in Nexus** on the worker and assign it to this gateway. Pair and start within ten minutes. For an expired invitation, use **Renew expired approval** and submit the request again. Each new approval invalidates the previous invitation.
-6. **Grant access and start.** On the gateway, select **Account access**, the account, segment, worker and profile. Leave agent commands off for read access, or [configure commands](#agent-commands). Select **Save account access**. Start the gateway and any separate workers. Keep their terminals running. For Nexus, follow [Chat in Nexus](#chat-in-nexus). For local chat, select **Open chat** or **Open local chat** on the gateway computer. Enter the owner name and invitation to register a passkey. Use **New owner invitation** if it expired. Start a new session with the chosen worker and model. Reload after the worker connects if it is missing.
+2. **Add local workspaces.** Expand **Workspaces on this machine**, choose a unique name and folder for each project, and click **Add workspace**.
+3. **Choose a model.** Start with the offline `mock` or [configure a provider](#configure-a-model-provider).
+4. **Grant access and start.** Select **Account access**, the account, segment, workspace, and profile. Leave agent commands off for read access, or [configure commands](#agent-commands). Select **Save account access**, then start the gateway. For local chat, select **Open chat** or **Open local chat** and register a passkey with the owner invitation.
 
-For later starts use `./symbioted shared serve ~/.symbiote-gateway`. For a separate worker also run `./symbiote-worker shared connect ~/.symbiote-worker` on its computer. Rerun setup to change worker permissions, refresh an unclaimed owner invitation or add another worker. Keep each state directory and all credentials outside the shared roots. Access to edits, tests and inspection requires [additional grants](#give-each-client-a-scope).
+For later starts of a standalone gateway use `./symbioted shared serve ~/.symbiote-gateway`. Rerun `setup-gateway` to change local settings or refresh an unclaimed owner invitation. Keep each state directory and all credentials outside the shared roots.
 
 ### Use the gateway as a worker
 
-Build with the default features. In local setup, expand **Workspaces on this machine**. Choose a unique name and folder for each project, then **Add workspace**. Each folder gets a private identity, policy and journal without another invitation, listener or Nexus registration. The owner receives read access and the offline mock in `lab`. Grant additional models under **Account access** or in the browser provider editor.
-
-On a linked machine, stop the service and reopen setup. Use **Shared workspaces** to add read-only folders or disconnect them. **Browse folders** starts at the operator's home directory or `SYMBIOTE_PICKER_ROOT`. The picker runs in the local setup session. A headless operator can also run these commands from the directory containing the binary.
-
-```sh
-W="$HOME/.symbiote-worker"
-./symbiote-worker shared workspace-add "$W" Tools /absolute/path/to/tools
-./symbiote-worker shared workspace-list "$W"
-./symbiote-worker shared workspace-remove "$W" WORKSPACE_ID
-```
-
-The list shows the internal name, label and local path. Use the internal name with terminal `--worker` and command-line grants. Removing the last folder keeps the machine link and its model configuration. Reconnect to publish the changed inventory. Removing a folder revokes its grants and hides its chats. Parent and child workspaces cannot overlap.
-
-On a previously paired machine, choose **Request model publishing**, compare the new check with the host and have the owner approve publishing. This leaves folder grants unchanged. A linked machine approved to publish models can use its local **Model providers** form. Give each profile a unique name, select its destination and review whether it can receive workspace outputs. Save the key there. After connecting, open **Model providers** on the host and grant the published profile access to specific workspaces. Folder access and model authorization are independent.
+In Nexus-managed mode (`symbioted up`), every attached folder automatically runs an isolated in-process workspace worker managed directly from Nexus (**Overview → Add folder** and **Permissions**). In standalone `setup-gateway` mode, expand **Workspaces on this machine** to attach local folders. Each folder gets a private identity, policy, and journal without another listener or registration. The owner receives read access and the offline `mock` in `lab`. Grant additional models under **Account access** or in the Nexus **Model providers** editor.
 
 ### Configure a model provider
 
@@ -85,23 +82,16 @@ This route uses the [OpenAI plan usage flow](https://developers.openai.com/siwc/
 
 ### Chat in Nexus
 
-Use a gateway and Nexus site with browser chat support. You can type while chat connects or reconnects. Drafts stay in memory in this tab. Send becomes available after the gateway confirms access and the selected destination. Check the session before retrying an interrupted send. The gateway connects out to Nexus. No gateway address, inbound port or desktop chat client is required.
+Use a unified agent (`symbioted up`) and Nexus site with browser chat support. You can type while chat connects or reconnects. Drafts stay in memory in this tab. Send becomes available after the agent confirms access and the selected destination. Check the session before retrying an interrupted send. The agent connects out to Nexus — no inbound port or desktop chat client is required.
 
-**Account access is the default for new registrations made from local setup.** Use matching builds that include **Link an existing Nexus account** in setup and **Sign-in and security** in Nexus. Use alpha.5 or newer for account access. Alpha.4 supports private browser codes only.
+1. Run `./symbioted up` (or `.\symbioted.exe up` on Windows) on your machine and click the printed registration URL (`https://symbiote.nexus/#connect=...`).
+2. Review the machine name and metering notice, then click **Connect agent**. Your Nexus owner account is linked automatically inside the encrypted inner TLS tunnel, and any authenticated Nexus browser session for your account can manage workspaces, permissions, and model providers live.
+3. **Sign-in security policy.** Standard email + password sign-in works out of the box. Under **Settings → Account → Sign-in and security**, Nexus recommends adding a passkey, linked Google/GitHub sign-in, or authenticator app, and offers a 3-tier **Agent sign-in requirement** (`Standard`, `Verified sign-in (Recommended)`, or `Two-factor authentication required`). You can also enable **Require verified sign-in for this agent** per machine under its **Access** tab.
+4. **Teammates & fleet models.** Enable team visibility on the machine and grant teammates access to specific workspaces, models, and command limits under **Access**. Toggle **Share across fleet** on any model provider to make it available across every connected machine in your team over pinned peer-to-peer mTLS.
 
-1. In Nexus, open **Settings → Account → Sign-in and security**. Add a passkey or set up an authenticator app and save its recovery code. If your operator enables Google or GitHub, you can also link your existing login there.
-2. On the gateway computer, select **Register in Nexus** from setup, sign in as the team owner and register the gateway to yourself. Check the fingerprint in both windows. Nexus returns your email and chat access ID to the setup window. Check which local user you will be able to chat as before selecting **Start gateway**. Clear the account checkbox if you want strict pairing instead.
-3. Select **Open Nexus chat** or return to the already open Nexus tab. From another device, sign in with your passkey, a linked provider or your password and authenticator code. Select the gateway in **Chat host**, then choose a folder under **Workspaces**. Signing in again after the 30-day session expires uses the same account link.
+**Strict pairing (standalone gateways).** Independently configured `setup-gateway` installations still support strict per-browser pairing (`Browser chat → Strict browser pairing` → `sym1-web-...` code redeemed in Nexus). Each key lasts 30 days. Revoke individual `nexus-browser` or `nexus-account` grants with `./symbioted shared clients DIR` and `./symbioted shared revoke-client DIR ID`.
 
-**Sign-in options.** To link Google or GitHub from the sign-in screen, select the provider, sign in to your existing Nexus account, then review both identities before confirming. You can review and remove links in **Sign-in and security**. Keep a second method available. If you enable **Require two-factor authentication for gateway access**, Nexus requires an authenticator or single-use recovery code at sign-in even with a passkey. This applies to paired browsers too. Account tokens cannot open browser chat while it is enabled.
-
-**Existing gateways and teammates.** Upgrading preserves current permissions. For an existing registration, select the gateway in Nexus and copy **Your chat access ID** from its gear menu under **Access**. The connection screen also shows the ID for an unlinked account. Open local setup with the existing state directory. Under **Browser chat**, select the intended gateway user, expand **Link an existing Nexus account**, paste the ID and confirm. Return to Nexus and select **Check access**. If the gateway is already running, leave it running. You can close the extra setup process after linking. For teammates, also enable **Show this gateway in team chat** in Nexus and give each person a separate gateway user with appropriate worker and model grants.
-
-**Trust and revocation.** Account access trusts the configured Nexus service to verify the sign-in and identify the gateway certificate. The gateway matches the service origin, team, registration and account to its local grant. A password alone, a CLI token or team membership alone cannot use that grant. To disconnect all account-based sessions for that user, choose **Unlink account and require strict pairing**. You can also find the `nexus-account` ID with `./symbioted shared clients ~/.symbiote-gateway` and run `./symbioted shared revoke-client ~/.symbiote-gateway ID`.
-
-**Strict pairing.** Leave the account unlinked. In **Browser chat → Strict browser pairing** create a code for the selected local user. Select **Use a private browser code** in Nexus and enter it within ten minutes. Anyone redeeming the code receives that user's permissions. Creating a new code invalidates the previous unused code. On the gateway computer you can also select **Use strict pairing on this browser** before starting and then **Pair this browser in Nexus**. Each key lasts 30 days. Unlinking the account preserves any separately paired keys. Revoke their `nexus-browser` IDs individually.
-
-Both modes encrypt chat traffic to the gateway inside the relay. Nexus sees routing, timing and traffic volume and supplies the website code. Use a trusted browser and Nexus service. The gateway keeps history and enforces permissions.
+Both modes encrypt chat traffic to the agent inside the relay. Nexus sees routing, timing and traffic volume and supplies the website code. Use a trusted browser and Nexus service. The agent keeps history and enforces permissions.
 
 ### Chat from another computer
 

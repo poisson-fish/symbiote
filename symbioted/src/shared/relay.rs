@@ -25,7 +25,7 @@ mod coordinator;
 #[cfg(feature = "gateway")]
 mod mux;
 mod nexus;
-#[cfg(any(feature = "gateway", feature = "remote-worker"))]
+#[cfg(feature = "gateway")]
 pub(super) use nexus::origin as nexus_origin;
 #[cfg(feature = "gateway")]
 mod registry;
@@ -42,6 +42,10 @@ const DISCOVER: u8 = 1;
 // back silently to an earlier transport on a failed assignment.
 const DIAL: u8 = 7;
 const MEMBER_DIAL: u8 = 9;
+#[cfg(feature = "gateway")]
+const PEER_DIAL: u8 = 10;
+#[cfg(feature = "gateway")]
+const FLEET_LIST: u8 = 11;
 #[cfg(feature = "gateway")]
 const HOST: u8 = 8;
 const READY: u8 = 5;
@@ -246,6 +250,35 @@ impl Link {
         ensure!(outer.read_u8().await? == READY, "agent unavailable");
         agent.connect(outer).await
     }
+
+    #[cfg(feature = "gateway")]
+    pub(super) async fn fleet(&self) -> Result<Vec<fleet::Peer>> {
+        ensure!(matches!(self.via, Via::Nexus), "fleet requires Nexus");
+        let mut outer = self.open(&[FLEET_LIST]).await?;
+        let mut len_buf = [0u8; 4];
+        outer.read_exact(&mut len_buf).await?;
+        let len = u32::from_be_bytes(len_buf) as usize;
+        ensure!(len <= 512 * 1024, "fleet list too large");
+        let mut body = vec![0u8; len];
+        outer.read_exact(&mut body).await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    #[cfg(feature = "gateway")]
+    pub(super) async fn dial_peer(
+        &self,
+        target: Uuid,
+        cert: CertificateDer<'static>,
+    ) -> Result<Tunnel> {
+        ensure!(matches!(self.via, Via::Nexus), "peer dial requires Nexus");
+        let destination = Destination::new(&self.dir, cert, DEVICE)?;
+        let mut op = [0u8; 17];
+        op[0] = PEER_DIAL;
+        op[1..].copy_from_slice(target.as_bytes());
+        let mut outer = self.open(&op).await?;
+        ensure!(outer.read_u8().await? == READY, "peer agent unavailable");
+        destination.connect(outer).await
+    }
 }
 
 // Terminal HTTPS (including the original hostname and credentials) passes
@@ -280,6 +313,14 @@ async fn terminal(dir: &Path, link: Link) -> Result<()> {
             }
         });
     }
+}
+
+#[cfg(feature = "gateway")]
+pub(super) fn ensure_identity(dir: &Path) -> Result<()> {
+    if !dir.join("identity.pem").try_exists()? {
+        create_identity(dir, DEVICE)?;
+    }
+    Ok(())
 }
 
 pub(super) fn cli(dir: &Path, cmd: &str, rest: &[&str]) -> Result<()> {

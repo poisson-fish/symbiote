@@ -21,8 +21,6 @@ use tokio::time::{Instant, timeout_at};
 mod client;
 #[cfg(feature = "gateway")]
 pub(super) mod gateway;
-#[cfg(feature = "remote-worker")]
-mod worker;
 
 #[derive(Clone, Copy, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -31,8 +29,6 @@ pub(super) enum Role {
     Gateway,
     #[cfg(feature = "gateway")]
     Client,
-    #[cfg(feature = "remote-worker")]
-    Worker,
 }
 
 pub(super) fn run(dir: &Path, role: Role) -> Result<()> {
@@ -64,11 +60,6 @@ pub(super) fn run(dir: &Path, role: Role) -> Result<()> {
         Role::Client => rt.block_on(relay::Browser::load(dir)?.serve(dir)),
         #[cfg(feature = "gateway")]
         Role::Gateway => rt.block_on(api::serve(dir.into(), path, true)),
-        #[cfg(feature = "remote-worker")]
-        Role::Worker => rt.block_on(node::connect(
-            dir,
-            path.map(|p| relay::Link::load(p, false)).transpose()?,
-        )),
     }
 }
 
@@ -301,8 +292,6 @@ impl Session<'_> {
                 Role::Gateway => "gateway.json",
                 #[cfg(feature = "gateway")]
                 Role::Client => "browser.json",
-                #[cfg(feature = "remote-worker")]
-                Role::Worker => "worker.json",
             };
             let config: Value = serde_json::from_slice(&read(&self.dir.join(file))?)?;
             let relayed = input["relay"] == true;
@@ -319,8 +308,6 @@ impl Session<'_> {
                     Role::Gateway => true,
                     #[cfg(feature = "gateway")]
                     Role::Client => bail!("Use the paired client route"),
-                    #[cfg(feature = "remote-worker")]
-                    Role::Worker => false,
                 };
                 relay::Link::load(link.to_str().context("invalid link directory")?, hosting)?;
             }
@@ -340,8 +327,6 @@ impl Session<'_> {
                 Role::Gateway => gateway::info(self.dir)?,
                 #[cfg(feature = "gateway")]
                 Role::Client => client::info(self.dir)?,
-                #[cfg(feature = "remote-worker")]
-                Role::Worker => worker::info(self.dir)?,
             };
             value["link"] = json!({"nexus":relay::nexus_origin()?,"pin":digest(&der),"certificate":URL.encode(der),"configured":link.join("link.json").try_exists()?});
             return Ok(value);
@@ -351,8 +336,6 @@ impl Session<'_> {
             Role::Gateway => gateway::command(self.dir, op, input),
             #[cfg(feature = "gateway")]
             Role::Client => client::command(self.dir, op, input),
-            #[cfg(feature = "remote-worker")]
-            Role::Worker => worker::command(self.dir, op, input),
         }
     }
 }
@@ -432,36 +415,10 @@ fn pem(encoded: &str) -> Result<String> {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct WorkerRequest {
-    add_publisher: bool,
-    provider: String,
-    worker: String,
-    certificate: String,
-    link: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Route {
     address: SocketAddrV4,
     relay: String,
     agent: String,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Approval {
-    provider_account: Option<Uuid>,
-    #[serde(default)]
-    network: Network,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    nexus_agent: Option<String>,
-    request: String,
-    gateway: SocketAddrV4,
-    certificate: String,
-    expires: u64,
-    invite: String,
-    route: Option<Route>,
 }
 
 fn encode(kind: &str, value: &impl Serialize) -> Result<Value> {
