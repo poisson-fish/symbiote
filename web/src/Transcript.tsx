@@ -25,7 +25,8 @@ function turns(lines: Line[]) {
     if (!list.length || l.label === "Request") list.push({ steps: [] })
     const turn = list.at(-1)!
     if (l.label === "Request") turn.request = l
-    else if (l.label === "Assistant") turn.answer = turn.answer ? { ...l, text: turn.answer.text + l.text } : l
+    else if (l.label === "Assistant")
+      turn.answer = turn.answer ? { ...l, text: turn.answer.text + l.text } : l
     else if (l.label === "Run") turn.end = l
     else turn.steps.push(l)
   }
@@ -183,18 +184,20 @@ export function Transcript(props: { chat: Chat; draft: (text: string) => void })
           onScroll={() => setBottom(scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 70)}
         >
           <div class="column flex min-h-full flex-col">
-            <Show when={!list().length && c.ready()}>
+            <Show when={!list().length && (c.ready() || !c.id())}>
               <div class="m-auto w-full py-8 text-center">
                 <img class="mx-auto mb-6 w-24 drop-shadow-[0_0_26px_#916cff55]" src={mark} alt="" />
                 <h1 class="text-[clamp(26px,3vw,38px)] font-semibold tracking-[-.04em]">
                   What are we working on?
                 </h1>
                 <p class="mt-2 text-muted">
-                  {c.history()
-                    ? "This session is read-only."
-                    : c.route()
-                      ? "Send a message or choose a starting point."
-                      : "Choose an online worker and a gateway provider to begin."}
+                  {!c.ready()
+                    ? "You can write a draft while chat opens."
+                    : c.history()
+                      ? "This session is read-only."
+                      : c.route()
+                        ? "Send a message or choose a starting point."
+                        : "Choose an online worker and a gateway provider to begin."}
                 </p>
                 <div class="mt-8 grid gap-3 sm:grid-cols-3">
                   <For each={suggestions}>

@@ -269,6 +269,7 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
     }
     let router = super::web::routes()
         .route("/v1/sessions", get(sessions))
+        .route("/v1/providers", post(browser_profiles::change))
         .route("/v1/organize", post(super::chat::change))
         .route("/v1/pending", get(pending))
         .route("/auth", post(accounts::auth))
@@ -287,6 +288,17 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
         .layer(middleware::from_fn_with_state(app.clone(), protect))
         .with_state(app.clone());
     let slots = Arc::new(Semaphore::new(64));
+    let local = async {
+        if app.cfg.local_worker {
+            #[cfg(feature = "remote-worker")]
+            if let Err(e) = node::local(&app.dir, &app.hub).await {
+                eprintln!("Local worker unavailable: {e}");
+            }
+            #[cfg(not(feature = "remote-worker"))]
+            eprintln!("Local worker requires the full gateway build");
+        }
+        std::future::pending::<()>().await
+    };
     let monitor = async {
         loop {
             sleep(Duration::from_millis(100)).await;
@@ -378,6 +390,7 @@ pub(super) async fn serve(dir: PathBuf, relay_dir: Option<&str>, direct: bool) -
         bail!("relay listener stopped")
     };
     tokio::select! {
+        _=local=>bail!("local worker stopped"),
         r=peers=>r,
         r=lan_chat=>r,
         r=private=>r,
@@ -673,9 +686,13 @@ async fn discover(
     let db = db
         .unchecked_transaction()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut catalog = Catalog::new(&app, &db, &c).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    discovery(&app, &db, &c)
+}
+
+pub(super) fn discovery(app: &App, db: &Connection, c: &Client) -> Result<Json<Value>, StatusCode> {
+    let mut catalog = Catalog::new(app, db, c).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let agent = c
-        .agent_id(&db, &app.host_pin, &app.cfg.origin)
+        .agent_id(db, &app.host_pin, &app.cfg.origin)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
     // Index only the union of the caller's visible worker/model pairs.
     // Same-named workers, remote providers and direct models are independent.
@@ -690,7 +707,7 @@ async fn discover(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .flatten()
     {
-        if let Ok(rights) = c.rights(&db, &name) {
+        if let Ok(rights) = c.rights(db, &name) {
             let peer = app.hub.peer(&name).ok();
             let models = rights
                 .iter()
@@ -742,12 +759,18 @@ async fn discover(
             workers.push(item);
         }
     }
-    app.phones.discover(&db, &c, &mut workers);
+    app.phones.discover(db, c, &mut workers);
     let providers = providers.into_iter().map(|((name, direct), choices)| {
         json!({"provider": name, "direct": direct, "online": true, "choices": choices})
     }).collect::<Vec<_>>();
-    let body = json!({"actor":c.actor,"segment":c.segment,"workers":workers,
+    let mut body = json!({"actor":c.actor,"segment":c.segment,"workers":workers,
         "agent_host":{"origin":app.cfg.origin,"id":agent}, "providers":providers});
+    if c.browser
+        && app.cfg.browser_providers
+        && let Ok(settings) = browser_profiles::settings(db, c)
+    {
+        body["provider_settings"] = settings;
+    }
     if body.to_string().len() > MAX_FRAME {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }

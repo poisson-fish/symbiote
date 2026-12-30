@@ -78,6 +78,8 @@ struct Session<'a> {
     host: String,
     token: String,
     claimed: bool,
+    #[cfg(feature = "gateway")]
+    oauth: Option<chatgpt::Attempt>,
     start: Option<bool>,
     deadline: Instant,
 }
@@ -100,21 +102,29 @@ async fn serve(dir: &Path, role: Role) -> Result<Option<bool>> {
         role,
         token,
         claimed: false,
+        #[cfg(feature = "gateway")]
+        oauth: None,
         start: None,
         deadline,
     });
     // Serialize mutations. Bound idle connections as well as complete requests.
     while let Ok(accepted) = timeout_at(deadline, listener.accept()).await {
         let (stream, _) = accepted?;
+        let external = tokio::sync::Notify::new();
         let connection = http1::Builder::new()
             .keep_alive(false)
             .max_buf_size(16384)
-            .serve_connection(TokioIo::new(stream), service_fn(|req| handle(&state, req)));
-        let _ = timeout_at(
-            deadline.min(Instant::now() + Duration::from_secs(4)),
-            connection,
-        )
-        .await;
+            .serve_connection(
+                TokioIo::new(stream),
+                service_fn(|req| handle(&state, req, &external)),
+            );
+        tokio::pin!(connection);
+        tokio::select! {
+            _ = timeout_at(deadline.min(Instant::now()+Duration::from_secs(4)), &mut connection) => {},
+            _ = external.notified() => {
+                let _ = timeout_at(deadline.min(Instant::now()+Duration::from_secs(25)),connection).await;
+            }
+        }
         if let Some(relay) = state.lock().unwrap().start {
             return Ok(Some(relay));
         }
@@ -133,6 +143,7 @@ fn response(status: u16, mime: &str, body: impl Into<Bytes>) -> Response<Full<By
 async fn handle(
     state: &Mutex<Session<'_>>,
     req: Request<Incoming>,
+    _external: &tokio::sync::Notify,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let denied = || response(403, "text/plain", "Setup unavailable");
     let (head, body) = req.into_parts();
@@ -143,10 +154,44 @@ async fn handle(
             .unwrap_or("")
     };
     let host = header("host");
-    if host != state.lock().unwrap().host
-        || head.uri.query().is_some()
-        || head.uri.authority().is_some()
-    {
+    if host != state.lock().unwrap().host || head.uri.authority().is_some() {
+        return Ok(denied());
+    }
+    #[cfg(feature = "gateway")]
+    if head.method == "GET" && head.uri.path() == "/auth/callback" {
+        let Ok(callback) =
+            serde_urlencoded::from_str::<chatgpt::Callback>(head.uri.query().unwrap_or(""))
+        else {
+            return Ok(denied());
+        };
+        let (dir, attempt) = {
+            let mut session = state.lock().unwrap();
+            if session.deadline <= Instant::now()
+                || !session
+                    .oauth
+                    .as_ref()
+                    .is_some_and(|flow| flow.matches(&callback))
+            {
+                return Ok(denied());
+            }
+            (session.dir, session.oauth.take().unwrap())
+        };
+        _external.notify_one();
+        return Ok(if attempt.finish(dir, callback).await.is_ok() {
+            response(
+                200,
+                "text/plain",
+                "ChatGPT plan connected. Return to Symbiote setup to select a model.",
+            )
+        } else {
+            response(
+                400,
+                "text/plain",
+                "Could not authorize ChatGPT plan usage. Check eligibility and consent, then try again from Symbiote setup.",
+            )
+        });
+    }
+    if head.uri.query().is_some() {
         return Ok(denied());
     }
     let path = head.uri.path();
@@ -179,11 +224,40 @@ async fn handle(
     let Ok(input) = serde_json::from_slice::<Value>(&body.to_bytes()) else {
         return Ok(denied());
     };
+    let op = input["op"].as_str().unwrap_or("");
+    #[cfg(feature = "gateway")]
+    if matches!(op, "chatgpt_models" | "chatgpt_logout") {
+        let dir = {
+            let mut session = state.lock().unwrap();
+            if !session.claimed
+                || !matches!(session.role, Role::Gateway)
+                || session.deadline <= Instant::now()
+                || digest(header("x-setup")) != digest(&session.token)
+            {
+                return Ok(denied());
+            }
+            session.oauth = None;
+            session.dir
+        };
+        _external.notify_one();
+        let result = if op == "chatgpt_models" {
+            chatgpt::models(dir).await
+        } else {
+            chatgpt::logout(dir).await
+        };
+        return Ok(match result {
+            Ok(data) => response(200, "application/json", data.to_string()),
+            Err(_) => response(
+                400,
+                "application/json",
+                r#"{"error":"Check your connection, stop the gateway and sign in again if needed."}"#,
+            ),
+        });
+    }
     let mut state = state.lock().unwrap();
     if state.deadline <= Instant::now() || digest(header("x-setup")) != digest(&state.token) {
         return Ok(denied());
     }
-    let op = input["op"].as_str().unwrap_or("");
     if state.claimed == (op == "claim") {
         return Ok(denied());
     }
@@ -205,6 +279,12 @@ async fn handle(
 
 impl Session<'_> {
     fn command(&mut self, op: &str, input: &Value) -> Result<Value> {
+        #[cfg(feature = "gateway")]
+        if op == "chatgpt_login" && matches!(self.role, Role::Gateway) {
+            let (attempt, url) = chatgpt::start(self.dir, &self.host)?;
+            self.oauth = Some(attempt);
+            return Ok(url);
+        }
         let link = self.dir.join("link");
         if op == "start" {
             let _guard = lock(self.dir)?;
@@ -373,7 +453,7 @@ fn save_route(dir: &Path, route: &Route, hosting: bool) -> Result<()> {
     Ok(())
 }
 
-fn replace(dir: &Path, file: &str, value: &Value) -> Result<()> {
+pub(super) fn replace(dir: &Path, file: &str, value: &Value) -> Result<()> {
     let path = dir.join(file);
     if path.try_exists()? {
         read(&path)?;

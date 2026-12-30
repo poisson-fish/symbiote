@@ -23,7 +23,12 @@ import {
 const empty = (): Library => ({ sessions: [], workspaces: [] })
 const visible = () => !document.hidden && navigator.onLine
 export type Chat = ReturnType<typeof createChat>
-export function createChat(account: Account, connect: Connect, disconnected: () => boolean = () => false) {
+export function createChat(
+  account: Account,
+  connect: Connect,
+  disconnected: () => boolean = () => false,
+  draft = "",
+) {
   const [segment, setSegment] = createSignal(account.segments[0] || "")
   const [library, setLibrary] = createSignal(empty())
   const [data, setData] = createSignal<Discovery>()
@@ -41,7 +46,7 @@ export function createChat(account: Account, connect: Connect, disconnected: () 
   const [busy, setBusy] = createSignal(false)
   const [status, setStatus] = createSignal("Connecting…")
   const [error, setError] = createSignal("")
-  const [text, setText] = createSignal("")
+  const [text, setText] = createSignal(draft)
   const [files, setFiles] = createSignal<Attachment[]>([])
   const [section, setSection] = createSignal("")
   const [report, setReport] = createSignal("")
@@ -65,7 +70,7 @@ export function createChat(account: Account, connect: Connect, disconnected: () 
   let connection: Connection, controller: AbortController | undefined, retry: number | undefined
   let version = 0,
     reviewId = 0,
-    initial = location.hash !== "#new",
+    initial = !draft && location.hash !== "#new",
     reset = true,
     disposed = false
   // A dashboard launch can request only a blank draft. Discovery, passkey
@@ -168,6 +173,7 @@ export function createChat(account: Account, connect: Connect, disconnected: () 
       setStatus("No segments available. Ask the gateway owner for worker access.")
       return
     }
+    setStatus(data() ? "Syncing…" : "Opening chat…")
     const epoch = version
     controller = new AbortController()
     connection = connect(segment(), controller.signal)
@@ -177,7 +183,7 @@ export function createChat(account: Account, connect: Connect, disconnected: () 
       setLibrary(list)
       setData(discovery)
       const item =
-        initial || latest
+        (initial && !text()) || latest
           ? list.sessions.find((s) => !s.archived)
           : list.sessions.find((s) => s.session === wanted)
       initial = false
@@ -435,6 +441,13 @@ export function createChat(account: Account, connect: Connect, disconnected: () 
     action,
     open,
     choose,
+    async configure(change: object) {
+      if (!ready() || sending() || !data()?.provider_settings || !connection.configure)
+        throw Error("Reconnect to manage providers.")
+      const epoch = version
+      await connection.configure(change)
+      if (version === epoch) void reload()
+    },
     refreshCurrent: () => {
       if (ready() && !sending()) void reload()
     },

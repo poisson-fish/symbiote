@@ -103,12 +103,63 @@ impl Model {
     }
 }
 
-pub(super) fn direct(app: &App, actor: &str, id: &str) -> Result<(Model, Box<dyn Provider>)> {
-    let cfg = app.cfg.profiles.get(id).context("unknown profile")?;
+pub(super) fn direct(
+    app: &App,
+    db: &Connection,
+    client: &Client,
+    id: &str,
+) -> Result<(Model, Box<dyn Provider>, u32)> {
+    let actor = client.actor.as_str();
+    let Some(cfg) = app.cfg.profiles.get(id) else {
+        ensure!(
+            app.cfg.browser_providers && id.starts_with("web-"),
+            "unknown profile"
+        );
+        let (provider, quota, binding) = browser_profiles::resolve(&app.dir, db, client, id)?;
+        let revision = digest(serde_json::to_vec(&(actor, binding, provider.scope()))?);
+        return Ok((
+            Model {
+                selector: id.into(),
+                provider: "gateway".into(),
+                billing_owner: actor.into(),
+                profile: provider.profile.clone(),
+                binding: None,
+                revision,
+            },
+            Box::new(provider),
+            quota,
+        ));
+    };
     ensure!(
         cfg.owner.as_deref().is_none_or(|s| s == actor) && cfg.daily_runs > 0,
         "private profile"
     );
+    if let Some(model) = &cfg.chatgpt_model {
+        ensure!(
+            id == "chatgpt" && cfg.owner.as_deref() == Some(actor),
+            "private subscription"
+        );
+        let uid: String = db.query_row(
+            "SELECT uid FROM accounts WHERE name=? AND owner",
+            [actor],
+            |r| r.get(0),
+        )?;
+        let binding = chatgpt::binding(&app.dir, &uid)?;
+        let provider = ChatCompletions::chatgpt(&app.dir, &uid, model)?;
+        let revision = digest(serde_json::to_vec(&(actor, binding, provider.scope()))?);
+        return Ok((
+            Model {
+                selector: id.into(),
+                provider: "gateway".into(),
+                billing_owner: actor.into(),
+                profile: provider.profile.clone(),
+                binding: None,
+                revision,
+            },
+            Box::new(provider),
+            cfg.daily_runs,
+        ));
+    }
     let (profile, provider): (_, Box<dyn Provider>) = if id == "mock" {
         let mock = Mock {
             delay: Duration::from_millis(25),
@@ -147,17 +198,19 @@ pub(super) fn direct(app: &App, actor: &str, id: &str) -> Result<(Model, Box<dyn
             revision,
         },
         provider,
+        cfg.daily_runs,
     ))
 }
 
 pub(super) struct Catalog<'a> {
     app: &'a App,
+    db: &'a Connection,
     client: &'a Client,
     models: BTreeMap<String, Option<Model>>,
 }
 
 impl<'a> Catalog<'a> {
-    pub fn new(app: &'a App, db: &Connection, client: &'a Client) -> Result<Self> {
+    pub fn new(app: &'a App, db: &'a Connection, client: &'a Client) -> Result<Self> {
         let models = app
             .hub
             .providers
@@ -167,6 +220,7 @@ impl<'a> Catalog<'a> {
             .collect();
         Ok(Self {
             app,
+            db,
             client,
             models,
         })
@@ -187,9 +241,9 @@ impl<'a> Catalog<'a> {
                 if selector.contains('/') {
                     return None;
                 }
-                direct(self.app, &self.client.actor, selector)
+                direct(self.app, self.db, self.client, selector)
                     .ok()
-                    .map(|(m, _)| m)
+                    .map(|(m, _, _)| m)
             })
             .clone()
     }

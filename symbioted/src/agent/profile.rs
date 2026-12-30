@@ -49,6 +49,8 @@ pub struct ChatCompletions {
     scope: String,
     key: Option<String>,
     client: Client,
+    #[cfg(feature = "gateway")]
+    plan: Option<(PathBuf, String)>,
 }
 
 #[derive(Debug)]
@@ -102,7 +104,61 @@ fn private_file(path: &Path, workspace: Option<&Path>, limit: u64) -> Result<Vec
     Ok(data)
 }
 
+fn http(builder: reqwest::ClientBuilder) -> Result<Client> {
+    Ok(builder
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(30))
+        .build()?)
+}
+
 impl ChatCompletions {
+    #[cfg(feature = "gateway")]
+    pub(crate) fn chatgpt(dir: &Path, uid: &str, model: &str) -> Result<Self> {
+        ensure!(
+            !model.is_empty() && model.len() <= 128 && model.bytes().all(|b| b.is_ascii_graphic()),
+            "Invalid model"
+        );
+        let limits = Limits {
+            context_tokens: 32768,
+            reply_tokens: 4096,
+            run_tokens: 32768,
+            ..Limits::default()
+        };
+        let profile = PublicProfile {
+            name: "chatgpt".into(),
+            model: model.into(),
+            destination: Destination::Hosted,
+            origin: "https://api.openai.com".into(),
+            subscription: Some(Subscription::ChatGpt),
+            outbound: Outbound::PromptOnly,
+            features: vec![],
+            context_tokens: limits.context_tokens,
+        };
+        Ok(Self {
+            #[cfg(feature = "remote-provider")]
+            image: None,
+            #[cfg(feature = "remote-provider")]
+            trust_anchor: None,
+            endpoint: "https://api.openai.com/v1/responses".into(),
+            limits,
+            label: format!("ChatGPT plan / {model} / prompt only"),
+            scope: serde_json::to_string(&profile)?,
+            profile,
+            key: None,
+            plan: Some((dir.into(), uid.into())),
+            client: http(Client::builder())?,
+        })
+    }
+
+    #[cfg(feature = "gateway")]
+    pub(crate) fn managed(name: &str, config: Value) -> Result<Self> {
+        Self::configured(serde_json::from_value(config)?, name, None, None)
+    }
+
     pub fn load(path: &Path, name: &str, workspace: &Path) -> Result<Self> {
         Self::from_file(path, name, Some(&workspace.canonicalize()?))
     }
@@ -172,9 +228,12 @@ impl ChatCompletions {
                 && config.model.bytes().all(|b| b.is_ascii_graphic()),
             "invalid profile name or model"
         );
-        if config.endpoint.trim_end_matches('/').ends_with("/v1") {
-            config.endpoint = format!("{}/chat/completions", config.endpoint.trim_end_matches('/'));
-        }
+        let base = config.endpoint.trim_end_matches('/');
+        config.endpoint = if base.ends_with("/v1") || base.ends_with("/v1beta/openai") {
+            format!("{base}/chat/completions")
+        } else {
+            base.to_owned()
+        };
         let url = Url::parse(&config.endpoint).map_err(|_| anyhow::anyhow!("invalid endpoint"))?;
         // Ollama's local server routes cloud model tags off-device. Keep
         // unrelated OpenAI-compatible endpoints free to use their own names.
@@ -257,15 +316,9 @@ impl ChatCompletions {
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(cert);
         }
-        let client = builder
-            .no_proxy()
-            .pool_max_idle_per_host(0)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(30))
-            .build()?;
+        let client = http(builder)?;
         let (destination, origin) = match subscription {
+            Some(Subscription::ChatGpt) => bail!("ChatGPT requires a local registration"),
             Some(Subscription::OllamaCloud) => {
                 (Destination::Hosted, "https://ollama.com".to_owned())
             }
@@ -318,6 +371,8 @@ impl ChatCompletions {
             scope,
             key,
             client,
+            #[cfg(feature = "gateway")]
+            plan: None,
         })
     }
 }
@@ -389,6 +444,21 @@ impl PublicProfile {
                 || (r.observations.is_empty() && r.tools.is_empty()),
             "workspace data unavailable for this profile"
         );
+        if self.subscription == Some(Subscription::ChatGpt) {
+            ensure!(
+                png.is_none() && self.outbound == Outbound::PromptOnly,
+                "Prompt only"
+            );
+            let mut input = vec![];
+            if !r.history.is_empty() {
+                input.push(json!({"role":"user","content":r.history}));
+            }
+            input.push(json!({"role":"user","content":r.user}));
+            return Ok(serde_json::to_vec(
+                &json!({"model":self.model, "instructions":r.instruction,
+                "input":input, "store":false,"stream":true}),
+            )?);
+        }
         // The wire identifies fixed schemas by name. Never accept schema
         // contents, URLs or headers supplied by a caller.
         let mut allowed = self.tools(None);
@@ -450,6 +520,11 @@ impl PublicProfile {
             messages.push(json!({"role":"tool","tool_call_id":id,"content":content}));
         }
         let mut body = json!({"model":self.model,"messages":messages,"stream":true,"max_tokens":r.reply_tokens});
+        // Reasoning models on the OpenAI API reject legacy max_tokens.
+        if self.origin == "https://api.openai.com" {
+            body.as_object_mut().unwrap().remove("max_tokens");
+            body["max_completion_tokens"] = json!(r.reply_tokens);
+        }
         if self.features.contains(&Feature::Usage) {
             body["stream_options"] = json!({"include_usage":true});
         }
@@ -569,12 +644,24 @@ impl Provider for ChatCompletions {
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
             .body(self.profile.render(r, image.as_deref())?);
-        if let Some(key) = &self.key {
-            req = req.bearer_auth(key);
-        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
+        let key = self.key.clone();
+        #[cfg(feature = "gateway")]
+        let key = if let Some((dir, uid)) = &self.plan {
+            ensure!(!control.stopped(), "request stopped");
+            Some(
+                runtime
+                    .block_on(crate::shared::chatgpt::token(dir, uid))
+                    .map_err(|_| SignInRequired)?,
+            )
+        } else {
+            key
+        };
+        if let Some(key) = &key {
+            req = req.bearer_auth(key);
+        }
         let response = wait(&runtime, control, async { req.send().await })?;
         if self.profile.subscription.is_some()
             && matches!(
@@ -592,7 +679,8 @@ impl Provider for ChatCompletions {
             response,
             buffer: Vec::new(),
             total: 0,
-            decoder: super::sse::Decoder::new(self.key.clone()),
+            decoder: super::sse::Decoder::new(key),
+            responses: self.profile.subscription == Some(Subscription::ChatGpt),
             done: false,
         }))
     }
@@ -625,6 +713,7 @@ struct Events<'a> {
     buffer: Vec<u8>,
     total: usize,
     decoder: super::sse::Decoder,
+    responses: bool,
     done: bool,
 }
 
@@ -636,8 +725,12 @@ impl Events<'_> {
             }
             if let Some(end) = self.buffer.iter().position(|b| *b == b'\n') {
                 let line = self.buffer.drain(..=end).collect::<Vec<_>>();
-                self.decoder
-                    .line(std::str::from_utf8(&line)?.trim_end_matches(['\r', '\n']))?;
+                let line = std::str::from_utf8(&line)?.trim_end_matches(['\r', '\n']);
+                if self.responses {
+                    self.decoder.response_line(line)?;
+                } else {
+                    self.decoder.line(line)?;
+                }
             } else {
                 let chunk = wait(&self.runtime, self.control, self.response.chunk())?
                     .context("incomplete stream")?;

@@ -194,8 +194,9 @@ export function App(props: {
   navigation?: (chat: Chat) => JSX.Element
   gatewayName?: string
   disconnected?: boolean
+  initialDraft?: string
 }) {
-  const c = createChat(props.account, props.connect, () => !!props.disconnected)
+  const c = createChat(props.account, props.connect, () => !!props.disconnected, props.initialDraft)
   const { open: sidebar, setOpen: setSidebar, closeMobile } = props.host?.sidebar ?? createSidebar()
   const [details, setDetails] = createSignal(false)
   const [modal, setModal] = createSignal<{ panel: Panel; space?: Workspace; item?: Session }>()
@@ -228,6 +229,7 @@ export function App(props: {
   })
   onMount(() => {
     if (props.host) onCleanup(props.host.attach(c, () => panel("account")))
+    if (props.initialDraft) document.getElementById("prompt")?.focus()
     function key(e: KeyboardEvent) {
       if (document.querySelector("dialog[open]")) return
       if (e.key === "Escape" && !modal()) {
@@ -429,12 +431,12 @@ export function App(props: {
           </button>
           <div class="ml-auto flex shrink-0 items-center gap-1">
             <span class="online hidden max-w-52 truncate lg:flex">
-              <i classList={{ connected: c.ready() }} />
+              <i classList={{ connected: c.ready() || (!!c.data() && navigator.onLine) }} />
               {props.disconnected
                 ? "Reconnecting…"
                 : props.demo
                   ? "Local demo"
-                  : c.ready()
+                  : c.ready() || (c.data() && navigator.onLine)
                     ? props.gatewayName || "Gateway online"
                     : navigator.onLine
                       ? "Connecting"
@@ -475,18 +477,7 @@ export function App(props: {
           </div>
         </header>
         <section id="session" data-id={c.session()?.session || ""} class="flex min-h-0 flex-1 flex-col">
-          <Show
-            when={!props.disconnected}
-            fallback={
-              <div class="m-auto px-6 text-center" role="status">
-                <Server class="mx-auto mb-4 text-lilac" size={25} />
-                <h2>Waiting for the gateway</h2>
-                <p class="mt-2 text-muted">We’ll reopen this session when the gateway reconnects.</p>
-              </div>
-            }
-          >
-            <Transcript chat={c} draft={draft} />
-          </Show>
+          <Transcript chat={c} draft={draft} />
           <Composer chat={c} pick={panel} />
         </section>
       </main>

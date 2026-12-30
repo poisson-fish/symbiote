@@ -17,7 +17,7 @@ import {
   type Session,
   type Worker,
 } from "../src/model.ts"
-import { query, wire } from "../src/gateway.ts"
+import { chatConnection, query, wire } from "../src/gateway.ts"
 
 const model: Model = {
   selector: "gpu/vision",
@@ -30,7 +30,14 @@ const model: Model = {
   billing_owner: "lab",
   outbound: "workspace",
 }
-const worker: Worker = { worker: "alpha", online: true, models: [model], image: true, sections: [], tools: [] }
+const worker: Worker = {
+  worker: "alpha",
+  online: true,
+  models: [model],
+  image: true,
+  sections: [],
+  tools: [],
+}
 const data: Discovery = {
   agent_host: { id: "host", origin: "test" },
   workers: [worker],
@@ -61,8 +68,8 @@ test("images require a remote model, workspace disclosure and an image grant", a
 
 test("strip ancillary PNG chunks and reject an incomplete chunk", async () => {
   const source = new Uint8Array([
-    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, 116, 69, 88, 116, 0, 0, 0, 0, 0, 0, 0, 0, 73, 69, 78, 68, 0, 0,
-    0, 0,
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0, 116, 69, 88, 116, 0, 0, 0, 0, 0, 0, 0, 0, 73, 69, 78, 68, 0,
+    0, 0, 0,
   ])
   const actual = new Uint8Array(await stripPng(source.buffer).arrayBuffer())
   assert.deepEqual(actual, new Uint8Array([...source.slice(0, 8), ...source.slice(20)]))
@@ -114,4 +121,55 @@ test("only a leading public thinking block is separated from streamed text", () 
   assert.deepEqual(splitAnswer("<think>progress"), { note: "progress", answer: "" })
   assert.deepEqual(splitAnswer("<think>progress</think> answer"), { note: "progress", answer: "answer" })
   assert.deepEqual(splitAnswer("quote <think>"), { answer: "quote <think>" })
+})
+
+test("scheduled feed renewal keeps the cursor, checks the target again and only sends GETs", async (t) => {
+  const descriptors = ["document", "navigator"].map(
+    (name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const,
+  )
+  t.after(() => {
+    for (const [name, value] of descriptors) {
+      if (value) Object.defineProperty(globalThis, name, value)
+      else Reflect.deleteProperty(globalThis, name)
+    }
+  })
+  Object.defineProperty(globalThis, "document", { configurable: true, value: { hidden: false } })
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { onLine: true } })
+  let clock = 0
+  t.mock.method(performance, "now", () => clock)
+  const urls: string[] = []
+  const frames: object[] = []
+  let cursor = 0
+  const connect = chatConnection(
+    { actor: "ari", csrf: "test", segments: ["lab"] },
+    () => assert.fail("unexpected expiration"),
+    <T>(input: object) => {
+      if ("op" in input && input.op === "event") cursor = 9
+      return { after: cursor } as T
+    },
+    async (url, init) => {
+      urls.push(url)
+      assert.equal(init.method, "GET")
+      const first = urls.length === 1
+      if (first) clock += 60000
+      return new Response(first ? "data: {}\n\n" : "", {
+        headers: { "x-symbiote-target": first ? "ari / lab / alpha / test" : "ari / lab / beta / test" },
+      })
+    },
+  )
+  const connection = connect("lab", new AbortController().signal)
+  const item = {
+    session: "session",
+    worker: "alpha",
+    profile: "test",
+    active: false,
+    writable: true,
+    manage: true,
+  }
+  await assert.rejects(
+    connection.stream(item, true, (event) => frames.push(event)),
+    /target changed/,
+  )
+  assert.deepEqual(urls, ["/v1/events?session=session&after=0", "/v1/events?session=session&after=9"])
+  assert.deepEqual(frames.at(-1), { clearReview: true, clearReport: true })
 })

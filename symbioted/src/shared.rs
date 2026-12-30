@@ -6,7 +6,11 @@ mod api;
 #[cfg(feature = "gateway")]
 mod browser;
 #[cfg(feature = "gateway")]
+mod browser_profiles;
+#[cfg(feature = "gateway")]
 mod chat;
+#[cfg(feature = "gateway")]
+pub(crate) mod chatgpt;
 #[cfg(feature = "gateway")]
 mod devices;
 #[cfg(feature = "gateway")]

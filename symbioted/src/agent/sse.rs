@@ -69,6 +69,64 @@ impl Decoder {
         }
     }
 
+    // Responses streams have a typed terminal event. An interrupted stream
+    // or a late plan-limit error must never count as a completed answer.
+    pub fn response_line(&mut self, line: &str) -> Result<()> {
+        if let Some(data) = line.strip_prefix("data:") {
+            self.data.push_str(data.trim_start());
+            self.data.push('\n');
+            ensure!(self.data.len() <= 128 * 1024, "oversize event");
+        } else if line.is_empty() && !self.data.is_empty() {
+            let data = std::mem::take(&mut self.data);
+            let frame: serde_json::Value = serde_json::from_str(&data)?;
+            match frame["type"].as_str() {
+                Some("response.output_text.delta" | "response.refusal.delta") => {
+                    let text = frame["delta"].as_str().context("invalid delta")?;
+                    self.text |= !text.is_empty();
+                    self.tail.push_str(text);
+                    self.flush(false)?;
+                }
+                Some("response.completed") => {
+                    let result = &frame["response"];
+                    ensure!(
+                        self.text && result["status"] == "completed" && result["error"].is_null(),
+                        "invalid completion"
+                    );
+                    self.flush(true)?;
+                    let usage = &result["usage"];
+                    if let (Some(input), Some(output)) = (
+                        usage["input_tokens"].as_u64(),
+                        usage["output_tokens"].as_u64(),
+                    ) {
+                        self.ready.push_back(Chunk::Usage(Counts {
+                            prompt_tokens: input,
+                            completion_tokens: output,
+                            prompt_tokens_details: Some(Details {
+                                cached_tokens: usage["input_tokens_details"]["cached_tokens"]
+                                    .as_u64(),
+                            }),
+                        }));
+                    }
+                    self.ready.push_back(Chunk::Stop);
+                }
+                Some(
+                    "error" | "response.failed" | "response.incomplete" | "response.cancelled",
+                )
+                | None => anyhow::bail!("ChatGPT request did not complete"),
+                Some(_) => {}
+            }
+        } else {
+            ensure!(
+                line.is_empty()
+                    || line.starts_with(':')
+                    || line.starts_with("event:")
+                    || line.starts_with("id:"),
+                "invalid SSE field"
+            );
+        }
+        Ok(())
+    }
+
     pub fn line(&mut self, line: &str) -> Result<()> {
         if let Some(data) = line.strip_prefix("data:") {
             self.data.push_str(data.trim_start());
@@ -200,6 +258,50 @@ impl Decoder {
                 self.tail.drain(..self.tail.len() - keep).collect(),
             ));
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod responses_tests {
+    use super::*;
+
+    #[test]
+    fn responses_need_completed_and_protect_split_token_echoes() -> Result<()> {
+        let mut decoder = Decoder::new(Some("secret".into()));
+        let event = |d: &mut Decoder, json: &str| -> Result<()> {
+            d.response_line(&format!("data: {json}"))?;
+            d.response_line("")
+        };
+        event(
+            &mut decoder,
+            r#"{"type":"response.output_text.delta","delta":"Hello"}"#,
+        )?;
+        assert!(matches!(decoder.ready.pop_front(),Some(Chunk::Text(t)) if t=="Hello"));
+        assert!(decoder.ready.is_empty());
+        event(
+            &mut decoder,
+            r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":9,"output_tokens":2}}}"#,
+        )?;
+        assert!(matches!(decoder.ready.pop_front(),Some(Chunk::Usage(c)) if c.prompt_tokens==9));
+        assert!(matches!(decoder.ready.pop_front(), Some(Chunk::Stop)));
+        for op in ["response.failed", "response.incomplete", "error"] {
+            let mut d = Decoder::default();
+            assert!(event(&mut d, &format!(r#"{{"type":"{op}"}}"#)).is_err());
+            assert!(d.ready.is_empty());
+        }
+        event(
+            &mut decoder,
+            r#"{"type":"response.output_text.delta","delta":"sec"}"#,
+        )?;
+        assert!(decoder.ready.is_empty());
+        assert!(
+            event(
+                &mut decoder,
+                r#"{"type":"response.output_text.delta","delta":"ret"}"#
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

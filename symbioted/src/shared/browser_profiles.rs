@@ -1,0 +1,436 @@
+// Owner opt-in. Browser profiles cannot name a local file, change a file
+// profile or grant worker access. The key goes only to its original URL.
+use super::{api::App, state::Client, *};
+use crate::agent::profile::ChatCompletions;
+use axum::{
+    Json,
+    extract::State,
+    http::{HeaderMap, StatusCode},
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+pub(super) fn presets() -> Value {
+    json!([
+        ["OpenAI", "https://api.openai.com/v1"],
+        [
+            "Google Gemini",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        ],
+        [
+            "Anthropic Claude · compatibility API",
+            "https://api.anthropic.com/v1"
+        ],
+        ["OpenRouter", "https://openrouter.ai/api/v1"],
+        ["Groq", "https://api.groq.com/openai/v1"],
+        ["Mistral", "https://api.mistral.ai/v1"],
+        ["Ollama", "http://127.0.0.1:11434/v1"],
+        ["LM Studio", "http://127.0.0.1:1234/v1"]
+    ])
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Spec {
+    endpoint: String,
+    destination: String,
+    model: String,
+    context_tokens: u32,
+    reply_tokens: u32,
+    daily_runs: u32,
+    read: bool,
+    usage: bool,
+}
+
+impl Spec {
+    fn build(&self, dir: &Path, id: &str, key: Option<&str>) -> Result<ChatCompletions> {
+        ensure!(
+            matches!(self.destination.as_str(), "local" | "hosted")
+                && self.daily_runs > 0
+                && self.reply_tokens < self.context_tokens
+                && self.context_tokens <= 1_000_000,
+            "Check the destination and limits"
+        );
+        let mut features = vec![];
+        if self.read {
+            features.push("read");
+        }
+        if self.usage {
+            features.push("usage");
+        }
+        let mut profile = json!({
+            "endpoint": self.endpoint, "destination": self.destination, "model": self.model,
+            "context_tokens": self.context_tokens, "features": features,
+            "outbound": if self.read { "workspace" } else { "prompt_only" },
+            "limits": {"reply_tokens": self.reply_tokens, "run_tokens":self.context_tokens}
+        });
+        if let Some(key) = key {
+            profile["secret_file"] = json!(dir.join(Uuid::parse_str(key)?.to_string()));
+        }
+        ChatCompletions::managed(id, profile)
+    }
+}
+
+// Keep each in-flight request tied to the settings and key it started
+// with. The session itself may survive limit changes and key rotations.
+pub(super) fn version(db: &Connection, client: &Client, id: &str) -> Result<String> {
+    Ok(db.query_row(
+        "SELECT version FROM browser_profiles b JOIN accounts a ON b.uid=a.uid
+         WHERE a.owner AND a.name=? AND b.segment=? AND b.id=?",
+        params![client.actor, client.segment, id],
+        |r| r.get(0),
+    )?)
+}
+
+pub(super) fn resolve(
+    dir: &Path,
+    db: &Connection,
+    client: &Client,
+    id: &str,
+) -> Result<(ChatCompletions, u32, String)> {
+    let (raw, key, binding): (String, Option<String>, String) = db.query_row(
+        "SELECT config,key_id,binding FROM browser_profiles b JOIN accounts a ON b.uid=a.uid
+         WHERE a.owner AND a.name=? AND b.segment=? AND b.id=?",
+        params![client.actor, client.segment, id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    let spec: Spec = serde_json::from_str(&raw)?;
+    Ok((
+        spec.build(dir, id, key.as_deref())?,
+        spec.daily_runs,
+        binding,
+    ))
+}
+
+fn owner(db: &Connection, c: &Client) -> Result<String> {
+    ensure!(c.browser, "Browser required");
+    c.valid(db)?;
+    Ok(db.query_row(
+        "SELECT uid FROM accounts WHERE owner AND name=?",
+        [&c.actor],
+        |r| r.get(0),
+    )?)
+}
+
+// Retire grants and private credentials with the old account identity.
+// Only delete UUID-named keys after the recovery transaction commits.
+pub(super) fn forget(db: &Connection, actor: &str) -> Result<Vec<Uuid>> {
+    db.execute(
+        "DELETE FROM grants WHERE actor=?1 AND EXISTS (
+            SELECT 1 FROM browser_profiles b JOIN accounts a ON a.uid=b.uid
+            WHERE a.name=?1 AND b.segment=grants.segment AND grants.permission='model-'||b.id)",
+        [actor],
+    )?;
+    let mut stmt = db.prepare(
+        "DELETE FROM browser_profiles WHERE uid=(SELECT uid FROM accounts WHERE name=?) RETURNING key_id",
+    )?;
+    let mut keys = Vec::new();
+    let mut rows = stmt.query([actor])?;
+    while let Some(row) = rows.next()? {
+        if let Some(key) = row.get::<_, Option<String>>(0)? {
+            keys.push(Uuid::parse_str(&key)?);
+        }
+    }
+    Ok(keys)
+}
+
+pub(super) fn settings(db: &Connection, c: &Client) -> Result<Value> {
+    let uid = owner(db, c)?;
+    let mut q = db.prepare("SELECT id,config,key_id IS NOT NULL,version FROM browser_profiles WHERE uid=? AND segment=? ORDER BY id")?;
+    let mut items = vec![];
+    let mut grants = db.prepare(
+        "SELECT worker FROM grants WHERE actor=? AND segment=? AND permission=? ORDER BY worker",
+    )?;
+    let mut rows = q.query(params![uid, c.segment])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let spec: Spec = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let workers = grants
+            .query_map(params![c.actor, c.segment, format!("model-{id}")], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        items.push(json!({"id":id, "spec":spec, "workers":workers, "has_key":row.get::<_,bool>(2)?, "version":row.get::<_,String>(3)?}));
+    }
+    Ok(json!({"presets":presets(),"profiles":items}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Change {
+    id: String,
+    version: Option<String>,
+    spec: Option<Spec>,
+    workers: Option<Vec<String>>,
+    key: Option<String>,
+    #[serde(default)]
+    remove: bool,
+}
+
+pub(super) async fn change(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(input): Json<Change>,
+) -> Result<StatusCode, StatusCode> {
+    if !app.cfg.browser_providers {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let (mut db, c) = app.client(&headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
+    if !c.browser || app.cfg.profiles.contains_key(&input.id) || input.id == "mock" {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    // Reject a change that would put the owner's discovery response over
+    // the transport limit. Otherwise the editor itself becomes unreachable.
+    apply_checked(&app.dir, &mut db, &c, input, |tx| {
+        api::discovery(&app, tx, &c)
+            .map(drop)
+            .map_err(|_| anyhow::anyhow!("Discovery unavailable"))
+    })
+    .map_err(|_| StatusCode::BAD_REQUEST)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn apply_checked(
+    dir: &Path,
+    db: &mut Connection,
+    c: &Client,
+    input: Change,
+    check: impl FnOnce(&Connection) -> Result<()>,
+) -> Result<()> {
+    let id = input.id;
+    name(&id)?;
+    ensure!(
+        id.starts_with("web-") && id.len() > 4,
+        "Invalid browser profile"
+    );
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let uid = owner(&tx, c)?;
+    let existing = tx
+        .query_row(
+            "SELECT config,key_id,version FROM browser_profiles WHERE id=? AND uid=? AND segment=?",
+            params![id, uid, c.segment],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    ensure!(
+        existing.as_ref().map(|x| &x.2) == input.version.as_ref(),
+        "Profile changed"
+    );
+    let old_key = existing.as_ref().and_then(|x| x.1.as_deref());
+    let permission = format!("model-{id}");
+    if existing.is_none() {
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM browser_profiles", [], |r| r.get(0))?;
+        ensure!(count < 32 && !tx.query_row("SELECT EXISTS(SELECT 1 FROM grants WHERE permission=? OR substr(permission,instr(permission,':'))=?)",
+            params![permission,format!(":{id}")], |r|r.get::<_,bool>(0))?, "Name reserved or limit reached");
+    }
+    tx.execute(
+        "DELETE FROM grants WHERE actor=? AND segment=? AND permission=?",
+        params![c.actor, c.segment, permission],
+    )?;
+    let mut new_key = None;
+    if input.remove {
+        ensure!(existing.is_some(), "Unknown profile");
+        tx.execute("DELETE FROM browser_profiles WHERE id=?", [&id])?;
+    } else {
+        let spec = input.spec.context("Missing configuration")?;
+        let workers = input.workers.context("Select workers")?;
+        ensure!(
+            !workers.is_empty() && workers.len() <= 256,
+            "Select workers"
+        );
+        for worker in workers {
+            let rights = c.rights(&tx, &worker)?;
+            ensure!(
+                rights.contains("read") && rights.contains("history"),
+                "Worker unavailable"
+            );
+            tx.query_row(
+                "SELECT 1 FROM workers WHERE name=? AND invite IS NULL",
+                [&worker],
+                |_| Ok(()),
+            )?;
+            tx.execute(
+                "INSERT INTO grants VALUES(?,?,?,?)",
+                params![c.actor, c.segment, worker, permission],
+            )?;
+        }
+        if let Some((raw, _, _)) = &existing {
+            let old: Spec = serde_json::from_str(raw)?;
+            ensure!(
+                old.endpoint == spec.endpoint && old.destination == spec.destination,
+                "Use a new profile for a new endpoint"
+            );
+        }
+        // Validate fully before writing any credential. Never deserialize
+        // credential paths, trust anchors or arbitrary tool features here.
+        spec.build(dir, &id, None)?;
+        if let Some(key) = input.key.as_ref() {
+            ensure!(
+                !key.is_empty() && key.len() <= 4096 && key.bytes().all(|c| c.is_ascii_graphic()),
+                "Invalid key"
+            );
+            new_key = Some(Uuid::new_v4().to_string());
+        }
+        let key_id = new_key.as_deref().or(old_key);
+        let raw = serde_json::to_string(&spec)?;
+        let version = Uuid::new_v4().to_string();
+        if existing.is_some() {
+            tx.execute(
+                "UPDATE browser_profiles SET config=?,key_id=?,version=? WHERE id=?",
+                params![raw, key_id, version, id],
+            )?;
+        } else {
+            tx.execute("INSERT INTO browser_profiles(id,uid,segment,config,key_id,version,binding) VALUES(?,?,?,?,?,?,?)",
+                params![id,uid,c.segment,raw,key_id,version,Uuid::new_v4().to_string()])?;
+        }
+        if let (Some(key), Some(file)) = (input.key, &new_key) {
+            create(&dir.join(file), key.as_bytes())?;
+        }
+    }
+    let checked = if input.remove { Ok(()) } else { check(&tx) };
+    if let Err(e) = checked.and_then(|()| Ok(tx.commit()?)) {
+        if let Some(file) = new_key {
+            let _ = fs::remove_file(dir.join(file));
+        }
+        return Err(e);
+    }
+    if (input.remove || new_key.is_some())
+        && let Some(file) = old_key
+    {
+        fs::remove_file(dir.join(Uuid::parse_str(file)?.to_string()))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn apply(dir: &Path, db: &mut Connection, c: &Client, input: Change) -> Result<()> {
+        apply_checked(dir, db, c, input, |_| Ok(()))
+    }
+
+    #[test]
+    fn editing_is_owner_only_versioned_and_cannot_retarget_a_key() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = &root.path().canonicalize()?;
+        state::administer(dir, "bootstrap", &["ari"])?;
+        state::administer(dir, "invite", &["sam"])?;
+        let mut db = state::init(dir)?;
+        let browser = |actor: &str| Client {
+            id: actor.into(),
+            browser: true,
+            actor: actor.into(),
+            segment: "lab".into(),
+        };
+        let ari = browser("ari");
+        let sam = browser("sam");
+        db.execute(
+            "INSERT INTO workers(name,fingerprint,cert) VALUES('dev','pin',x'00')",
+            [],
+        )?;
+        for actor in ["ari", "sam"] {
+            db.execute(
+                "INSERT INTO clients VALUES(?1,?1,?1,'nexus-account',NULL,?2)",
+                params![actor, i64::MAX],
+            )?;
+            state::admin(
+                dir,
+                "grant",
+                &[actor, "lab", "dev", "member,discover,read,history"],
+            )?;
+        }
+        let mut input = json!({"id":"web-local","workers":["dev"],"key":"fixture-private-key",
+            "spec":{"endpoint":"http://127.0.0.1:11434/v1","destination":"local",
+            "model":"model-one","usage":false,"read":false,"reply_tokens":512,
+            "daily_runs":7,"context_tokens":8192}});
+        let change = |v: &Value| serde_json::from_value::<Change>(v.clone()).unwrap();
+        assert!(apply(dir, &mut db, &sam, change(&input)).is_err());
+        assert!(settings(&db, &sam).is_err());
+        let mut terminal = ari.clone();
+        terminal.browser = false;
+        assert!(apply(dir, &mut db, &terminal, change(&input)).is_err());
+        input["spec"]["secret_file"] = json!("/private/config");
+        assert!(serde_json::from_value::<Change>(input.clone()).is_err());
+        input["spec"].as_object_mut().unwrap().remove("secret_file");
+        input["workers"] = json!(["ungranted"]);
+        assert!(apply(dir, &mut db, &ari, change(&input)).is_err());
+        input["workers"] = json!(["dev"]);
+        let mut written = None;
+        assert!(
+            apply_checked(dir, &mut db, &ari, change(&input), |tx| {
+                written = Some(
+                    tx.query_row("SELECT key_id FROM browser_profiles", [], |r| {
+                        r.get::<_, String>(0)
+                    })?,
+                );
+                bail!("Response too large")
+            })
+            .is_err()
+        );
+        assert!(!dir.join(written.unwrap()).exists());
+        assert!(!ari.rights(&db, "dev")?.contains("model-web-local"));
+        apply(dir, &mut db, &ari, change(&input))?;
+        assert!(apply(dir, &mut db, &ari, change(&input)).is_err());
+        let info = settings(&db, &ari)?;
+        assert!(!info.to_string().contains("fixture-private-key"));
+        assert_eq!(info["profiles"][0]["has_key"], true);
+        assert!(resolve(dir, &db, &sam, "web-local").is_err());
+        let prior = version(&db, &ari, "web-local")?;
+        let (_, quota, binding) = resolve(dir, &db, &ari, "web-local")?;
+        assert_eq!(quota, 7);
+        let key_file = |db: &Connection| -> Result<PathBuf> {
+            Ok(dir.join(
+                db.query_row("SELECT key_id FROM browser_profiles", [], |r| {
+                    r.get::<_, String>(0)
+                })?,
+            ))
+        };
+        let key = key_file(&db)?;
+        assert_eq!(read(&key)?, b"fixture-private-key");
+        input["version"] = info["profiles"][0]["version"].clone();
+        input["key"] = Value::Null;
+        input["spec"]["endpoint"] = json!("https://other.example/v1");
+        input["spec"]["destination"] = json!("hosted");
+        assert!(apply(dir, &mut db, &ari, change(&input)).is_err());
+        assert!(ari.rights(&db, "dev")?.contains("model-web-local"));
+        input["spec"] = info["profiles"][0]["spec"].clone();
+        input["key"] = json!("replaced");
+        apply(dir, &mut db, &ari, change(&input))?;
+        assert!(!key.exists());
+        let key = key_file(&db)?;
+        assert_eq!(read(&key)?, b"replaced");
+        assert_ne!(version(&db, &ari, "web-local")?, prior);
+        assert_eq!(resolve(dir, &db, &ari, "web-local")?.2, binding);
+        assert!(apply(dir, &mut db, &ari, change(&input)).is_err());
+        let version = settings(&db, &ari)?["profiles"][0]["version"].clone();
+        apply(
+            dir,
+            &mut db,
+            &ari,
+            change(&json!({"id":"web-local","version":version,"remove":true})),
+        )?;
+        assert!(!key.exists());
+        assert!(!ari.rights(&db, "dev")?.contains("model-web-local"));
+        input["version"] = Value::Null;
+        apply(dir, &mut db, &ari, change(&input))?;
+        assert_ne!(resolve(dir, &db, &ari, "web-local")?.2, binding);
+        let retired = key_file(&db)?;
+        state::administer(dir, "recover", &["ari"])?;
+        assert!(!retired.exists());
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM browser_profiles", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        assert!(resolve(dir, &db, &ari, "web-local").is_err());
+        Ok(())
+    }
+}

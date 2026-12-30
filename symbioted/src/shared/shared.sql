@@ -115,3 +115,9 @@ SELECT name,uid FROM accounts a WHERE passkey IS NOT NULL OR EXISTS (
     SELECT 1 FROM clients c WHERE c.actor=a.name AND c.segment IS NULL
       AND c.label IN ('nexus-browser','nexus-account') AND c.expires>unixepoch('subsec')*1000
 );
+
+-- Keys live in separate owner-only files. Account recovery invalidates access.
+CREATE TABLE IF NOT EXISTS browser_profiles (
+    id TEXT PRIMARY KEY, uid TEXT NOT NULL, segment TEXT NOT NULL, config TEXT NOT NULL,
+    key_id TEXT UNIQUE, version TEXT NOT NULL, binding TEXT UNIQUE NOT NULL
+);

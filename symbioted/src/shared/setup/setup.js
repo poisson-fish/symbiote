@@ -178,6 +178,24 @@ async function refresh() {
   if (client && info.origin) text("sub","Paired · " + modes[mode] + " · " + info.origin)
   if (gateway && info.origin) {
     show("browserChat",managed)
+    show("localWorker",info.combined)
+    show("disableLocal",!!info.enabled)
+    for (const key of ["workspace","worker"]) {
+      const input = field("localPolicy",key)
+      input.readOnly = !!info.local
+      if (info.local) input.value = info.local[key]
+    }
+    field("localPolicy","sandbox").checked = info.local?.execution === "sandbox"
+    button("localPolicy").textContent = info.enabled ? "Save worker settings" : "Enable local worker"
+    field("providerAccess","enabled").checked = !!info.browser_providers
+    show("disconnectPlan",!!info.chatgpt?.connected)
+    text("planStatus",info.chatgpt?.connected ? info.chatgpt.email+" · ChatGPT plan enabled" : "Sign in on this computer, then check the connection to choose your model.")
+    const preset = field("profile","preset")
+    if (!preset.options.length) {
+      preset.add(new Option("Custom · OpenAI-compatible",""))
+      for (const [name,url] of info.presets) preset.add(new Option(name,url))
+      preset.onchange()
+    }
     info.access = Object.assign(Object.create(null),info.access)
     options(field("browserAccess","actor"),info.accounts)
     show("startChat",managed)
@@ -316,11 +334,11 @@ on("browserAccess",async ({actor})=>{
 })
 on("initialize",async data => {
   if (data.network === "lan") data.ip = data.lan
-  const result = await call("initialize",data)
+  const result = await call("initialize",{...data, browser_providers:!!data.browser_providers})
   await refresh()
   ownerInvite(result)
   field("start","chat").checked = false
-  el("pairWorker").open = true
+  el(info.combined ? "localWorker" : "pairWorker").open = true
 })
 on("refresh",async () => ownerInvite(await call("invite",{owner:info.pending[0]})))
 on("relay",async data => {
@@ -328,18 +346,100 @@ on("relay",async data => {
   await refresh()
   message("Relay saved. Enroll both public link identities before connecting.")
 })
+on("localPolicy",async data=>{
+  await call("local_worker",{...data,sandbox:!!data.sandbox,enabled:true})
+  await refresh()
+  field("grant","worker").value=data.worker
+  loadGrant()
+  el("profiles").open = true
+  message("Local worker enabled. Choose a provider and grant access, or start with the offline mock.")
+})
+on("disableLocal",async ()=>{
+  await call("local_worker",{enabled:false})
+  await refresh()
+  message("Local worker disabled. Its history and account grants are preserved.")
+})
+on("signInPlan",async ()=>{
+  const tab=window.open("about:blank","_blank")
+  if (!tab) throw Error("Allow pop-ups for this setup page and try again.")
+  tab.opener=null
+  try {
+    const result=await call("chatgpt_login")
+    tab.location.replace(result.url)
+    show("planProfile",false)
+    text("planStatus","After granting access, return here and choose Check connection.")
+  } catch (error) {
+    tab.close()
+    throw error
+  }
+})
+on("checkPlan",async ()=>{
+  const first=!info.chatgpt
+  await refresh()
+  if (!info.chatgpt?.connected) throw Error("Finish signing in and granting plan access on this computer.")
+  if (first) alert("Eligible requests on this profile use your ChatGPT plan. Manage usage in ChatGPT settings.")
+  const result=await call("chatgpt_models")
+  const choices=field("planProfile","model")
+  choices.replaceChildren(...result.models.map(([id,name])=>new Option(name,id)))
+  const prior=info.profiles.chatgpt
+  if (prior?.chatgpt_model) {
+    choices.value=prior.chatgpt_model
+    field("planProfile","daily_runs").value=prior.daily_runs
+  }
+  show("planProfile")
+})
+on("disconnectPlan",async ()=>{
+  const result=await call("chatgpt_logout")
+  show("planProfile",false)
+  await refresh()
+  message(result.revoked ? "Signed out of ChatGPT." : "Signed out locally. Revocation was not confirmed. Disconnect Symbiote in ChatGPT settings.")
+})
+on("planProfile",async data=>{
+  const {owner}=await call("chatgpt_profile",{model:data.model,daily_runs:Number(data.daily_runs)})
+  await refresh()
+  field("grant","actor").value=owner
+  models()
+  field("grant","model").value="chatgpt"
+  loadGrant()
+  el("permissions").open=true
+  message("ChatGPT saved. Grant the owner access on the desired worker.")
+})
+on("providerAccess",async data=>{
+  await call("browser_providers",{enabled:!!data.enabled})
+  await refresh()
+  message(data.enabled ? "Manage providers in the model picker or Nexus gateway settings after starting." : "Browser-managed profiles disabled.")
+})
+field("profile","preset").onchange = () => {
+  const endpoint=field("profile","preset").value
+  const destination=field("profile","destination")
+  destination.value=endpoint.startsWith("https:") ? "hosted" : "local"
+  destination.onchange()
+  if (endpoint) field("profile","endpoint").value=endpoint
+  field("profile","key").value=""
+  field("profile","secret_file").value=""
+  text("providerHint",endpoint.includes("googleapis.com") ? "Use a Google AI Studio API key. Eligible Google AI subscribers can apply developer credits to the project’s Cloud Billing account."
+      : endpoint.includes("openai.com") ? "Use a separately billed OpenAI API key. ChatGPT plan access uses a separate sign-in."
+      : "Use a streaming Chat Completions base ending in /v1 or the full /chat/completions URL.")
+}
 on("profile",async data => {
+  if (Number(data.reply_tokens) >= Number(data.context_tokens)) throw Error("Reply tokens must be less than context tokens.")
+  if (data.key && data.secret_file) throw Error("Use either a pasted key or a private key file.")
+  if ((data.key || data.secret_file) && !confirm("Use this API key for " + data.endpoint + "?")) return
   const features = ["read","sandbox","host"].filter(key => data[key])
   const profile = {
     model:data.model, destination:data.destination, endpoint:data.endpoint,
     context_tokens:Number(data.context_tokens),
     outbound:features.length ? "workspace" : "prompt_only", features
   }
+  if (data.usage) features.push("usage")
+  profile.limits = {reply_tokens:Number(data.reply_tokens),run_tokens:Math.max(16384,profile.context_tokens)}
+  if (data.ca_file) profile.ca_file = data.ca_file
   if (data.secret_file) profile.secret_file = data.secret_file
   if (data.destination === "tailnet") profile.tailnet_ip = data.tailnet_ip
-  await call("profile",{id:data.id,owner:data.owner,daily_runs:Number(data.daily_runs),profile})
+  field("profile","key").value=""
+  await call("profile",{id:data.id,owner:data.owner,daily_runs:Number(data.daily_runs),profile,key:data.key || undefined})
   el("profile").reset()
-  field("profile","destination").onchange()
+  field("profile","preset").onchange()
   await refresh()
   field("grant","actor").value = data.owner
   models()
@@ -351,6 +451,7 @@ on("profile",async data => {
 })
 field("profile","destination").onchange = () => {
   const destination = field("profile","destination").value
+  field("profile","key").value=""
   show("peer",destination === "tailnet")
   field("profile","endpoint").value = destination === "local" ? "http://127.0.0.1:11434/v1" : ""
 }
@@ -529,6 +630,7 @@ try {
   text("sub","Private state · " + dir)
   show("umask",!windows)
   if (windows) {
+    field("localPolicy","workspace").placeholder = "C:\\Projects\\example"
     field("profile","secret_file").placeholder = dir + "\\model.key"
     field("accept","workspace").placeholder = "C:\\Projects\\example"
   }
@@ -545,7 +647,7 @@ try {
     el("sections").append(label)
   }
   await refresh()
-  if (info.origin) el("pairWorker").open = true
+  if (session.role === "gateway" && info.origin) el(info.combined && !info.workers.length ? "localWorker" : "profiles").open = true
 } catch (error) {
   text("sub","")
   message(error.message,"error")

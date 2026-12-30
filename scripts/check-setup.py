@@ -3,7 +3,7 @@
 from contextlib import ExitStack
 from http.client import HTTPConnection
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 import json
 import os
 import socket
@@ -179,6 +179,45 @@ def direct(root, stack, network):
     assert not (gateway / "https.key").exists()
     cfg = g("info")
     assert cfg["network"] == network
+    if network == "local":
+        assert not cfg["browser_providers"]
+        g("browser_providers", enabled=True)
+        assert g("info")["browser_providers"]
+        g("browser_providers", enabled=False)
+        if cfg["combined"]:
+            project = root / "combined"
+            project.mkdir()
+            g("local_worker", 400, enabled=True, worker="local", workspace=str(root))
+            g("local_worker", 400, enabled=True, worker="local", workspace=str(gateway))
+            g("local_worker", enabled=True, worker="local", workspace=str(project))
+            assert g("info")["local"]["execution"] == "disabled"
+            g("local_worker", 400, enabled=True, worker="local", workspace=str(files))
+            g("local_worker", enabled=False)
+            assert not g("info")["enabled"]
+            g("local_worker", enabled=True, worker="local", workspace=str(project))
+            assert g("info")["enabled"]
+        profile = dict(endpoint="https://api.example.test/v1/", model="test", destination="hosted",
+                       outbound="prompt_only", features=[], context_tokens=8192)
+        g("profile", id="private", owner="ari", daily_runs=3, key="test-secret", profile=profile)
+        saved = (gateway / "profiles.json").read_text()
+        assert "test-secret" not in saved and "test-secret" not in json.dumps(g("info"))
+        key = Path(json.loads(saved)["private"]["secret_file"])
+        assert key.parent.samefile(gateway) and key.read_text() == "test-secret"
+        auth = urlsplit(g("chatgpt_login")["url"])
+        params = parse_qs(auth.query)
+        callback = urlsplit(params["redirect_uri"][0])
+        assert auth.hostname == "auth.openai.com" and callback.hostname == "127.0.0.1"
+        assert params["code_challenge_method"] == ["S256"]
+        state = params["state"][0]
+        for challenge, expected in [("wrong", 403), (state, 400), (state, 403)]:
+            http = HTTPConnection(callback.netloc, timeout=3)
+            try:
+                http.request("GET", callback.path + "?error=access_denied&state=" + challenge)
+                assert http.getresponse().status == expected
+            finally:
+                http.close()
+        assert not (gateway / "chatgpt.json").exists()
+        print("Gateway worker, private provider files and single-use callback denial passed")
     url = urlsplit(cfg["origin"])
     assert url.scheme == "http" and url.hostname.endswith(".localhost")
     request = w("request", worker="studio")

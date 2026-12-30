@@ -37,6 +37,8 @@
 </span>tailscale cert --cert-file=https.pem --key-file=https.key HOST</code>
 </details>
 </fieldset>
+<label class="check"><input type="checkbox" name="browser_providers">Let my gateway owner account manage API providers from chat, including Nexus</label>
+<small>Owner browsers can add HTTPS and loopback model endpoints and send prompts or permitted files to them. Enable only on a trusted service.</small>
 <button class="primary">Create gateway</button>
 </form>
 
@@ -71,6 +73,21 @@
 <p>Send this private code only to the selected account holder. It works once and expires in 10 minutes.</p>
 <div id="browserCode"></div></details>
 </details>
+<details id="localWorker" hidden>
+<summary>Use this gateway as a worker</summary>
+<p>Share one project folder from this computer. The worker starts with the gateway, including in Nexus relay mode. No second registration is needed.</p>
+<form id="localPolicy">
+<div class="grid">
+<label>Worker name<input name="worker" value="local" required pattern="[a-zA-Z0-9_\-]{1,48}"></label>
+<label>Project folder<input name="workspace" placeholder="/absolute/path/to/project" required></label>
+</div>
+<p>Choose a folder outside gateway state. The owner gets read access in <b>lab</b> with the offline mock. Grant other profiles below. The folder and name stay fixed to protect session history.</p>
+<label class="check"><input type="checkbox" name="sandbox">Allow reviewed commands on a disposable Docker copy. Requires a matching model and account grant.</label>
+<button class="primary">Enable local worker</button>
+<button type="button" id="disableLocal" hidden>Disable local worker</button>
+</form>
+<small>Stop the gateway before changing this worker. Full host commands require a separate worker.</small>
+</details>
 <details id="pairWorker">
 <summary id="pairTitle">Pair a worker</summary>
 <form id="approve">
@@ -90,10 +107,40 @@
 </details>
 <details id="profiles">
 <summary>Model providers</summary>
+<form id="providerAccess">
+<label class="check"><input type="checkbox" name="enabled">Manage API providers from chat and Nexus</label>
+<p>Owner browsers can add, edit or remove their own profiles for authorized workers, including HTTPS and local loopback endpoints. Trust the browser and Nexus site before enabling. Turning this off also disables those profiles.</p>
+<button>Save browser access</button>
+</form>
+<details id="plan">
+<summary>Personal ChatGPT plan</summary>
+<p>Use an eligible ChatGPT Plus or Pro plan or available credits on your own locally run gateway. Only the gateway owner can use it. Chat sends prompts and conversation history, without worker tools. Never share a personal plan.</p>
+<p id="planStatus"></p>
+<button type="button" id="signInPlan">Continue with ChatGPT</button>
+<button type="button" id="checkPlan">Check connection</button>
+<button type="button" hidden id="disconnectPlan">Sign out</button>
+<a href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer">Manage usage ↗</a>
+<form id="planProfile" hidden>
+<div class="grid">
+<label>ChatGPT model<select name="model" required></select></label>
+<label>Runs per day<input name="daily_runs" type="number" min="1" max="4294967295" value="100" required></label>
+</div>
+<p>Changing models starts a new session. Existing sessions keep their original destination.</p>
+<button class="primary">Save ChatGPT profile</button>
+</form>
+</details>
+<details><summary>Google AI Pro or Ultra</summary>
+<p>Claim eligible developer credits and apply them to the Cloud Billing account for your AI Studio project. Choose Google Gemini below and use its API key. Usage beyond applicable credits may be billed.</p>
+<a href="https://developers.google.com/profile/benefits" target="_blank" rel="noreferrer">Developer benefits ↗</a>
+<a href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">Get a Gemini API key ↗</a>
+</details>
+<h3>Local profiles</h3>
 <p id="models"></p>
 <form id="profile">
-<h3>Add an OpenAI-compatible profile</h3>
-<p>Stop the running gateway before adding a profile. Existing profiles keep their destinations and history.</p>
+<h3>Add a provider</h3>
+<p>Local profiles can use private files and tailnet addresses. Stop the gateway before adding one.</p>
+<label>Provider<select name="preset"></select></label>
+<p id="providerHint"></p>
 <div class="grid">
 <label>Profile name<input name="id" required placeholder="chat" pattern="[A-Za-z0-9_\-]{1,48}"></label>
 <label>Owner<select name="owner" required></select></label>
@@ -102,12 +149,17 @@
 </div>
 <label>Endpoint<input type="url" name="endpoint" value="http://127.0.0.1:11434/v1" required></label>
 <label hidden id="peer">Pinned Tailscale IPv4<input name="tailnet_ip"></label>
-<label>API key file <small>Optional · absolute path on this machine</small><input name="secret_file" placeholder="/private/path/to/key" autocomplete="off"></label>
-<p>Use an owner-only file outside every workspace. Never enter a key here.</p>
+<label>API key <small>Optional · saved privately on this gateway</small><input name="key" type="password" maxlength="4096" autocomplete="new-password" spellcheck="false"></label>
+<details><summary>Use an existing key file or private certificate</summary>
+<label>API key file instead of a pasted key<input name="secret_file" placeholder="/private/path/to/key" autocomplete="off"></label>
+<label>HTTPS CA file<input name="ca_file" placeholder="/private/path/to/ca.pem" autocomplete="off"></label>
+<p>Use absolute paths to owner-only files outside every workspace.</p></details>
 <div class="grid">
-<label>Context tokens<input name="context_tokens" type="number" min="1025" value="8192" required></label>
+<label>Context tokens<input name="context_tokens" type="number" min="2" max="1000000" value="8192" required></label>
+<label>Reply tokens<input name="reply_tokens" type="number" min="1" max="16384" value="1024" required></label>
 <label>Runs per day<input name="daily_runs" type="number" min="1" value="100" required></label>
 </div>
+<label class="check"><input type="checkbox" name="usage">Request streamed token usage when supported</label>
 <label class="check"><input type="checkbox" name="read">Allow the model to read workspace files and receive results. Leave all tools off for conversation only.</label>
 <label class="check"><input type="checkbox" name="sandbox">Allow sandbox commands and results</label>
 <label class="check"><input type="checkbox" name="host">Allow full host commands and results</label>

@@ -37,6 +37,8 @@ pub enum ErrorCode {
 #[serde(rename_all = "snake_case")]
 pub enum Subscription {
     OllamaCloud,
+    #[serde(rename = "chatgpt")]
+    ChatGpt,
 }
 
 /// Only these fields may leave the provider. The origin omits the endpoint path.

@@ -38,6 +38,7 @@ pub(super) struct Live {
     rights: Rights,
     peer: Peer,
     remote: Option<Arc<super::provider::Remote>>,
+    browser_version: Option<String>,
     web: super::egress::Web,
     dir: PathBuf,
 }
@@ -104,6 +105,10 @@ pub(super) fn submit(
             "image denied"
         );
     }
+    let browser_version = (scope.provider_binding.is_none()
+        && !app.cfg.profiles.contains_key(&scope.profile))
+    .then(|| super::browser_profiles::version(&db, &client, &scope.profile))
+    .transpose()?;
     let (provider, remote, quota): (Arc<dyn agent::Provider>, _, _) =
         if scope.provider_binding.is_some() {
             let mut remote = app.hub.providers.resolve(&db, &client, &scope)?;
@@ -113,13 +118,10 @@ pub(super) fn submit(
             let remote = Arc::new(remote);
             (remote.clone(), Some(remote), None)
         } else {
-            let (model, provider) = super::models::direct(app, &client.actor, &scope.profile)?;
+            let (model, provider, quota) =
+                super::models::direct(app, &db, &client, &scope.profile)?;
             ensure!(model.revision == scope.destination, "destination changed");
-            (
-                provider.into(),
-                None,
-                Some(app.cfg.profiles[&scope.profile].daily_runs),
-            )
+            (provider.into(), None, Some(quota))
         };
     let peer = app.hub.peer(&scope.worker)?;
     ensure!(peer.root == scope.root, "wrong workspace");
@@ -138,6 +140,12 @@ pub(super) fn submit(
                 rights.contains(&format!("model-{}", scope.profile))
                     && (!remote.has_image() || rights.contains("image")),
                 Problem::Revoked
+            );
+        }
+        if let Some(version) = &browser_version {
+            ensure!(
+                super::browser_profiles::version(db, &client, &scope.profile)? == *version,
+                "provider settings changed"
             );
         }
         if let Some(daily_runs) = quota {
@@ -169,6 +177,7 @@ pub(super) fn submit(
         rights,
         peer,
         remote,
+        browser_version,
         web: app.cfg.web.clone(),
         dir: app.dir.clone(),
     });
@@ -272,6 +281,13 @@ impl Live {
         let db = open(&self.dir)?;
         let authorize = || -> Result<Rights> {
             Scope::load(&db, &self.client, self.scope.id, true)?;
+            if let Some(version) = &self.browser_version {
+                ensure!(
+                    super::browser_profiles::version(&db, &self.client, &self.scope.profile)?
+                        == *version,
+                    "provider settings changed"
+                );
+            }
             let rights = self.client.rights(&db, &self.scope.worker)?;
             ensure!(
                 rights.contains(&format!("model-{}", self.scope.profile))

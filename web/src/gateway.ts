@@ -64,6 +64,10 @@ export function chatConnection(
       check()
       if (response.status === 401) expired()
       if (!response.ok) {
+        if (path === "providers" && response.status === 400)
+          throw Error(
+            "Could not save the provider. Check the profile name, endpoint and worker permissions. Refresh if another browser changed it.",
+          )
         const reason = response.headers.get("x-symbiote-provider-status")
         throw Error(
           reason
@@ -79,6 +83,9 @@ export function chatConnection(
       return { data, now: Date.now() }
     }
     return {
+      configure: async (change) => {
+        await api("providers", JSON.stringify(change))
+      },
       discover: async () => (await api("discover")).json(),
       list: async () => (await api("sessions")).json(),
       change: async (change) => (await api("organize", JSON.stringify(change))).json(),
@@ -109,32 +116,48 @@ export function chatConnection(
         const resume = !reset && currentId === id
         if (!resume) client({ op: "open", id })
         currentId = id
-        const response = await api("events?session=" + id + "&after=" + (resume ? after : 0))
-        const target = response.headers.get("x-symbiote-target")
-        const prefix = [account.actor, segment, item.worker, ""].join(" / ")
-        if (!target?.startsWith(prefix)) throw Error("Session target changed")
-        receive({
-          target: target.slice(prefix.length),
-          history: response.headers.get("x-symbiote-history-only") === "1",
-        })
-        const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
-        let buffer = ""
-        try {
-          while (true) {
-            const timer = setTimeout(() => void reader.cancel(), 6500)
-            const chunk = await reader.read().finally(() => clearTimeout(timer))
-            check()
-            if (chunk.done) break
-            const lines = (buffer + chunk.value).split("\n")
-            buffer = lines.pop()!
-            if (buffer.length > 65536) throw Error("Oversize event")
-            for (const line of lines) {
-              if (line.startsWith("data:"))
-                receive(client<Frame>({ op: "event", data: line.slice(5).trim() + "\n" }))
+        let cursor = resume ? after : 0
+        // The gateway rotates SSE feeds every minute. Renew only the read
+        // stream, never the session, submission or an approval.
+        while (true) {
+          const started = performance.now()
+          const response = await api("events?session=" + id + "&after=" + cursor)
+          const target = response.headers.get("x-symbiote-target")
+          const prefix = [account.actor, segment, item.worker, ""].join(" / ")
+          if (!target?.startsWith(prefix)) throw Error("Session target changed")
+          receive({
+            target: target.slice(prefix.length),
+            history: response.headers.get("x-symbiote-history-only") === "1",
+          })
+          const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
+          let buffer = ""
+          try {
+            while (true) {
+              let stalled = false
+              const timer = setTimeout(() => {
+                stalled = true
+                void reader.cancel().catch(() => {})
+              }, 6500)
+              const chunk = await reader.read().finally(() => clearTimeout(timer))
+              check()
+              if (chunk.done) {
+                if (stalled || performance.now() - started < 55000 || buffer) return
+                break
+              }
+              const lines = (buffer + chunk.value).split("\n")
+              buffer = lines.pop()!
+              if (buffer.length > 65536) throw Error("Oversize event")
+              for (const line of lines) {
+                if (line.startsWith("data:"))
+                  receive(client<Frame>({ op: "event", data: line.slice(5).trim() + "\n" }))
+              }
             }
+          } finally {
+            await reader.cancel().catch(() => {})
           }
-        } finally {
-          await reader.cancel().catch(() => {})
+          check()
+          receive({ clearReview: true, clearReport: true })
+          cursor = client<{ after: number }>({ op: "disconnect" }).after
         }
       },
       async inspect(worker, section) {

@@ -4,6 +4,7 @@ export interface Account {
   csrf: string
 }
 export interface Model {
+  subscription?: string
   selector: string
   provider: string
   model: string
@@ -22,7 +23,24 @@ export interface Worker {
   sections: string[]
   tools: string[]
 }
+export interface ManagedProfile {
+  id: string
+  has_key: boolean
+  workers: string[]
+  version: string
+  spec: {
+    model: string
+    endpoint: string
+    destination: string
+    read: boolean
+    usage: boolean
+    daily_runs: number
+    context_tokens: number
+    reply_tokens: number
+  }
+}
 export interface Discovery {
+  provider_settings?: { presets: [string, string][]; profiles: ManagedProfile[] }
   agent_host: { id: string; origin: string }
   workers: Worker[]
   providers: { provider: string; choices: Record<string, string> }[]
@@ -96,6 +114,7 @@ export interface Route {
   choice: string
 }
 export interface Connection {
+  configure?(change: object): Promise<void>
   discover(): Promise<Discovery>
   list(): Promise<Library>
   change(change: Change): Promise<{ id?: string }>

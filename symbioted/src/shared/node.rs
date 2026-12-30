@@ -70,6 +70,102 @@ pub(super) fn validate_setup(dir: &Path, data: &[u8]) -> Result<()> {
     Node::from_data(dir, None, data).map(drop)
 }
 
+#[cfg(feature = "gateway")]
+pub(super) fn local_root(dir: &Path, data: &[u8]) -> Result<String> {
+    Ok(local_node(dir, data)?.root)
+}
+
+#[cfg(feature = "gateway")]
+fn local_node(dir: &Path, data: &[u8]) -> Result<Node> {
+    let node = Node::from_data(dir, None, data)?;
+    let gateway = dir.parent().context("missing gateway")?;
+    let path = node.policy.workspace.canonicalize()?;
+    #[cfg(windows)]
+    let (path, gateway) = (
+        PathBuf::from(path.to_string_lossy().to_lowercase()),
+        PathBuf::from(gateway.to_string_lossy().to_lowercase()),
+    );
+    #[cfg(windows)]
+    let gateway = gateway.as_path();
+    ensure!(
+        !path.starts_with(gateway) && !gateway.starts_with(&path),
+        "Choose a folder separate from gateway state"
+    );
+    ensure!(
+        !node.policy.independent
+            && !node.policy.terminal
+            && !node.policy.desktop
+            && !node.policy.transfer
+            && node.policy.execution != Execution::Host,
+        "Use a separate worker for privileged access"
+    );
+    let cfg: serde_json::Value = serde_json::from_slice(&read(&gateway.join("gateway.json"))?)?;
+    if let Some(file) = cfg["web"]["search"]["secret_file"].as_str() {
+        outside(&path, Path::new(file))?;
+    }
+    let file = gateway.join("profiles.json");
+    if file.try_exists()? {
+        let profiles: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_slice(&read(&file)?)?;
+        for profile in profiles.values() {
+            for key in ["secret_file", "ca_file"] {
+                if let Some(file) = profile[key].as_str() {
+                    outside(&path, Path::new(file))?;
+                }
+            }
+        }
+    }
+    Ok(node)
+}
+
+#[cfg(feature = "gateway")]
+pub(super) fn outside(workspace: &Path, path: &Path) -> Result<()> {
+    let path = path.canonicalize()?;
+    #[cfg(windows)]
+    let (path, workspace) = (
+        PathBuf::from(path.to_string_lossy().to_lowercase()),
+        PathBuf::from(workspace.to_string_lossy().to_lowercase()),
+    );
+    ensure!(
+        !path.starts_with(workspace),
+        "Keep model credentials and trust anchors outside the shared folder"
+    );
+    Ok(())
+}
+
+// Reuse the normal authenticated worker protocol, leases and journal. No
+// listening socket, relay registration or expiring invitation is needed.
+#[cfg(feature = "gateway")]
+pub(super) async fn local(gateway: &Path, hub: &hub::Hub) -> Result<()> {
+    let dir = private_dir(&gateway.join("local-worker"))?;
+    let _guard = lock(&dir)?;
+    let data = read(&dir.join("worker.json"))?;
+    let node = Arc::new(local_node(&dir, &data)?);
+    let cfg = uplink::client(&dir, &node.policy.fingerprint)?;
+    let mut retry = presence::Backoff::default();
+    loop {
+        let (a, b) = tokio::io::duplex(65536);
+        let client = async {
+            let ws = uplink::handshake(
+                node.policy.gateway,
+                &node.policy.fingerprint,
+                cfg.clone(),
+                "worker",
+                b,
+            )
+            .await?;
+            join(node.clone(), ws, Cadence::default(), &mut retry).await
+        };
+        // Let both ends close so the hub removes its peer before any retry.
+        let (host, worker) = tokio::join!(hub.accept(gateway, a, true, false), client);
+        if host.is_err() || worker.is_err() {
+            eprintln!("Local worker disconnected. Verify folder identity and pairing. Retrying.");
+        }
+        ensure!(node.current(), "local worker policy changed");
+        sleep(retry.next()).await;
+    }
+}
+
 struct Node {
     dir: PathBuf,
     policy: Policy,
@@ -616,7 +712,16 @@ async fn session(
 ) -> Result<()> {
     let addr = node.policy.gateway;
     let presence_seconds = relay.map(|link| link.presence_seconds).unwrap_or_default();
-    let mut ws = uplink::dial(addr, &node.policy.fingerprint, cfg, "worker", relay).await?;
+    let ws = uplink::dial(addr, &node.policy.fingerprint, cfg, "worker", relay).await?;
+    join(node, ws, presence_seconds, retry).await
+}
+
+async fn join<S: AsyncRead + AsyncWrite + Unpin>(
+    node: Arc<Node>,
+    mut ws: WebSocketStream<S>,
+    presence_seconds: Cadence,
+    retry: &mut presence::Backoff,
+) -> Result<()> {
     let path = node.dir.join("invite");
     let invite = uplink::invitation(&path)?;
     send(

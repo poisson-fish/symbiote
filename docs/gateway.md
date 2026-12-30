@@ -1,6 +1,6 @@
 # Shared gateway
 
-Shared mode is opt-in. Run a Linux, macOS or native Windows x64 gateway and one outbound worker process per workspace. See [Windows and WSL 2](windows-and-wsl.md) for the platform-specific setup and limitations. A session selects one segment, worker root and model destination. Reopening it keeps that selection. Use a fresh session for another workspace or segment. Start a turn in the terminal or the [browser chat](chat.md). Both use the same gateway session and worker authorization.
+Shared mode is opt-in. Run a Linux, macOS or native Windows x64 gateway. The combined build can share one folder as a worker. Add separate workers for other projects or computers. See [Windows and WSL 2](windows-and-wsl.md) for the platform-specific setup and limitations. A session selects one segment, worker root and model destination. Reopening it keeps that selection. Use a fresh session for another workspace or segment. Start a turn in the terminal or the [browser chat](chat.md). Both use the same gateway session and worker authorization.
 
 For a disposable rehearsal with no account setup, see [Verify](#verify). The instructions below describe a persistent deployment. Use only machines and directories you are authorized to share.
 
@@ -25,16 +25,46 @@ Use matching builds on every computer. With a combined source build, substitute 
 
 1. **Start gateway setup.** Run `./symbioted shared setup-gateway ~/.symbiote-gateway` or, in PowerShell, `.\symbioted.exe shared setup-gateway "$HOME\.symbiote-gateway"`. Open the printed link once on that computer. Setup closes after 15 minutes. Enter the owner, choose a connection and select **Create gateway**. Keep the owner invitation for passkey registration. For Tailscale only, [prepare the private network](#prepare-the-private-network) and install the matching HTTPS files before creating the gateway.
 2. **For Nexus relay, select Register in Nexus.** Sign in as a team owner, or send that public enrollment link to one. Register the gateway first. Compare the fingerprint with setup and confirm metering. Return to local setup. Keep your setup link, private approvals and owner invitation off Nexus.
-3. **Choose a model.** Start with the offline `mock` or use **Model providers** to add an OpenAI-compatible endpoint, model ID, owner and daily limit. For authentication give the absolute path of an owner-only key file. Leave file access off for text-only use. Stop the gateway before adding profiles. [Advanced profile settings](../README.md#connect-a-model) remain available.
+3. **Choose a model.** Start with the offline `mock` or [configure a provider](#configure-a-model-provider). For a folder on the gateway itself, [enable the built-in worker](#use-the-gateway-as-a-worker) and skip to step 6. Steps 4 and 5 are for separate workers.
 4. **Prepare the worker.** Run `./symbiote-worker shared setup-worker ~/.symbiote-worker` or, in Windows PowerShell, `.\symbiote-worker.exe shared setup-worker "$HOME\.symbiote-worker"`. Open its own local link, name the worker and copy the request to **Pair a worker** on the gateway. Review it. Compare all SHA-256 groups directly with the other machine or over an independent trusted channel. Approve only an exact match.
 5. **Return the private approval.** Paste it on the worker. Enter the absolute project folder, leave optional tools off, and compare the approval check with the gateway. For Nexus relay, also select **Register in Nexus** on the worker and assign it to this gateway. Pair and start within ten minutes. For an expired invitation, use **Renew expired approval** and submit the request again. Each new approval invalidates the previous invitation.
-6. **Grant access and start.** On the gateway, select **Account access**, the account, segment, worker and profile. Leave agent commands off for read access, or [configure commands](#agent-commands). Select **Save account access**. Start the gateway and the worker. Keep both terminals running. For Nexus, follow [Chat in Nexus](#chat-in-nexus). For local chat, select **Open chat** or **Open local chat** on the gateway computer. Enter the owner name and invitation to register a passkey. Use **New owner invitation** if it expired. Start a new session with the chosen worker and model. Reload after the worker connects if it is missing.
+6. **Grant access and start.** On the gateway, select **Account access**, the account, segment, worker and profile. Leave agent commands off for read access, or [configure commands](#agent-commands). Select **Save account access**. Start the gateway and any separate workers. Keep their terminals running. For Nexus, follow [Chat in Nexus](#chat-in-nexus). For local chat, select **Open chat** or **Open local chat** on the gateway computer. Enter the owner name and invitation to register a passkey. Use **New owner invitation** if it expired. Start a new session with the chosen worker and model. Reload after the worker connects if it is missing.
 
-For later starts use `./symbioted shared serve ~/.symbiote-gateway` and `./symbiote-worker shared connect ~/.symbiote-worker`. Rerun setup to change worker permissions, refresh an unclaimed owner invitation or add another worker. A worker keeps a fixed root. For a second project repeat worker setup with a different name and fresh state directory. Access to edits, tests and inspection requires [additional grants](#give-each-client-a-scope).
+For later starts use `./symbioted shared serve ~/.symbiote-gateway`. For a separate worker also run `./symbiote-worker shared connect ~/.symbiote-worker` on its computer. Rerun setup to change worker permissions, refresh an unclaimed owner invitation or add another worker. A worker keeps a fixed root. For a second project repeat worker setup with a different name and fresh state directory. Access to edits, tests and inspection requires [additional grants](#give-each-client-a-scope).
+
+### Use the gateway as a worker
+
+Use the full alpha.6 package or newer. For source builds, include both `gateway` and `remote-worker` (the default).
+
+1. Stop the gateway. Run `./symbioted shared setup-gateway ~/.symbiote-gateway` with its existing directory and open the printed link on that computer.
+2. Expand **Use this gateway as a worker**. Choose a unique name and an absolute project folder outside gateway state. Keep secrets and private configuration outside the project.
+3. Select **Enable local worker** and start the gateway. The owner can use the offline mock with read access in `lab`. Grant additional models under **Account access** or use the browser editor below.
+
+The worker runs in the gateway process with its own identity and policy under `local-worker/`. It needs no separate invitation, Nexus registration or listener. It can run alongside paired workers. Its name and folder stay fixed. Disabling it stops access on the next start and preserves history and grants. Commands start disabled. The optional Docker sandbox requires approval, a compatible model and a command grant. Use a separate worker for independent consent or full host commands.
+
+### Configure a model provider
+
+**Live browser settings.** The gateway owner can opt in when creating a gateway. For an existing installation, stop it, open local setup, select **Model providers → Manage API providers from chat and Nexus → Save browser access**, then restart. Use a trusted browser and Nexus site. Any browser authenticated as the gateway owner can then configure hosted HTTPS and gateway loopback routes for workers the owner already has permission to use.
+
+1. Open the model picker in chat and select **Manage providers**, or connect to this gateway on an updated Nexus site and open its gear menu → **Model providers**.
+2. Choose **Add provider**. Select a preset or **Custom · OpenAI-compatible**. Enter the profile name, the exact model ID and an API key if required. Use a streaming Chat Completions endpoint ending in `/v1` or the full `/chat/completions` path. Keep credentials out of URLs. For Ollama and LM Studio, loopback means the gateway computer.
+3. Check the destination, context and reply limits, daily run count and workers. Turn on usage reporting only for endpoints supporting streamed usage. Enable reads only if the model supports tool calls and may receive workspace data. Save, then select the profile in a new session.
+
+Browser profiles have a `web-` prefix and belong to the owner's account and segment. Changes take effect immediately and can interrupt a running turn. Leave the key blank on edit to retain it. Use a new profile for a different endpoint. Removing a profile or changing its destination details leaves earlier sessions read-only. Turning off browser management disables these routes. Account recovery retires the old identity's browser profiles and keys.
+
+**Private gateway setup.** To use a key file, private CA, pinned tailnet address, another account or command tools, add a local profile under **Model providers** while stopped. Set account access separately. Local profiles stay under gateway administration. [Advanced profile settings](../README.md#connect-a-model) remain available. Pasted keys are stored in private files on the gateway. Protect the whole gateway directory, including backups.
+
+#### ChatGPT plans and Google AI subscriptions
+
+**ChatGPT.** On a personal, locally run gateway, open **Model providers → Personal ChatGPT plan → Continue with ChatGPT** while stopped. Authorize eligible plan use in the browser on that computer. Return to setup, select **Check connection**, choose an available model and **Save ChatGPT profile**. Grant the owner access to `chatgpt` on the intended worker and start the gateway. Use **Sign out** to disconnect. This setup supports one registration for the owner. Protect `chatgpt.json` and keep `chatgpt-host` unique to this installation.
+
+This route uses the [OpenAI plan usage flow](https://developers.openai.com/siwc/token-sharing-open-source) for personal use. It sends conversation content without worker tools and never falls back to an API key. Check [plan limits](https://chatgpt.com/settings/usage). Use the OpenAI preset for separately billed API access. Check OpenAI's eligibility requirements before offering a paid or remotely hosted integration.
+
+**Gemini.** [Eligible Google AI subscribers](https://developers.google.com/profile/help/benefits) can claim developer credits and apply them to the Cloud Billing account for their project. Create a [Google AI Studio key](https://aistudio.google.com/apikey) for that project and choose **Google Gemini**. This uses the [Gemini API compatibility endpoint](https://ai.google.dev/gemini-api/docs/openai). A Google sign-in to Nexus does not provide model credentials. Usage outside applicable credits may incur charges.
 
 ### Chat in Nexus
 
-Use a gateway and Nexus site with browser chat support. The gateway connects out to Nexus. No gateway address, inbound port or desktop chat client is required.
+Use a gateway and Nexus site with browser chat support. You can type while chat connects or reconnects. Drafts stay in memory in this tab. Send becomes available after the gateway confirms access and the selected destination. Check the session before retrying an interrupted send. The gateway connects out to Nexus. No gateway address, inbound port or desktop chat client is required.
 
 **Account access is the default for new registrations made from local setup.** Use matching builds that include **Link an existing Nexus account** in setup and **Sign-in and security** in Nexus. Use alpha.5 or newer for account access. Alpha.4 supports private browser codes only.
 

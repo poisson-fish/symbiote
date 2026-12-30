@@ -42,25 +42,35 @@ pub(super) async fn dial(
                 Box::new(tcp)
             }
         };
-        let tls = TlsConnector::from(Arc::new(cfg))
-            .connect((*addr.ip()).into(), tcp)
-            .await?;
-        let peer = tls
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|v| v.first())
-            .context("no server certificate")?;
-        ensure!(digest(peer) == pin, "wrong gateway");
-        let (ws, _) = tokio_tungstenite::client_async_with_config(
-            format!("wss://{addr}/{role}"),
-            tls,
-            ws_limits(),
-        )
-        .await?;
-        Ok(ws)
+        handshake(addr, pin, cfg, role, tcp).await
     })
     .await?
+}
+
+pub(super) async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    addr: SocketAddrV4,
+    pin: &str,
+    cfg: ClientConfig,
+    role: &str,
+    tcp: S,
+) -> Result<WebSocketStream<TlsStream<S>>> {
+    let tls = TlsConnector::from(Arc::new(cfg))
+        .connect((*addr.ip()).into(), tcp)
+        .await?;
+    let peer = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|v| v.first())
+        .context("no server certificate")?;
+    ensure!(digest(peer) == pin, "wrong gateway");
+    let (ws, _) = tokio_tungstenite::client_async_with_config(
+        format!("wss://{addr}/{role}"),
+        tls,
+        ws_limits(),
+    )
+    .await?;
+    Ok(ws)
 }
 
 pub(super) fn invitation(path: &Path) -> Result<Option<String>> {

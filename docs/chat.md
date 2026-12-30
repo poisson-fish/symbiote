@@ -1,6 +1,6 @@
 # Symbiote chat
 
-Chat runs in Nexus, on the gateway’s local chat origin or at its configured Tailscale HTTPS origin. The browser never needs a model key or a direct connection to a provider or worker. The gateway authenticates users, pins the worker root and model destination, orchestrates inference and records the event stream. The selected worker enforces its local policy and executes workspace tools.
+Chat runs in Nexus, on the gateway’s local chat origin or at its configured Tailscale HTTPS origin. Chat uses credentials on the gateway or provider host. A gateway owner who [enables the provider editor](gateway.md#configure-a-model-provider) can send a key to the gateway from a trusted browser. The editor never reads saved keys back. The gateway authenticates users, pins the worker root and model destination, orchestrates inference and records the event stream. The selected worker enforces its local policy and executes workspace tools.
 
 ## Chat in Nexus
 
@@ -33,7 +33,7 @@ Use the [shared gateway guide](gateway.md) for certificates, enrollment and perm
 
 ## Run a session
 
-The gateway root opens the most recent accessible, unarchived conversation. A link to `/#new` starts with a blank draft after sign-in. The browser consumes that fragment locally. Following the link does not send a prompt or create a session. To share a link to a blank draft, append `/#new` to the HTTPS origin configured in `gateway.json`. Each user signs in with their own account.
+The gateway root opens the most recent accessible, unarchived conversation unless you start typing while it connects. An early draft opens in a new session. Confirm the worker and model before sending. A link to `/#new` starts with a blank draft after sign-in. The browser consumes that fragment locally. Following the link does not send a prompt or create a session. To share a link to a blank draft, append `/#new` to the HTTPS origin configured in `gateway.json`. Each user signs in with their own account.
 
 - Pick **New session** or create a workspace with **+**. Workspaces are private groups of sessions for one enrolled worker root. Removing a group leaves its sessions and files untouched. The account menu can start an ungrouped session.
 - Choose a worker and provider below the message. Inspect the origin, billing owner, disclosure policy and capabilities before sending. Changing an existing session’s destination opens a new draft. **Enter** sends and **Shift + Enter** inserts a line break.

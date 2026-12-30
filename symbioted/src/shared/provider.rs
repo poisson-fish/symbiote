@@ -139,7 +139,8 @@ fn validate(profiles: &[Advertisement], accounts: &[Uuid]) -> Result<()> {
         let p = &ad.profile;
         if p.subscription.is_some() {
             ensure!(
-                p.origin == "https://ollama.com"
+                p.subscription == Some(crate::protocol::provider::Subscription::OllamaCloud)
+                    && p.origin == "https://ollama.com"
                     && p.destination == Destination::Hosted
                     && p.outbound == Outbound::PromptOnly
                     && p.model.ends_with(":cloud")

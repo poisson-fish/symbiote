@@ -145,9 +145,15 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
               id="prompt"
               rows="1"
               value={c.text()}
-              disabled={c.blocked()}
+              disabled={c.sending() || (c.ready() && c.blocked())}
               placeholder={
-                dragging() ? "Drop files here" : c.route() ? "Message Symbiote…" : "Select a worker and provider…"
+                dragging()
+                  ? "Drop files here"
+                  : !c.ready()
+                    ? "Write a draft…"
+                    : c.route()
+                      ? "Message Symbiote…"
+                      : "Select a worker and provider…"
               }
               onPaste={(e) => {
                 if (e.clipboardData?.files.length) {
@@ -245,6 +251,14 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
         </div>
       </Show>
       <div class="mt-2 flex min-h-4 items-center justify-between gap-2 px-1 text-[11px] text-muted">
+        <Show when={c.model()?.subscription === "chatgpt"}>
+          <span>
+            Using ChatGPT plan ·{" "}
+            <a href="https://chatgpt.com/settings/usage" target="_blank" rel="noreferrer">
+              Manage usage
+            </a>
+          </span>
+        </Show>
         <span role="status">
           {c.status() ||
             (c.worker() && !c.worker()?.online

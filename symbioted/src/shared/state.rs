@@ -13,6 +13,10 @@ pub(super) struct Config {
     pub origin: String,
     pub workers_port: u16,
     #[serde(default)]
+    pub local_worker: bool,
+    #[serde(default)]
+    pub browser_providers: bool,
+    #[serde(default)]
     pub web: super::egress::Web,
     #[serde(default)]
     pub profiles: BTreeMap<String, Profile>,
@@ -23,6 +27,8 @@ pub(super) struct Profile {
     #[serde(deserialize_with = "Option::deserialize")]
     pub owner: Option<String>,
     pub daily_runs: u32,
+    #[serde(default)]
+    pub chatgpt_model: Option<String>,
 }
 
 pub(super) fn open(dir: &Path) -> Result<Connection> {
@@ -161,6 +167,7 @@ pub(super) fn administer(dir: &Path, cmd: &str, rest: &[&str]) -> Result<Option<
     let secret = token();
     let expiry = now() as i64 + 600_000;
     let mut print_secret = false;
+    let mut removed_keys = Vec::new();
     match (cmd, rest) {
         ("bootstrap" | "invite" | "recover", [account]) => {
             name(account)?;
@@ -171,6 +178,7 @@ pub(super) fn administer(dir: &Path, cmd: &str, rest: &[&str]) -> Result<Option<
             );
             if cmd == "recover" {
                 tx.execute("DELETE FROM clients WHERE actor=?", [account])?;
+                removed_keys = browser_profiles::forget(&tx, account)?;
                 tx.execute(
                     "DELETE FROM provider_grants WHERE uid=(SELECT uid FROM accounts WHERE name=?)",
                     [account],
@@ -344,6 +352,11 @@ pub(super) fn administer(dir: &Path, cmd: &str, rest: &[&str]) -> Result<Option<
         _ => bail!("unknown shared command or arguments (see docs/gateway.md)"),
     }
     tx.commit()?;
+    for file in removed_keys {
+        if fs::remove_file(dir.join(file.to_string())).is_err() {
+            eprintln!("Could not remove retired browser provider key {file}");
+        }
+    }
     Ok(print_secret.then_some(secret))
 }
 

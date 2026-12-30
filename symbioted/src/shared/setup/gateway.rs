@@ -30,6 +30,12 @@ pub(super) fn info(dir: &Path) -> Result<Value> {
     };
     let accounts = names("SELECT name FROM accounts ORDER BY owner DESC,name")?;
     let workers = names("SELECT name FROM workers ORDER BY name")?;
+    let local = dir.join("local-worker/worker.json");
+    let policy: Value = if local.try_exists()? {
+        serde_json::from_slice(&read(&local)?)?
+    } else {
+        Value::Null
+    };
     let mut commands = Vec::new();
     let mut q = db.prepare(
         "SELECT actor,segment,worker,permission FROM grants WHERE instr(permission,':')>0",
@@ -47,7 +53,8 @@ pub(super) fn info(dir: &Path) -> Result<Value> {
         .collect::<rusqlite::Result<std::collections::HashMap<_,_>>>()?;
     let pending = names("SELECT name FROM accounts WHERE owner AND passkey IS NULL")?;
     Ok(
-        json!({"access":access,"network":cfg["network"],"origin":cfg["origin"],"profiles":cfg["profiles"],"accounts":accounts,"workers":workers,"pending":pending,"commands":commands}),
+        json!({"combined":cfg!(feature="remote-worker"), "local":policy, "enabled":cfg["local_worker"],
+            "chatgpt":chatgpt::info(dir), "presets":browser_profiles::presets(), "browser_providers":cfg["browser_providers"], "access":access,"network":cfg["network"],"origin":cfg["origin"],"profiles":cfg["profiles"],"accounts":accounts,"workers":workers,"pending":pending,"commands":commands}),
     )
 }
 
@@ -112,10 +119,89 @@ fn initialize(dir: &Path, input: &Value) -> Result<Value> {
     create(
         &dir.join("gateway.json"),
         &serde_json::to_vec_pretty(&json!({
-            "network":network,"ip":ip,"origin":origin,"workers_port":9443,"profiles":{"mock":{"owner":owner,"daily_runs":100}}
+            "network":network,"ip":ip,"origin":origin,"browser_providers":input["browser_providers"] == true,"workers_port":9443,"profiles":{"mock":{"owner":owner,"daily_runs":100}}
         }))?,
     )?;
     Ok(json!({"invite":invite,"owner":owner}))
+}
+
+#[cfg(feature = "remote-worker")]
+fn local_worker(dir: &Path, input: &Value) -> Result<Value> {
+    let _guard = lock(dir).context("Stop the gateway before changing the local worker")?;
+    let mut cfg = config(dir)?;
+    if input["enabled"] == false {
+        cfg["local_worker"] = json!(false);
+        replace(dir, "gateway.json", &cfg)?;
+        return Ok(json!({}));
+    }
+    let local = private_dir(&dir.join("local-worker"))?;
+    let _worker = lock(&local)?;
+    let worker = field(input, "worker")?;
+    name(worker)?;
+    ensure!(!worker.starts_with("phone-"), "Reserved worker name");
+    let workspace = field(input, "workspace")?;
+    let path = local.join("worker.json");
+    if path.try_exists()? {
+        let prior: Value = serde_json::from_slice(&read(&path)?)?;
+        ensure!(
+            prior["worker"] == worker && prior["workspace"] == workspace,
+            "Use a separately paired worker for a different folder or name"
+        );
+    }
+    let policy = json!({
+        "worker": worker, "workspace": workspace, "network": cfg.get("network").cloned().unwrap_or(json!(Network::Tailscale)),
+        "gateway": format!("{}:{}",cfg["ip"].as_str().context("missing gateway IP")?, cfg["workers_port"]),
+        "fingerprint":digest(cert(&dir.join("identity.pem"))?),
+        "execution": if input["sandbox"] == true { "sandbox" } else { "disabled" },
+        "approval":"ask"
+    });
+    let root = node::local_root(&local, &serde_json::to_vec_pretty(&policy)?)?;
+    let mut db = state::init(dir)?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if !local.join("identity.pem").try_exists()? {
+        identity(&local, worker)?;
+    }
+    if !local.join("gateway.pem").try_exists()? {
+        create(
+            &local.join("gateway.pem"),
+            &read(&dir.join("identity.pem"))?,
+        )?;
+    }
+    uplink::client(&local, field(&policy, "fingerprint")?)?;
+    let der = cert(&local.join("identity.pem"))?;
+    let pin = digest(&der);
+    let existing: Option<(String, Option<String>)> = tx
+        .query_row(
+            "SELECT fingerprint, workspace FROM workers WHERE name=?",
+            [worker],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((old, binding)) = existing {
+        ensure!(
+            old == pin && binding.as_ref() == Some(&root),
+            "Worker name is taken or folder identity changed"
+        );
+    } else {
+        let der = state::checked_identity(&tx, dir, der, &pin, false)?;
+        tx.execute(
+            "INSERT INTO workers(name,fingerprint,cert,workspace) VALUES(?,?,?,?)",
+            params![worker, pin, der.as_ref(), root],
+        )?;
+        let owner: String =
+            tx.query_row("SELECT name FROM accounts WHERE owner", [], |r| r.get(0))?;
+        for right in ["member", "discover", "read", "history", "model-mock"] {
+            tx.execute(
+                "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,?)",
+                params![owner, worker, right],
+            )?;
+        }
+    }
+    replace(&local, "worker.json", &policy)?;
+    tx.commit()?;
+    cfg["local_worker"] = json!(true);
+    replace(dir, "gateway.json", &cfg)?;
+    Ok(json!({}))
 }
 
 fn add_profile(dir: &Path, input: &Value) -> Result<Value> {
@@ -132,6 +218,7 @@ fn add_profile(dir: &Path, input: &Value) -> Result<Value> {
     ensure!(
         profiles.is_object()
             && id != "mock"
+            && !id.starts_with("web-")
             && profiles.get(id).is_none()
             && cfg["profiles"].get(id).is_none(),
         "Choose a new profile name"
@@ -143,13 +230,43 @@ fn add_profile(dir: &Path, input: &Value) -> Result<Value> {
         .filter(|n| (1..=u32::MAX as u64).contains(n))
         .context("Invalid daily limit")?;
     profiles[id] = input["profile"].clone();
+    #[cfg(feature = "remote-worker")]
+    if dir.join("local-worker/worker.json").try_exists()? {
+        let policy: Value = serde_json::from_slice(&read(&dir.join("local-worker/worker.json"))?)?;
+        let path = Path::new(field(&policy, "workspace")?).canonicalize()?;
+        for key in ["secret_file", "ca_file"] {
+            if let Some(file) = profiles[id][key].as_str() {
+                node::outside(&path, Path::new(file))?;
+            }
+        }
+    }
+    let mut saved_key = None;
+    if let Some(key) = input.get("key").and_then(Value::as_str) {
+        ensure!(
+            !key.is_empty()
+                && key.len() <= 4096
+                && key.bytes().all(|b| b.is_ascii_graphic())
+                && profiles[id].is_object()
+                && profiles[id].get("secret_file").is_none(),
+            "Provide one API key or a file path"
+        );
+        let path = dir.join(Uuid::new_v4().to_string());
+        create(&path, key.as_bytes())?;
+        profiles[id]["secret_file"] = json!(path);
+        saved_key = Some(path);
+    }
     // Exercise the runtime's exact private file and endpoint checks before
     // publishing the new entry. No inference or network probe is made.
     let tmp = dir.join(Uuid::new_v4().to_string());
     create(&tmp, &serde_json::to_vec_pretty(&profiles)?)?;
     let validation = crate::agent::profile::ChatCompletions::shared(&tmp, id);
     fs::remove_file(tmp)?;
-    validation?;
+    if let Err(error) = validation {
+        if let Some(path) = saved_key {
+            fs::remove_file(path)?;
+        }
+        return Err(error);
+    }
     cfg["profiles"][id] = json!({"owner":owner,"daily_runs":quota});
     serde_json::from_value::<state::Config>(cfg.clone())?;
     replace(dir, "profiles.json", &profiles)?;
@@ -323,6 +440,41 @@ pub(super) fn command(dir: &Path, op: &str, input: &Value) -> Result<Value> {
                 .context("Expected chat access ID")?,
         ),
         "browser" => super::super::hosted::invite(dir, field(input, "actor")?),
+        #[cfg(feature = "remote-worker")]
+        "local_worker" => local_worker(dir, input),
+        "browser_providers" => {
+            let _guard =
+                lock(dir).context("Stop the gateway before changing provider management")?;
+            let mut cfg = config(dir)?;
+            cfg["browser_providers"] = json!(input["enabled"].as_bool().context("Select access")?);
+            replace(dir, "gateway.json", &cfg)?;
+            Ok(json!({}))
+        }
+        "chatgpt_profile" => {
+            let _guard = lock(dir).context("Stop the gateway before changing your plan model")?;
+            let model = field(input, "model")?;
+            let mut cfg = config(dir)?;
+            ensure!(
+                cfg["profiles"].get("chatgpt").is_none()
+                    || cfg["profiles"]["chatgpt"]["chatgpt_model"].is_string(),
+                "The chatgpt name is already in use"
+            );
+            let (owner, uid): (String, String) = state::open(dir)?.query_row(
+                "SELECT name,uid FROM accounts WHERE owner",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            chatgpt::binding(dir, &uid)?;
+            crate::agent::profile::ChatCompletions::chatgpt(dir, &uid, model)?;
+            let quota = input["daily_runs"]
+                .as_u64()
+                .filter(|n| (1..=u32::MAX as u64).contains(n))
+                .context("Invalid daily limit")?;
+            cfg["profiles"]["chatgpt"] =
+                json!({"owner":owner,"daily_runs":quota,"chatgpt_model":model});
+            replace(dir, "gateway.json", &cfg)?;
+            Ok(json!({"owner":owner}))
+        }
         "profile" => add_profile(dir, input),
         "approve" | "preview" => approve(dir, input, op == "preview"),
         "grant" => access(dir, input),

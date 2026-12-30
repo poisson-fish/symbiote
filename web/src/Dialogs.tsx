@@ -18,6 +18,7 @@ import {
 } from "lucide-solid"
 import { canSeeImages, titleOf, type Session, type Workspace } from "./model"
 import type { Chat } from "./chat"
+import { ProviderEditor } from "./ProviderEditor"
 
 export type Panel = "worker" | "model" | "search" | "account" | "share" | "archive" | "space" | "session"
 export function Dialog(props: {
@@ -115,6 +116,12 @@ export function Dialog(props: {
               <p class="hint">
                 {props.gatewayName || c.data()?.agent_host.origin} · {c.segment()}
               </p>
+              <Show when={props.panel === "model" && c.data()?.provider_settings}>
+                <details class="space-y-3 rounded-xl border border-edge p-3">
+                  <summary class="font-medium text-lilac">Manage providers</summary>
+                  <ProviderEditor chat={c} />
+                </details>
+              </Show>
               <Show when={c.id()}>
                 <p class="hint">
                   Changing the destination starts a new session. The current history stays here.

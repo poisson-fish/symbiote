@@ -210,7 +210,10 @@ impl Call {
         name(&self.segment)?;
         ensure!(self.path.len() < 4096, "long path");
         let path = self.path.split('?').next().unwrap_or_default();
-        let post = matches!(path, "organize" | "share" | "command" | "image");
+        let post = matches!(
+            path,
+            "organize" | "share" | "command" | "image" | "providers"
+        );
         ensure!(
             (post || matches!(path, "discover" | "sessions" | "pending" | "events"))
                 && post == self.body.is_some(),
