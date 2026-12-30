@@ -113,7 +113,9 @@ def vision(h, page, headers):
     page.click("#reload")
     page.click("#model")
     page.locator("dialog .option").filter(has_text="vision-fixture").click()
-    expect(page.locator("#prompt")).to_be_enabled()
+    # Drafting works before discovery completes. Only the attachment
+    # button signals that the refreshed worker and image grants are ready.
+    expect(page.get_by_title("Attach text files or an image", exact=True)).to_be_enabled()
     png = page.evaluate("""() => {
         const canvas = document.createElement("canvas")
         canvas.width = canvas.height = 4
@@ -137,7 +139,7 @@ def vision(h, page, headers):
     h.http("/v1/image", b"invalid", headers=dict(headers, Origin=h.ORIGIN,
            **{"Content-Type": "application/octet-stream", "X-Symbiote-CSRF": "bad"}), status=401)
     page.click("#reload")
-    expect(page.locator("#prompt")).to_be_enabled()
+    expect(page.get_by_title("Attach text files", exact=True)).to_be_enabled()
     page.set_input_files("input[type=file]", dict(name="denied.png", mimeType="image/png",
                                                  buffer=base64.b64decode(png)))
     expect(page.locator("#state")).to_contain_text("image access")
@@ -283,6 +285,7 @@ def exercise(h, context, page, playwright):
     page.click('dialog .primary')
     page.click("#model")
     page.locator("dialog .option").filter(has_text="fixture via gateway").click()
+    expect(page.locator('button[title^="Attach text files"]')).to_be_enabled()
     page.set_input_files("input[type=file]", dict(name="notes.txt", mimeType="text/plain", buffer=b"alpha from text"))
     page.fill("#prompt", "Review attachment")
     h.replies.put(r"**Reviewed** $x^2$ [bad](javascript:alert(1))")

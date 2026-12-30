@@ -410,10 +410,13 @@ mod tests {
         } else {
             "yes A"
         };
+        // Allow a cold PowerShell process to start on a busy Windows
+        // runner. The separate timeout assertion above stays strict.
+        let output_wait = if cfg!(windows) { 30 } else { 10 };
         let (status, data) = bounded(
             host(dir.path())?,
             script.as_bytes().to_vec(),
-            Instant::now() + Duration::from_secs(10),
+            Instant::now() + Duration::from_secs(output_wait),
             || true,
         )?;
         assert_eq!(status, "output limit");
