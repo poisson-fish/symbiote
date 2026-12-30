@@ -263,8 +263,13 @@ pub fn private_dir(path: &Path) -> Result<PathBuf> {
         let sd = User::current()?.descriptor(true)?;
         let name = wide(path)?;
         // SAFETY: path and descriptor outlive directory creation.
-        unsafe {
-            check(CreateDirectoryW(name.as_ptr(), &attributes(&sd)))?;
+        let created = unsafe { check(CreateDirectoryW(name.as_ptr(), &attributes(&sd))) };
+        // Concurrent setup can create the directory after try_exists. Pin
+        // and verify the winning directory just as for an existing path.
+        if let Err(err) = created
+            && err.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(err.into());
         }
     }
     let pinned = pin(path)?;

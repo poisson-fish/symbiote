@@ -326,7 +326,12 @@ mod tests {
             reserve(Uuid::new_v4()).err(),
             Some(ErrorCode::QuotaExhausted)
         );
-        journal(&path)?.write_all(b"{")?;
+        {
+            use std::io::{Seek, SeekFrom};
+            let mut torn = journal(&path)?;
+            torn.seek(SeekFrom::End(0))?;
+            torn.write_all(b"{")?;
+        }
         assert_eq!(
             reserve(Uuid::new_v4()).err(),
             Some(ErrorCode::ProfileUnavailable)

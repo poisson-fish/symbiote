@@ -173,7 +173,10 @@ jobs:
             args=(-p symbioted --locked --no-default-features --features remote-worker --target "$target")
             cargo build --release "${args[@]}"
             tree=$(cargo tree -e normal "${args[@]}")
-            if grep -Eq 'ratatui|crossterm|reqwest|rusqlite|webauthn-rs' <<< "$tree"; then
+            # Only the remote role can offer models. Its provider client uses
+            # reqwest, but the gateway and interactive UI stay out of this build.
+            grep -q 'reqwest v' <<< "$tree"
+            if grep -Eq 'ratatui|crossterm|axum|rusqlite|webauthn-rs|async-openai' <<< "$tree"; then
               exit 1
             fi
           done
