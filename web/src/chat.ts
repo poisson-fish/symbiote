@@ -214,7 +214,7 @@ export function createChat(account: Account, connect: Connect, disconnected: () 
     }
   }
   function open(item?: Session, workspace = "", worker = "", selector?: string) {
-    if (sending() || !discardDraft()) return
+    if (sending() || !discardDraft()) return false
     initial = false
     batch(() => {
       setError("")
@@ -229,6 +229,7 @@ export function createChat(account: Account, connect: Connect, disconnected: () 
       }
       void reload(item?.session || "")
     })
+    return true
   }
   function discardDraft() {
     return !(files().length || text()) || confirm("Discard your unsent message and attachments?")
@@ -411,6 +412,12 @@ export function createChat(account: Account, connect: Connect, disconnected: () 
     review,
     clearReview,
     lines,
+    async inspect(worker: string, key: string) {
+      const source = workers().find((w) => w.worker === worker)
+      if (!ready() || !id() || !source?.online || !source.sections.includes(key))
+        throw Error("Inspection unavailable")
+      return connection.inspect(worker, key)
+    },
     section,
     setSection,
     report,
@@ -428,6 +435,9 @@ export function createChat(account: Account, connect: Connect, disconnected: () 
     action,
     open,
     choose,
+    refreshCurrent: () => {
+      if (ready() && !sending()) void reload()
+    },
     refresh: () => {
       setError("")
       void reload(id(), !id() && !text() && !files().length)

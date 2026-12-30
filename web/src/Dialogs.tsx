@@ -24,6 +24,7 @@ export function Dialog(props: {
   chat: Chat
   panel: Panel
   hosted?: boolean
+  embedded?: boolean
   gatewayName?: string
   space?: Workspace
   item?: Session
@@ -45,7 +46,7 @@ export function Dialog(props: {
     worker: "Choose worker",
     space: space ? "Manage workspace" : "New workspace",
     share: "Share session",
-    account: "Account",
+    account: props.embedded ? "Gateway account" : "Account",
     archive: "Archived sessions",
     search: "Search sessions",
     session: "Manage session",
@@ -140,15 +141,22 @@ export function Dialog(props: {
                           <p>
                             {model.selector} via {model.provider} · {model.destination} · {model.origin}
                           </p>
-                          <p>
-                            {model.context_tokens.toLocaleString()} tokens ·{" "}
-                            {model.outbound.replace("_", " ")} · Billing {model.billing_owner}
-                          </p>
-                          <p>
-                            {model.features
-                              .filter((f) => f !== "images" || canSeeImages(c.worker(), model))
-                              .join(" · ")}
-                          </p>
+                          <Show when={!props.embedded}>
+                            <p>
+                              {model.context_tokens.toLocaleString()} tokens ·{" "}
+                              {model.outbound.replace("_", " ")} · Billing {model.billing_owner}
+                            </p>
+                            <p>
+                              {model.features
+                                .filter((f) => f !== "images" || canSeeImages(c.worker(), model))
+                                .join(" · ")}
+                            </p>
+                          </Show>
+                          <Show when={props.embedded}>
+                            <p>
+                              {model.outbound.replace("_", " ")} · Billing {model.billing_owner}
+                            </p>
+                          </Show>
                         </div>
                         {model.selector === c.profile() && <Check size={16} />}
                       </button>
@@ -170,7 +178,9 @@ export function Dialog(props: {
                         <p>
                           {w.online ? "Online" : "Offline"} · {w.models.length} profiles
                         </p>
-                        <p>{w.tools.join(" · ")}</p>
+                        <Show when={!props.embedded}>
+                          <p>{w.tools.join(" · ")}</p>
+                        </Show>
                       </div>
                       {w.worker === c.worker()?.worker && <Check size={16} />}
                     </button>
@@ -377,7 +387,7 @@ export function Dialog(props: {
                 fallback={
                   <p class="hint">
                     {props.hosted
-                      ? "This browser is paired with your gateway. Use the workspace menu for Nexus account settings."
+                      ? "This browser is paired with your gateway. Open Settings to manage your Nexus account."
                       : "This demo runs locally with sample replies. Reload to reset it."}
                   </p>
                 }

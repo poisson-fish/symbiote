@@ -32,7 +32,9 @@ import { Transcript } from "./Transcript"
 import mark from "./mark.png"
 import "./style.css"
 
-function Details(props: { chat: Chat; gatewayName?: string; close: () => void }) {
+type MachineLink = (worker?: string) => void
+
+function Details(props: { chat: Chat; gatewayName?: string; close: () => void; machine?: MachineLink }) {
   const c = props.chat
   const usage = () => [...c.lines()].reverse().find((l) => l.usage)?.usage
   const tokens = (reported: number | undefined, estimate: number) =>
@@ -52,7 +54,11 @@ function Details(props: { chat: Chat; gatewayName?: string; close: () => void })
             <Server />
             Gateway
           </h3>
-          <p>{props.gatewayName || c.data()?.agent_host.origin}</p>
+          <Show when={props.machine} fallback={<p>{props.gatewayName || c.data()?.agent_host.origin}</p>}>
+            <button class="menu mb-1 px-0" onClick={() => props.machine?.()}>
+              <span class="truncate">{props.gatewayName}</span> <ChevronRight size={14} />
+            </button>
+          </Show>
           <p>
             {c.account.actor} / {c.segment()}
           </p>
@@ -66,17 +72,24 @@ function Details(props: { chat: Chat; gatewayName?: string; close: () => void })
             {(model) => (
               <>
                 <p>{model().model}</p>
-                <p>
-                  {model().selector} via {model().provider}
-                </p>
-                <p>
-                  {model().destination} · {model().origin}
-                </p>
-                <p>
-                  {model().context_tokens.toLocaleString()} tokens · {model().outbound.replace("_", " ")}
-                </p>
-                <p>Billing · {model().billing_owner}</p>
-                <p>{model().features.join(" · ")}</p>
+                <Show when={!props.machine}>
+                  <p>
+                    {model().selector} via {model().provider}
+                  </p>
+                  <p>
+                    {model().destination} · {model().origin}
+                  </p>
+                  <p>
+                    {model().context_tokens.toLocaleString()} tokens · {model().outbound.replace("_", " ")}
+                  </p>
+                  <p>Billing · {model().billing_owner}</p>
+                  <p>{model().features.join(" · ")}</p>
+                </Show>
+                <Show when={props.machine}>
+                  <p>
+                    {model().origin} · {model().outbound.replace("_", " ")}
+                  </p>
+                </Show>
               </>
             )}
           </Show>
@@ -86,28 +99,35 @@ function Details(props: { chat: Chat; gatewayName?: string; close: () => void })
             <Monitor />
             Worker
           </h3>
-          <p>
-            {c.worker()?.worker} · {c.worker()?.online ? "Online" : "Offline"}
-          </p>
-          <p>{c.worker()?.tools.join(" · ")}</p>
-          <Show when={c.id() && c.worker()?.online && c.worker()?.sections.length}>
-            <details
-              id="inspector"
-              class="mt-4"
-              onToggle={(e) => c.setSection(e.currentTarget.open ? c.worker()?.sections[0] || "" : "")}
-            >
-              <summary class="text-lilac">Inspect worker</summary>
-              <select
-                aria-label="Live section"
-                value={c.section()}
-                onChange={(e) => c.setSection(e.currentTarget.value)}
+          <Show when={props.machine && c.worker()}>
+            <button class="menu px-0" onClick={() => props.machine?.(c.worker()!.worker)}>
+              <span class="truncate">{c.worker()?.worker}</span> <ChevronRight size={14} />
+            </button>
+          </Show>
+          <Show when={!props.machine}>
+            <p>
+              {c.worker()?.worker} · {c.worker()?.online ? "Online" : "Offline"}
+            </p>
+            <p>{c.worker()?.tools.join(" · ")}</p>
+            <Show when={c.id() && c.worker()?.online && c.worker()?.sections.length}>
+              <details
+                id="inspector"
+                class="mt-4"
+                onToggle={(e) => c.setSection(e.currentTarget.open ? c.worker()?.sections[0] || "" : "")}
               >
-                <For each={c.worker()?.sections}>{(s) => <option>{s}</option>}</For>
-              </select>
-              <pre id="report" class="output">
-                {c.report()}
-              </pre>
-            </details>
+                <summary class="text-lilac">Inspect worker</summary>
+                <select
+                  aria-label="Live section"
+                  value={c.section()}
+                  onChange={(e) => c.setSection(e.currentTarget.value)}
+                >
+                  <For each={c.worker()?.sections}>{(s) => <option>{s}</option>}</For>
+                </select>
+                <pre id="report" class="output">
+                  {c.report()}
+                </pre>
+              </details>
+            </Show>
           </Show>
         </section>
         <Show when={usage()}>
@@ -140,10 +160,35 @@ function Details(props: { chat: Chat; gatewayName?: string; close: () => void })
   )
 }
 
+export function createSidebar() {
+  const query = matchMedia("(max-width: 850px)")
+  const [open, setOpen] = createSignal(!query.matches)
+  const resize = () => setOpen(!query.matches)
+  query.addEventListener("change", resize)
+  onCleanup(() => query.removeEventListener("change", resize))
+  return {
+    open,
+    setOpen,
+    closeMobile: () => {
+      if (query.matches) setOpen(false)
+    },
+  }
+}
+
+// A host can show another page beside the same sidebar while the session stays mounted.
+export type ChatHost = {
+  sidebar: ReturnType<typeof createSidebar>
+  background: boolean
+  returnToChat: () => void
+  machine: MachineLink
+  attach: (chat: Chat, account: () => void) => () => void
+}
+
 export function App(props: {
   account: Account
   connect: Connect
   demo?: boolean
+  host?: ChatHost
   brand?: JSX.Element
   machines?: (chat: Chat, close: () => void, pick: (name: string) => void) => JSX.Element
   navigation?: (chat: Chat) => JSX.Element
@@ -151,23 +196,22 @@ export function App(props: {
   disconnected?: boolean
 }) {
   const c = createChat(props.account, props.connect, () => !!props.disconnected)
-  const [sidebar, setSidebar] = createSignal(!matchMedia("(max-width: 850px)").matches)
+  const { open: sidebar, setOpen: setSidebar, closeMobile } = props.host?.sidebar ?? createSidebar()
   const [details, setDetails] = createSignal(false)
   const [modal, setModal] = createSignal<{ panel: Panel; space?: Workspace; item?: Session }>()
   const [filter, setFilter] = createSignal("")
   const group = () => c.spaces().find((s) => s.id === c.group())
   const currentTitle = () => (c.session() ? titleOf(c.session()!) : "New session")
-  const mobile = () => matchMedia("(max-width: 850px)").matches
   const close = () => setModal(undefined)
   function panel(panel: Panel, space?: Workspace, item?: Session) {
     setModal({ panel, space, item })
   }
   function select(item?: Session, workspace = "") {
-    if (c.sending()) return
+    if ((!item || item.session !== c.id()) && !c.open(item, workspace)) return
     close()
     setFilter(workspace)
-    if (mobile()) setSidebar(false)
-    if (item?.session !== c.id() || !item) c.open(item, workspace)
+    closeMobile()
+    props.host?.returnToChat()
   }
   function draft(text: string) {
     if (c.text() && c.text() !== text && !confirm("Replace the current draft?")) return
@@ -183,13 +227,12 @@ export function App(props: {
     if (!c.spaces().some((s) => s.id === filter())) setFilter("")
   })
   onMount(() => {
-    const query = matchMedia("(max-width: 850px)")
-    const resize = () => setSidebar(!query.matches)
+    if (props.host) onCleanup(props.host.attach(c, () => panel("account")))
     function key(e: KeyboardEvent) {
       if (document.querySelector("dialog[open]")) return
       if (e.key === "Escape" && !modal()) {
         if (details()) setDetails(false)
-        else if (mobile()) setSidebar(false)
+        else closeMobile()
       }
       if (!(e.metaKey || e.ctrlKey) || modal() || c.sending()) return
       if (e.key.toLowerCase() === "k") {
@@ -202,11 +245,12 @@ export function App(props: {
       }
     }
     document.addEventListener("keydown", key)
-    query.addEventListener("change", resize)
     onCleanup(() => {
       document.removeEventListener("keydown", key)
-      query.removeEventListener("change", resize)
     })
+  })
+  createEffect(() => {
+    if (props.host?.background) setDetails(false)
   })
   return (
     <div class="shell">
@@ -244,16 +288,12 @@ export function App(props: {
             </button>
           </div>
           <div class="min-h-0 flex-1 overflow-y-auto px-3.5 pb-3">
-            {props.machines?.(
-              c,
-              () => {
-                if (mobile()) setSidebar(false)
-              },
-              (worker) => {
-                c.open(undefined, "", worker)
-                if (!c.group()) setFilter("")
-              },
-            )}
+            {props.machines?.(c, closeMobile, (worker) => {
+              if (c.open(undefined, "", worker)) {
+                setFilter("")
+                props.host?.returnToChat()
+              }
+            })}
             <div class="eyebrow">
               Workspaces
               <button
@@ -310,11 +350,14 @@ export function App(props: {
               fallback={<p class="px-2 py-2 text-[13px] text-muted">No sessions here yet</p>}
             >
               {(s) => (
-                <div class="entry group" classList={{ selected: c.id() === s.session }}>
+                <div
+                  class="entry group"
+                  classList={{ selected: !props.host?.background && c.id() === s.session }}
+                >
                   <button
                     class="menu"
                     data-session={s.session}
-                    aria-current={c.id() === s.session ? "page" : undefined}
+                    aria-current={!props.host?.background && c.id() === s.session ? "page" : undefined}
                     title={titleOf(s)}
                     onClick={() => select(s)}
                   >
@@ -343,17 +386,19 @@ export function App(props: {
             </button>
           </div>
           {props.navigation?.(c)}
-          <button class="account" onClick={() => panel("account")}>
-            <span class="avatar">{c.account.actor.slice(0, 2).toUpperCase()}</span>
-            <div class="min-w-0">
-              <div class="truncate font-medium">{c.account.actor}</div>
-              <div class="truncate text-xs text-muted">{c.segment()}</div>
-            </div>
-            <ChevronsUpDown class="ml-auto text-muted" size={16} />
-          </button>
+          <Show when={!props.host}>
+            <button class="account" onClick={() => panel("account")}>
+              <span class="avatar">{c.account.actor.slice(0, 2).toUpperCase()}</span>
+              <div class="min-w-0">
+                <div class="truncate font-medium">{c.account.actor}</div>
+                <div class="truncate text-xs text-muted">{c.segment()}</div>
+              </div>
+              <ChevronsUpDown class="ml-auto text-muted" size={16} />
+            </button>
+          </Show>
         </aside>
       </Show>
-      <main class="flex min-w-0 flex-1 flex-col">
+      <main class="flex min-w-0 flex-1 flex-col" hidden={props.host?.background}>
         <header class="bar">
           <button
             class="icon"
@@ -447,12 +492,18 @@ export function App(props: {
       </main>
       <Show when={details()}>
         <button class="shade details-shade" aria-label="Dismiss details" onClick={() => setDetails(false)} />
-        <Details chat={c} gatewayName={props.gatewayName} close={() => setDetails(false)} />
+        <Details
+          chat={c}
+          gatewayName={props.gatewayName}
+          machine={props.host?.machine}
+          close={() => setDetails(false)}
+        />
       </Show>
       <Show when={modal()} keyed>
         {(m) => (
           <Dialog
             gatewayName={props.gatewayName}
+            embedded={!!props.host}
             hosted={!!props.machines && !props.demo}
             {...m}
             chat={c}
