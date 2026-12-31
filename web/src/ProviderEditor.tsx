@@ -193,6 +193,8 @@ export function ProviderEditor(p: { chat: Chat }) {
           const [patchOn, setPatchOn] = createSignal(!!spec?.patch)
           const [sandboxOn, setSandboxOn] = createSignal(!!spec?.sandbox)
           const [hostOn, setHostOn] = createSignal(!!spec?.host)
+          const [hosted, setHosted] = createSignal(!spec || spec.destination === "hosted")
+          const webTools = () => settings()?.web_tools ?? []
           const [shareFleetOn, setShareFleetOn] = createSignal(!!spec?.share_fleet)
           let key!: HTMLInputElement
           return (
@@ -261,6 +263,16 @@ export function ProviderEditor(p: { chat: Chat }) {
                     test: data.has("test"),
                     sandbox: data.has("sandbox"),
                     host: data.has("host"),
+                    ...(settings()?.worker_context
+                      ? {
+                          worker_system: data.has("worker_system"),
+                          worker_gpus: data.has("worker_gpus"),
+                          worker_network: data.has("worker_network"),
+                        }
+                      : {}),
+                    ...(settings()?.web_tools
+                      ? { web_search: data.has("web_search"), fetch_page: data.has("fetch_page") }
+                      : {}),
                     usage: data.has("usage"),
                     command_approval: String(data.get("command_approval") || "ask"),
                     share_fleet: data.has("share_fleet"),
@@ -287,6 +299,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                         key.value = ""
                         setPreset(e.currentTarget.value)
                         setAddress(preset())
+                        setHosted(!preset().startsWith("http:"))
                       }}
                     >
                       <option value="">Custom · OpenAI-compatible</option>
@@ -329,7 +342,8 @@ export function ProviderEditor(p: { chat: Chat }) {
                     <select
                       class={input}
                       name="destination"
-                      value={preset().startsWith("http:") ? "local" : "hosted"}
+                      value={hosted() ? "hosted" : "local"}
+                      onChange={(e) => setHosted(e.currentTarget.value === "hosted")}
                     >
                       <option value="hosted">Hosted · HTTPS</option>
                       <option value="local">This machine · local model</option>
@@ -526,6 +540,47 @@ export function ProviderEditor(p: { chat: Chat }) {
                       <option value="unattended">Unattended</option>
                     </select>
                   </label>
+                </Show>
+                <Show when={settings()?.worker_context}>
+                  <fieldset class="space-y-2 border-t border-edge pt-3">
+                    <legend class="pr-2 font-medium">Worker details in the system prompt</legend>
+                    <p class="text-xs leading-5 text-muted">
+                      Send selected details to this model on each workspace turn. Requires matching
+                      diagnostic permissions. Replies can repeat these details.
+                    </p>
+                    <label class="flex items-center gap-2">
+                      <input class="!m-0 !size-4" type="checkbox" name="worker_system" checked={spec?.worker_system} />
+                      OS, CPU, memory, free disk space and shell
+                    </label>
+                    <label class="flex items-center gap-2">
+                      <input class="!m-0 !size-4" type="checkbox" name="worker_gpus" checked={spec?.worker_gpus} />
+                      Detected GPUs
+                    </label>
+                    <label class="flex items-center gap-2">
+                      <input class="!m-0 !size-4" type="checkbox" name="worker_network" checked={spec?.worker_network} />
+                      Network interfaces and IP addresses
+                    </label>
+                  </fieldset>
+                </Show>
+                <Show when={hosted() && (webTools().length || spec?.web_search || spec?.fetch_page)}>
+                  <fieldset class="space-y-2 border-t border-edge pt-3">
+                    <legend class="pr-2 font-medium">Public web</legend>
+                    <p class="text-xs leading-5 text-muted">
+                      Requires gateway configuration and workspace grants. Review each query or URL before sending.
+                    </p>
+                    <Show when={webTools().includes("web_search") || spec?.web_search}>
+                      <label class="flex items-center gap-2">
+                        <input class="!m-0 !size-4" type="checkbox" name="web_search" checked={spec?.web_search} />
+                        Search the web
+                      </label>
+                    </Show>
+                    <Show when={webTools().includes("fetch_page") || spec?.fetch_page}>
+                      <label class="flex items-center gap-2">
+                        <input class="!m-0 !size-4" type="checkbox" name="fetch_page" checked={spec?.fetch_page} />
+                        Fetch public pages
+                      </label>
+                    </Show>
+                  </fieldset>
                 </Show>
                 <label class="flex items-start gap-2 border-t border-edge pt-3">
                   <input

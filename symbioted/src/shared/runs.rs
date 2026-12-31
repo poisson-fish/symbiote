@@ -358,7 +358,16 @@ pub(super) fn submit(
                         store.append(run.run, kind)?;
                         Ok(())
                     },
-                    || run.check(None).map(|_| ()),
+                    |sections, deadline| run.worker_context(sections, deadline),
+                    |query| {
+                        run.check(None)?;
+                        if let Some(query) = query {
+                            run.scope
+                                .record_context(&mut open(&run.dir)?, &run.client, query)?;
+                            run.check(None)?;
+                        }
+                        Ok(())
+                    },
                     |call, req, deadline| {
                         progress = ToolProgress::Preparing;
                         let result = run.dispatch(call, req.action, deadline, &mut progress)?;
@@ -430,6 +439,76 @@ pub(super) fn submit(
 }
 
 impl Live {
+    fn worker_context(
+        self: &Arc<Self>,
+        sections: &[crate::metadata::Section],
+        deadline: Instant,
+    ) -> Option<agent::WorkerContext> {
+        let peer = self.peer.as_ref()?;
+        // A remote provider can advertise capabilities, but cannot opt a
+        // gateway into sending its worker diagnostics.
+        let current = self.check(None).ok()?;
+        if self.scope.provider_binding.is_some()
+            && !(self.rights.contains("worker-context") && current.contains("worker-context"))
+        {
+            return None;
+        }
+        let owner = if self.client.actor == self.scope.owner {
+            None
+        } else {
+            Some(
+                self.scope
+                    .sources(
+                        &open(&self.dir).ok()?,
+                        &self.scope.owner,
+                        &self.client.segment,
+                    )
+                    .ok()?,
+            )
+        };
+        let query = WorkerQuery {
+            worker: self.scope.worker.clone(),
+            sections: sections
+                .iter()
+                .copied()
+                .filter(|s| {
+                    let permission = state::inspection_permission(*s);
+                    self.rights.contains(&permission)
+                        && current.contains(&permission)
+                        && owner
+                            .as_ref()
+                            .is_none_or(|rights| rights.contains(&permission))
+                })
+                .collect(),
+        };
+        if query.sections.is_empty() {
+            return None;
+        }
+        let run = self.clone();
+        let check = query.clone();
+        let reply = peer
+            .call(
+                Job::Inspect {
+                    query: query.clone(),
+                },
+                deadline.min(Instant::now() + Duration::from_secs(6)),
+                move || {
+                    run.check(None).is_ok_and(|rights| {
+                        (run.scope.provider_binding.is_none() || rights.contains("worker-context"))
+                            && check
+                                .sections
+                                .iter()
+                                .all(|s| rights.contains(&state::inspection_permission(*s)))
+                    })
+                },
+            )
+            .ok()?;
+        let Answer::Report { report } = reply else {
+            return None;
+        };
+        agent::WorkerContext::new(query, &report)
+    }
+
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Release)
     }

@@ -143,7 +143,7 @@ Use `--provider dev` only after reviewing the workspace and destination. The gat
 For API key authentication add `"secret_file": "/absolute/path/to/key"` to the selected profile. The gateway reads a single raw key from that file. Native Messages uses the `x-api-key` header. Chat Completions uses bearer authentication. The profile, key and any CA file must be owner-only regular files outside the workspace, with one hard link. Never put a key in the URL, command line, chat or repository.
 
 - `prompt_only` sends the system instructions, prompts and conversation context for this profile. Use an empty feature list for text-only servers. Add `usage` if the server supports `stream_options.include_usage`.
-- `workspace` permits selected tools and their results to reach the model. Enable `read` for single-file reads, searches and directory listings. Add `grep` for recursive search. Enable `patch` for reviewed replacements, add `create` for new files, and use `test` for isolated Python tests or named worker test runners. Test output can include source text. The worker dashboard stays out of model requests.
+- `workspace` permits selected tools and their results to reach the model. Enable `read` for single-file reads, searches and directory listings. Add `grep` for recursive search. Enable `patch` for reviewed replacements, add `create` for new files, and use `test` for isolated Python tests or named worker test runners. Test output can include source text. [Worker details in the system prompt](#worker-details-in-the-system-prompt) require separate opt-in.
 - The gateway accepts at most one structured tool call per response. Browser profiles and native Messages support progress text before a call. Add `replay` to workspace file profiles to opt into progress text with Chat Completions or [preserve tool context across paired calls](docs/gateway.md#send-a-png-and-reuse-context). Chat Completions requires a matching finish reason and `[DONE]`. Native Messages requires `message_stop`. Malformed, incomplete and parallel calls cannot trigger execution. A complete request with invalid file arguments can receive [one correction](docs/chat.md#when-a-turn-stops).
 - The example shows the default limits. The gateway reserves reply space before each call. Its last available call is for the answer. It can shorten that reply or omit older file results from the model view under budget pressure. The original events stay in the transcript. See [managed model budgets](docs/chat.md#model-budgets). Estimates use one token per four serialized bytes, rounded up. Provider counts appear separately when supplied. The larger of each count and estimate is charged after a call. The estimate cannot guarantee an exact provider token ceiling.
 - The gateway keeps recent exchanges and reconstructs an extractive checkpoint of older turns from saved events. Label important lines with `Decision`, `Constraint` or `Pending` to preserve them. Other details may be shortened. Source numbers refer to event sequences. Checkpointing makes no extra model call. If the checkpoint and recent exchange cannot fit, start a new session with a shorter prompt.
@@ -204,7 +204,23 @@ Each report includes `worker`, `sampled_at_unix_ms` and the requested sections. 
 
 ### Access for other local clients
 
-The standalone TUI and CLI use the local owner's private connection. Each [query](symbioted/src/metadata.rs) names one worker and its requested sections. The gateway and worker each check their own grants. The entire query fails if any section is denied. Inspection does not enter the chat event stream, SQLite history or model input.
+The standalone TUI and CLI use the local owner's private connection. Each [query](symbioted/src/metadata.rs) names one worker and its requested sections. The gateway and worker each check their own grants. The entire query fails if any section is denied. Viewing the dashboard does not add data to chat events, SQLite history or model input.
+
+### Worker details in the system prompt
+
+For a named profile with `"outbound":"workspace"`, add only the desired features to the profile's `features` list. All three default to off.
+
+| Feature | Worker details sent to the selected model |
+| --- | --- |
+| `worker_system` | OS, kernel, architecture, CPU, core counts, RAM, free workspace disk space and the shell name from `SHELL`, when available |
+| `worker_gpus` | Detected GPU models, cores and memory capacity when reported. An empty list can mean detection is unavailable. |
+| `worker_network` | Interface names, IPv4 and IPv6 addresses with prefix lengths, link state and speed when available. This can disclose private addresses. |
+
+The local TUI grants inspection to the local owner. With private IPC, also append the corresponding grants, for example `--metadata system,gpus` after `--profiles FILE`. For a shared workspace see [gateway permissions](docs/gateway.md#worker-details-in-the-system-prompt).
+
+The gateway samples once per turn and reuses the same [filtered snapshot](symbioted/src/agent/context.rs) on each model call. It limits the JSON to 2 KiB and skips the snapshot if sampling fails or the initial request lacks room. Hostnames, process lists, environment dumps and software inventories are excluded. The snapshot itself is absent from chat events, but the model can repeat details in its reply.
+
+### Private inspection commands
 
 For integrations, the `symbioted` standard streams deny inspection by default. The operator can allow specific sections when launching a trusted client connection. Keep these streams private. With a combined build, an inspection can be the first frame for a one-shot report or an additional command after opening a session.
 

@@ -438,6 +438,9 @@ pub(super) async fn serve(app: Arc<App>, io: DuplexStream, claimed_pin: String) 
                                 feature,
                                 Feature::Grep
                                     | Feature::Create
+                                    | Feature::WorkerSystem
+                                    | Feature::WorkerGpus
+                                    | Feature::WorkerNetwork
                                     | Feature::Anthropic
                                     | Feature::Replay
                             )
@@ -754,6 +757,9 @@ impl Provider for FleetProvider {
 
     fn tools(&self, worker: &dyn Tools) -> Vec<&'static str> {
         self.profile.tools(Some(worker))
+    }
+    fn worker_sections(&self) -> Vec<crate::metadata::Section> {
+        self.profile.worker_sections()
     }
 
     fn allows_tool_preamble(&self) -> bool {

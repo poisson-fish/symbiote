@@ -74,13 +74,18 @@ fn main() -> Result<()> {
             symbioted::gateway::local(workspace.as_ref(), state.as_ref(), access_arg(sections)?)
         }
         #[cfg(feature = "gateway")]
-        [cmd, workspace, state, flag, name, file, path]
+        [cmd, workspace, state, flag, name, file, path, rest @ ..]
             if cmd == "gateway" && flag == "--provider" && file == "--profiles" =>
         {
+            let access = match rest {
+                [] => Access::default(),
+                [option, sections] if option == "--metadata" => access_arg(sections)?,
+                _ => anyhow::bail!("expected --metadata SECTIONS"),
+            };
             symbioted::gateway::configured(
                 workspace.as_ref(),
                 state.as_ref(),
-                Access::default(),
+                access,
                 name.to_str()
                     .ok_or_else(|| anyhow::anyhow!("invalid profile name"))?,
                 Some(path.as_ref()),

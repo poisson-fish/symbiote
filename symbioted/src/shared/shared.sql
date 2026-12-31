@@ -63,6 +63,12 @@ CREATE TABLE IF NOT EXISTS shares (
     session TEXT NOT NULL REFERENCES scopes(session), actor TEXT NOT NULL REFERENCES accounts(name),
     role TEXT NOT NULL CHECK(role IN ('view','contribute')), PRIMARY KEY(session,actor)
 );
+-- Model replies can quote worker facts. Retain the required source grants,
+-- never the sampled values, for authorization of later readers and turns.
+CREATE TABLE IF NOT EXISTS worker_context_sources (
+    session TEXT NOT NULL REFERENCES scopes(session) ON DELETE CASCADE,
+    permission TEXT NOT NULL, PRIMARY KEY(session,permission)
+);
 CREATE TABLE IF NOT EXISTS turns (
     run TEXT PRIMARY KEY REFERENCES runs(id), actor TEXT NOT NULL, client TEXT NOT NULL,
     profile TEXT NOT NULL, day INTEGER NOT NULL

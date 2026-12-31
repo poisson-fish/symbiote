@@ -44,6 +44,11 @@ export interface ManagedProfile {
     test?: boolean
     sandbox?: boolean
     host?: boolean
+    worker_system?: boolean
+    worker_gpus?: boolean
+    worker_network?: boolean
+    web_search?: boolean
+    fetch_page?: boolean
     usage: boolean
     command_approval?: "ask" | "task" | "unattended"
     share_fleet?: boolean
@@ -75,6 +80,8 @@ export interface Discovery {
     machine_wide?: boolean
     run_limits?: boolean
     file_tools?: boolean
+    worker_context?: boolean
+    web_tools?: string[]
     upgraded?: boolean
     publications?: Array<{ model: Model; version: string; workspaces: string[] }>
     presets: [string, string][]

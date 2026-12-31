@@ -67,14 +67,15 @@ The agent offers a tool only when the connected worker, workspace policy, user g
 | `create` | Opt in alongside patch access to propose a new file in an existing directory on macOS or Linux. Each creation needs review and refuses to overwrite an existing path. |
 | `patch` | Reviewed replacement of one exact match in an existing file on macOS or Linux. |
 | `test` | Reviewed Linux Python unit tests or [named Docker test runners](gateway.md#named-test-runners) configured on the worker. |
-| `shell`, `powershell`, `sandbox` | Select one [command mode](gateway.md#agent-commands). Host mode uses the worker account's Unix shell or Windows PowerShell. Sandbox mode uses a disposable Docker container. |
+| `shell`, `powershell`, `sandbox` | Select one [command mode](gateway.md#agent-commands). Each command starts a fresh process. Unix uses `/bin/sh`, Windows uses Windows PowerShell and the disposable container uses `/bin/sh` in `/work`. The [worker's reported shell](gateway.md#worker-details-in-the-system-prompt) may differ. |
+| `web_search`, `fetch_page` | [Gateway web tools](operations.md#gateway-web-tools) require a hosted workspace profile. Review the exact query or URL for each request. Search returns excerpts and URLs. Fetching a page requires a separate call. |
 | `range` | Read up to 1,536 contiguous bytes of command or test output. Long previews show both ends and the omitted byte range. |
 
 Providers saved in the browser can stream a progress message before requesting one tool. Open **Agent activity** to see the message, call and result. Only a complete, validated structured request can run. A missing stream terminator stops the call. An unknown action outcome includes the call ID so you can check it before repeating the action.
 
 ### When a turn stops
 
-The gateway allows one correction per turn for a complete, recognized file or range request with invalid arguments. The first call counts toward the budget and never reaches the worker. Malformed streams and unapproved changes stop without an automatic retry. If a sequence of up to three read calls repeats with identical results, the next call asks for a final answer without tools.
+The gateway allows one correction per turn for a complete, recognized file, range or web search request with invalid arguments. The first call counts toward the budget and never reaches the worker or search service. Malformed streams and unapproved changes stop without an automatic retry. If a sequence of up to three read calls repeats with identical results, the next call asks for a final answer without tools.
 
 Later turns mark unfinished replies and can carry short, permission-filtered action outcomes. These include whether a change was applied and whether a command exited successfully. If the gateway cannot confirm the outcome of an action, it restricts the session to reads. Check the call ID and verify the workspace or external destination before starting a new session for further changes.
 

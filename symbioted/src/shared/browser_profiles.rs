@@ -67,6 +67,16 @@ struct Spec {
     sandbox: bool,
     #[serde(default)]
     host: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_system: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_gpus: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    worker_network: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    web_search: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fetch_page: Option<bool>,
     #[serde(default)]
     usage: bool,
     #[serde(default)]
@@ -119,7 +129,23 @@ impl Spec {
         if self.host {
             features.push("host");
         }
-        let workspace_data = self.read || self.patch || self.test || self.sandbox || self.host;
+        ensure!(
+            self.destination == "hosted"
+                || !(self.web_search == Some(true) || self.fetch_page == Some(true)),
+            "Web tools require a hosted profile"
+        );
+        for (enabled, feature) in [
+            (self.worker_system, "worker_system"),
+            (self.worker_gpus, "worker_gpus"),
+            (self.worker_network, "worker_network"),
+            (self.web_search, "web_search"),
+            (self.fetch_page, "fetch_page"),
+        ] {
+            if enabled == Some(true) {
+                features.push(feature);
+            }
+        }
+        let workspace_data = !features.is_empty();
         if self.usage {
             features.push("usage");
         }
@@ -372,7 +398,7 @@ pub(super) fn settings(dir: &Path, db: &Connection, c: &Client) -> Result<Value>
         "SELECT EXISTS(SELECT 1 FROM settings WHERE name='machine-providers' AND value='upgraded')",
         [], |r| r.get::<_,bool>(0))?;
     Ok(
-        json!({"presets":presets(),"profiles":items,"machine_wide":managed,"upgraded":upgraded,"run_limits":true,"file_tools":true}),
+        json!({"presets":presets(),"profiles":items,"machine_wide":managed,"upgraded":upgraded,"run_limits":true,"file_tools":true,"worker_context":true}),
     )
 }
 
@@ -609,6 +635,11 @@ fn apply_checked(
             // them on key rotation or changes to unrelated options.
             spec.grep = spec.grep.or(old.grep.filter(|_| spec.read));
             spec.create = spec.create.or(old.create.filter(|_| spec.patch));
+            spec.worker_system = spec.worker_system.or(old.worker_system);
+            spec.worker_gpus = spec.worker_gpus.or(old.worker_gpus);
+            spec.worker_network = spec.worker_network.or(old.worker_network);
+            spec.web_search = spec.web_search.or(old.web_search);
+            spec.fetch_page = spec.fetch_page.or(old.fetch_page);
             if spec.run_limits.is_none() {
                 spec.run_limits = old.run_limits;
             }
@@ -685,6 +716,48 @@ mod tests {
 
     fn apply(dir: &Path, db: &mut Connection, c: &Client, input: Change) -> Result<()> {
         apply_checked(dir, db, c, input, |_| Ok(()))
+    }
+
+    #[test]
+    fn worker_details_and_reviewed_search_are_separate_opt_ins() -> Result<()> {
+        use crate::agent::Provider;
+        use crate::metadata::Section;
+        use crate::protocol::{ToolRequest, ToolResult, Tools};
+        struct Gateway(bool);
+        impl Tools for Gateway {
+            fn gateway_tool(&self, name: &str) -> bool {
+                self.0 && name == "web_search"
+            }
+            fn execute(&self, _: &ToolRequest) -> ToolResult {
+                panic!("unexpected dispatch")
+            }
+        }
+        let mut spec: Spec = serde_json::from_value(json!({
+            "endpoint":"https://model.example/v1","destination":"hosted","model":"demo",
+            "daily_runs":7,"reply_tokens":512,"context_tokens":8192
+        }))?;
+        let build = |s: &Spec| s.build(Path::new("."), "web-demo", None);
+        let original = build(&spec)?;
+        assert!(original.worker_sections().is_empty());
+        assert!(original.tools(&Gateway(true)).is_empty());
+        spec.worker_gpus = Some(true);
+        spec.worker_system = Some(true);
+        let info = build(&spec)?;
+        assert_eq!(info.worker_sections(), [Section::System, Section::Gpus]);
+        assert_ne!(info.scope(), original.scope());
+        assert!(info.tools(&Gateway(true)).is_empty());
+        spec.worker_network = Some(true);
+        spec.web_search = Some(true);
+        spec.fetch_page = Some(true);
+        let web = build(&spec)?;
+        assert_ne!(info.scope(), web.scope());
+        assert!(web.worker_sections().contains(&Section::Network));
+        assert_eq!(web.tools(&Gateway(true)), ["web_search"]);
+        assert!(web.tools(&Gateway(false)).is_empty());
+        spec.destination = "local".into();
+        spec.endpoint = "http://127.0.0.1:8080/v1".into();
+        assert!(build(&spec).is_err());
+        Ok(())
     }
 
     #[test]

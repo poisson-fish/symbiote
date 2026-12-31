@@ -29,7 +29,7 @@ Enable each tool independently. Merge the following `web` entry into the private
 }
 ```
 
-Add the desired feature names to the named **hosted** model profile in `profiles.json` with `"outbound":"workspace"`. Grant only those same actions to the account for its selected worker. For example, the following adds search and page retrieval to existing read, history and model grants.
+Add the desired feature names to the named **hosted** model profile in `profiles.json` with `"outbound":"workspace"`. For browser-managed profiles, restart the configured gateway and select **Search the web** or **Fetch public pages** under **Public web** in the hosted provider editor. Grant only those same actions to the account for its selected worker. For example, the following adds search and page retrieval to existing read, history and model grants.
 
 ```sh
 symbioted shared grant "$G" ari lab alpha approve,output,web_search,fetch_page

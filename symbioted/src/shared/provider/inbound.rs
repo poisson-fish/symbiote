@@ -419,6 +419,9 @@ impl Provider for Remote {
     fn tools(&self, worker: &dyn protocol::Tools) -> Vec<&'static str> {
         self.profile.tools(Some(worker))
     }
+    fn worker_sections(&self) -> Vec<crate::metadata::Section> {
+        self.profile.worker_sections()
+    }
     fn input_bytes(&self, request: &ModelRequest) -> Result<usize> {
         self.profile
             .input_size(request, self.image.as_ref().map(|i| i.data.as_ref()))

@@ -210,11 +210,12 @@ class TestProviderRole(Fixture):
 
 
 class TestProvider(Fixture):
-    def start(self, **extra):
+    def start(self, metadata=None, **extra):
         private(self.config, json.dumps(dict(chosen=self.profile, **extra)))
         proc = subprocess.Popen(
             [BINARY, "gateway", self.work, self.state,
-             "--provider", "chosen", "--profiles", self.config],
+             "--provider", "chosen", "--profiles", self.config,
+             *(["--metadata", metadata] if metadata else [])],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0,
         )
         self.addCleanup(self.stop, proc)
@@ -519,6 +520,37 @@ class TestProvider(Fixture):
         # The compact model view must not alter typed transcript events.
         returned = [e["result"]["lines"] for e in events if e["type"] == "tool_finished"]
         self.assertEqual([row["number"] for result in returned for row in result], list(range(1, 225)))
+
+    def test_worker_context_needs_both_permissions_and_is_stable_for_one_turn(self):
+        for features, metadata, expected in [
+            (["read"], "system", False),
+            (["read", "worker_system"], None, False),
+            (["read", "worker_system", "worker_network"], "system", True),
+        ]:
+            self.profile.update(features=features, limits=dict(steps=2))
+            self.open(metadata=metadata)
+            self.server.replies.put(tool("list", '{"path":"."}'))
+            self.server.replies.put(text())
+            self.submit()
+            events = self.finish()
+            self.assertEqual(events[-1]["usage"]["model_calls"], 2)
+            prompts = [json.loads(data)["messages"][0] for data, _ in self.server.requests[-2:]]
+            self.assertEqual(prompts[0]["role"], "system")
+            for message in prompts:
+                prompt = message["content"]
+                self.assertEqual("Worker host snapshot" in prompt, expected)
+                self.assertNotIn("interfaces", prompt)
+                self.assertNotIn("hostname", prompt)
+                self.assertNotIn("processes", prompt)
+            if expected:
+                first = prompts[0]["content"]
+                self.assertIn("reported_shell", first)
+                self.assertIn("logical_cores", first)
+                self.assertTrue(prompts[1]["content"].startswith(first))
+            self.assertNotIn("reported_shell", json.dumps(events))
+            self.stop(self.proc)
+        for file in self.state.iterdir():
+            self.assertNotIn(b"reported_shell", file.read_bytes())
 
     def test_idle_discovery_and_request_size(self):
         self.open()

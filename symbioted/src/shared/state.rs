@@ -307,6 +307,7 @@ pub(super) fn administer(dir: &Path, cmd: &str, rest: &[&str]) -> Result<Option<
                             "member"
                                 | "manage"
                                 | "web_search"
+                                | "worker-context"
                                 | "fetch_page"
                                 | "browser"
                                 | "transfer"
@@ -504,6 +505,33 @@ pub(super) struct Scope {
     pub outputs: bool,
 }
 impl Scope {
+    pub fn record_context(
+        &self,
+        db: &mut Connection,
+        c: &Client,
+        query: &WorkerQuery,
+    ) -> Result<()> {
+        ensure!(query.worker == self.worker, "wrong worker");
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for section in &query.sections {
+            tx.execute(
+                "INSERT OR IGNORE INTO worker_context_sources VALUES(?,?)",
+                params![self.id.to_string(), inspection_permission(*section)],
+            )?;
+        }
+        // A contributor must not be able to lock the owner out of a chat.
+        let rights = self.sources(&tx, &c.actor, &c.segment)?;
+        ensure!(
+            self.provider_binding.is_none() || rights.contains("worker-context"),
+            "worker context revoked"
+        );
+        if c.actor != self.owner {
+            self.sources(&tx, &self.owner, &c.segment)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn load(db: &Connection, c: &Client, id: SessionId, write: bool) -> Result<Self> {
         let scope = db.query_row(
             "SELECT owner,worker,root,profile,destination,outputs,provider_binding
@@ -557,6 +585,18 @@ impl Scope {
     }
     // The provider also rechecks its enrollment, audience and pinned revision.
     pub fn permits_model(&self, db: &Connection, c: &Client, rights: &Rights) -> bool {
+        if self.provider_binding.is_some()
+            && !rights.contains("worker-context")
+            && !db
+                .query_row(
+                    "SELECT NOT EXISTS(SELECT 1 FROM worker_context_sources WHERE session=?)",
+                    [self.id.to_string()],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap_or(false)
+        {
+            return false;
+        }
         rights.contains(&format!("model-{}", self.profile))
             || if let Some(binding) = &self.provider_binding {
                 c.machine_owner(db)
@@ -576,17 +616,83 @@ impl Scope {
             "source unavailable"
         );
         db.query_row(
-            "SELECT 1 FROM available_workspaces WHERE name=? AND binding=?",
-            params![self.worker, self.root],
+            "SELECT 1 FROM available_workspaces WHERE name=?1 AND binding=?2
+             AND NOT EXISTS (
+                SELECT 1 FROM worker_context_sources s WHERE s.session=?3 AND NOT EXISTS (
+                    SELECT 1 FROM grants WHERE actor=?4 AND segment=?5 AND worker=?1 AND permission=s.permission
+                )
+             )",
+            params![self.worker, self.root, self.id.to_string(), actor, segment],
             |_| Ok(()),
         )?;
         Ok(set)
     }
 }
 
+pub(super) fn inspection_permission(section: crate::metadata::Section) -> String {
+    format!("inspect-{section:?}").to_ascii_lowercase()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_context_restricts_future_readers_and_model_calls() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = &root.path().canonicalize()?;
+        let mut db = init(dir)?;
+        let id = SessionId::random();
+        db.execute_batch(
+            "INSERT INTO accounts(name,uid,owner) VALUES('ari','owner',1),('sam','guest',0);
+             INSERT INTO clients VALUES('cli','credential','ari','cli','lab',9223372036854775807);
+             INSERT INTO workers(name,fingerprint,cert) VALUES('alpha','pin',X'00');
+             INSERT INTO workspaces(name,machine,binding,root,label) VALUES('alpha','alpha','binding','root','Alpha');"
+        )?;
+        db.execute("INSERT INTO sessions VALUES(?,'alpha')", [id.to_string()])?;
+        db.execute("INSERT INTO scopes(session,owner,segment,worker,root,profile,destination,provider_binding)
+            VALUES(?,'ari','lab','alpha','binding','device/chat','dest','paired')", [id.to_string()])?;
+        for actor in ["ari", "sam"] {
+            admin(
+                dir,
+                "grant",
+                &[
+                    actor,
+                    "lab",
+                    "alpha",
+                    "member,discover,read,history,model-device/chat",
+                ],
+            )?;
+        }
+        let c = Client {
+            actor: "ari".into(),
+            id: "cli".into(),
+            segment: "lab".into(),
+            browser: false,
+        };
+        let scope = Scope::load(&db, &c, id, true)?;
+        let query = WorkerQuery {
+            worker: "alpha".into(),
+            sections: [crate::metadata::Section::Network].into(),
+        };
+        assert!(scope.record_context(&mut db, &c, &query).is_err());
+        assert!(scope.sources(&db, "sam", "lab").is_ok());
+        admin(
+            dir,
+            "grant",
+            &["ari", "lab", "alpha", "inspect-network,worker-context"],
+        )?;
+        scope.record_context(&mut db, &c, &query)?;
+        assert!(scope.sources(&db, "sam", "lab").is_err());
+        let allowed =
+            || Ok::<_, anyhow::Error>(scope.permits_model(&db, &c, &c.rights(&db, "alpha")?));
+        assert!(allowed()?);
+        admin(dir, "revoke", &["ari", "lab", "alpha", "worker-context"])?;
+        assert!(!allowed()?);
+        admin(dir, "revoke", &["ari", "lab", "alpha", "inspect-network"])?;
+        assert!(Scope::load(&db, &c, id, false).is_err());
+        Ok(())
+    }
 
     #[test]
     fn upgrading_direct_scopes_preserves_history_and_prompt_key_inputs() -> Result<()> {

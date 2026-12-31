@@ -366,3 +366,46 @@ fn page(data: &str) -> Result<ToolResult> {
         truncated: end < data.len(),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_is_reviewed_and_yields_bounded_public_sources() -> Result<()> {
+        let search = Tool::WebSearch {
+            query: "example".into(),
+        };
+        assert!(Web::default().review(&search).is_err());
+        let web: Web = serde_json::from_value(serde_json::json!({
+            "search":{"name":"brave","secret_file":"unused"}
+        }))?;
+        let review = web.review(&search)?;
+        assert!(review.detail.contains(&brave()));
+        assert!(!web.enabled("fetch_page"));
+        assert!(
+            web.review(&Tool::WebSearch {
+                query: "x ".repeat(76) + "y"
+            })
+            .is_err()
+        );
+        let mut results = vec![
+            serde_json::json!({"title":"local","url":"https://127.0.0.1/"}),
+            serde_json::json!({"title":"unencrypted","url":"http://example.org/"}),
+        ];
+        for i in 0..10 {
+            results.push(serde_json::json!({
+                "title":"Example","url":format!("https://example.org/{i}"),"description":"ü".repeat(201)
+            }));
+        }
+        let result = search_hits(&serde_json::json!({"web":{"results":results}}).to_string())?;
+        assert!(serde_json::to_vec(&result)?.len() <= MAX_PREVIEW);
+        let ToolResult::UntrustedSearch { hits } = result else {
+            panic!("expected search hits")
+        };
+        assert!((1..=5).contains(&hits.len()));
+        assert_eq!(hits[0].url, "https://example.org/0");
+        assert_eq!(hits[0].excerpt.len(), 320);
+        Ok(())
+    }
+}

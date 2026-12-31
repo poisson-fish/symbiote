@@ -564,7 +564,7 @@ fn can_inspect(dir: &Path, c: &Client, query: &WorkerQuery) -> Result<()> {
             && query
                 .sections
                 .iter()
-                .all(|s| set.contains(&format!("inspect-{s:?}").to_ascii_lowercase())),
+                .all(|s| set.contains(&state::inspection_permission(*s))),
         "denied"
     );
     Ok(())
@@ -809,6 +809,12 @@ fn discovery_page(
                     .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             );
         }
+        settings["web_tools"] = json!(
+            ["web_search", "fetch_page"]
+                .into_iter()
+                .filter(|name| app.cfg.web.enabled(name))
+                .collect::<Vec<_>>()
+        );
         body["provider_settings"] = settings;
     }
     let automatic = catalog.owner_selectors().clone();

@@ -12,6 +12,9 @@ pub(super) fn correction(tool: &Tool) -> Option<&'static str> {
     Some(match tool {
         Tool::Read { .. } => "Use start >= 1 and count between 1 and 32.",
         Tool::Search { .. } | Tool::Grep { .. } => "Use a single-line query of 1–128 bytes.",
+        Tool::WebSearch { .. } => {
+            "Use 1–384 UTF-8 bytes and at most 75 words, with no controls or surrounding whitespace."
+        }
         Tool::Range { .. } => "Use the returned handle and request 1–1536 bytes.",
         Tool::Patch { .. } => {
             "Use distinct before and after strings, nonempty before, at most 3072 bytes combined and no NUL."
@@ -101,7 +104,8 @@ mod tests {
                 events.push(kind);
                 Ok(())
             },
-            || Ok(()),
+            |_, _| None,
+            |_| Ok(()),
             &mut dispatch,
         )?;
         assert_eq!(reason, Finish::Paused);
@@ -124,7 +128,13 @@ mod tests {
             history: &history,
             usage: &mut Usage::default(),
         }
-        .execute_with("verify".into(), |_| Ok(()), || Ok(()), &mut dispatch)?;
+        .execute_with(
+            "verify".into(),
+            |_| Ok(()),
+            |_, _| None,
+            |_| Ok(()),
+            &mut dispatch,
+        )?;
         assert_eq!(reason, Finish::Complete);
         assert_eq!(executions, 1);
         Ok(())

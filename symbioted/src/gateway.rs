@@ -140,9 +140,18 @@ impl Turn {
             let send = |kind| -> Result<()> { Ok(self.progress.send(Message::Progress(kind))?) };
             // Also release the session if a provider thread panics.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                agent.execute(text, send, |call, request, decision, deadline| {
-                    self.request(call, request, decision, deadline)
-                })
+                agent.execute_local(
+                    text,
+                    send,
+                    |sections, _| {
+                        let query = self.tools.access.query(sections)?;
+                        let report = self.tools.endpoint.inspect(&query)?;
+                        agent::WorkerContext::new(query, &report)
+                    },
+                    |call, request, decision, deadline| {
+                        self.request(call, request, decision, deadline)
+                    },
+                )
             }));
             let reason = match result {
                 Ok(Ok(reason)) => reason,

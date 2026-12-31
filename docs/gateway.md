@@ -204,6 +204,20 @@ Every patch or test needs gateway approval. Set `independent` to true to require
 
 Repeat enrollment with a new directory, identity, name and invitation for another worker. For key rotation, generate a fresh identity in a separate private directory. Use `symbioted shared rotate "$G" alpha NEW_CERT NEW_FINGERPRINT`, stop the old worker, replace its two identity files and install the new invitation. Keep its journal and root. Rotation closes the old connection. Use `symbioted shared unpair "$G" alpha` to remove the identity and its grants. Re-enrollment starts a new binding.
 
+## Worker details in the system prompt
+
+Choose the [worker details](../README.md#worker-details-in-the-system-prompt) that the selected model may receive. In Nexus, enable the matching **Live diagnostics** under the workspace permissions. In the provider editor, select the details under **Worker details in the system prompt** and open a new chat. **No workspace**, mock and prompt-only sessions receive no snapshot.
+
+For file configuration, set `"sections":["system","gpus","network"]` in the selected worker's policy and add `"worker_system"`, `"worker_gpus"` and `"worker_network"` as needed to the workspace model's features. Grant the matching inspection sections to the initiating account. For example, to share system and GPU details only, run
+
+```sh
+symbioted shared grant "$G" ari lab alpha inspect-system,inspect-gpus
+```
+
+For an enrolled or fleet provider, also grant `worker-context` on the gateway for that account, segment and worker. This permits sending the selected sections to eligible remote providers. Upgrade both ends before enabling new features. Review the destination before starting a session.
+
+The gateway uses only granted sections and checks the worker's reply against the requested sections and identity. Each section sent becomes a required inspection grant for everyone reading the chat, including the owner. Losing one of these grants blocks access to that history. Start a new chat to continue with fewer permissions.
+
 ## Agent commands
 
 This preview adds one command tool to an enrolled worker. Use matching builds on the client, gateway, worker and any remote provider. The default is **Off**. The offline mock and standalone mode do not run agent commands.
@@ -449,6 +463,7 @@ symbioted shared grant "$G" sam lab alpha member,discover,read,history,model-moc
 | --- | --- |
 | `member`, `discover` | Both are required to see or use this worker in this segment. |
 | `inspect-system`, `inspect-gpus`, `inspect-software`, `inspect-network`, `inspect-tasks` | Each requires the matching worker setting. A multi-section query fails as a whole on any denial. |
+| `worker-context` | Allow eligible enrolled or fleet providers to receive [worker details](#worker-details-in-the-system-prompt) with matching inspection grants. |
 | `read`, `history` | Both are required to open a chat and see its source data. |
 | `model-NAME` | Use the named direct profile if its owner and quota allow it. |
 | `model-DEVICE/NAME` | Discover, pin and use an enrolled provider's profile when both hosts authorize the account and B allows this segment. |

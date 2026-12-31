@@ -1,5 +1,5 @@
-//! Owner-visible worker information. These types are separate from model tools,
-//! chat events and the store. A request never carries the caller's grants.
+//! Worker diagnostics. The optional model projection lives in agent/context.rs.
+//! A request never carries the caller's grants.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -47,6 +47,19 @@ pub struct Access {
 }
 
 impl Access {
+    #[cfg(feature = "gateway")]
+    pub(crate) fn query(&self, requested: &[Section]) -> Option<WorkerQuery> {
+        let query = WorkerQuery {
+            worker: self.worker.clone(),
+            sections: requested
+                .iter()
+                .copied()
+                .filter(|s| self.sections.contains(s))
+                .collect(),
+        };
+        self.allows(&query).then_some(query)
+    }
+
     pub fn new(worker: &str, sections: impl IntoIterator<Item = Section>) -> Self {
         Self {
             worker: worker.to_owned(),
