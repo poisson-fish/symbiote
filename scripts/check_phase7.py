@@ -437,7 +437,7 @@ def inference(t, identity, start):
         if live:
             edit["endpoint"] = "http://127.0.0.1:8080/v1"
         profiles = dict(local=local, edit=edit, quick=dict(local, limits=dict(seconds=1)),
-                        small=dict(local, context_tokens=140), vendor=hosted,
+                        small=dict(local, context_tokens=20), vendor=hosted,
                         large=dict(local, context_tokens=65536, limits=dict(
                             reply_tokens=16384, run_tokens=65536, output_bytes=65536)))
         t.private(node / "profiles.json", profiles)
@@ -481,7 +481,7 @@ def inference(t, identity, start):
         t.submit(t.ari, session, "Follow up")
         assert t.collect(t.ari, session, events[-1]["sequence"])[-1]["kind"]["reason"] == "complete"
         for body, auth in t.requests[before:]:
-            assert body["model"] == "private-local" and body["max_tokens"] == 128 and auth is None
+            assert body["model"] == "private-local" and 128 < body["max_tokens"] < 4096 and auth is None
             assert set(body) == {"messages", "model", "max_tokens", "stream", "stream_options"}
             assert all(m["role"] in ("system", "user") for m in body["messages"])
         assert "Only conversation" in body["messages"][1]["content"] and pieces[-1] in str(body)
@@ -571,7 +571,7 @@ def inference(t, identity, start):
         assert secret not in str(events) and len(t.requests) == before + 2
         for body, auth in t.requests[before:]:
             assert auth == "Bearer " + secret and body["model"] == "team-workspace"
-            assert body["max_tokens"] == 256 and body["parallel_tool_calls"] is False
+            assert 256 < body["max_tokens"] < 8192 and body["parallel_tool_calls"] is False
             assert {x["function"]["name"] for x in body["tools"]} == {"list", "read", "search", "patch"}
             assert secret not in str(body) and issuer not in str(body) and ari not in str(body)
         assert json.loads(body["messages"][-1]["content"]) == {"result": "applied"}

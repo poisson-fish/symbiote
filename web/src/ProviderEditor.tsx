@@ -9,6 +9,7 @@ export function ProviderEditor(p: { chat: Chat }) {
   const c = p.chat
   const settings = () => c.data()?.provider_settings
   const accountLimit = () => settings()?.account_tool_limit === true
+  const contextReplies = () => settings()?.context_replies === true
   const machineWide = () => settings()?.machine_wide === true
   const fleet = () => c.fleetStatus?.()
   const labels = createMemo(
@@ -268,7 +269,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                         }
                       : {}),
                     context_tokens: Number(data.get("context_tokens")),
-                    reply_tokens: Number(data.get("reply_tokens")),
+                    ...(contextReplies() ? {} : { reply_tokens: Number(data.get("reply_tokens")) }),
                     read: data.has("read"),
                     patch: data.has("patch"),
                     ...(settings()?.file_tools ? { grep: data.has("grep"), create: data.has("create") } : {}),
@@ -427,18 +428,20 @@ export function ProviderEditor(p: { chat: Chat }) {
                       value={spec?.context_tokens ?? 16384}
                     />
                   </label>
-                  <label>
-                    Reply tokens
-                    <input
-                      class={input}
-                      type="number"
-                      name="reply_tokens"
-                      min="1"
-                      max="16384"
-                      required
-                      value={spec?.reply_tokens ?? 1024}
-                    />
-                  </label>
+                  <Show when={!contextReplies()}>
+                    <label>
+                      Reply tokens
+                      <input
+                        class={input}
+                        type="number"
+                        name="reply_tokens"
+                        min="1"
+                        max="16384"
+                        required
+                        value={spec?.reply_tokens ?? 1024}
+                      />
+                    </label>
+                  </Show>
                   <Show when={settings()?.run_limits}>
                     <label>
                       Run tokens
@@ -448,7 +451,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                         name="run_tokens"
                         min="2"
                         max="1000000"
-                        placeholder="Match context"
+                        placeholder={contextReplies() ? "No cumulative cap" : "Match context"}
                         value={spec?.run_limits?.tokens ?? ""}
                       />
                     </label>
@@ -481,8 +484,10 @@ export function ProviderEditor(p: { chat: Chat }) {
                 </div>
                 <Show when={settings()?.run_limits}>
                   <p class="text-xs leading-5 text-muted">
-                    Context limits one call. Run tokens cover input and output across all calls,
-                    including the final answer. Leave run tokens blank to match context.
+                    <Show when={contextReplies()} fallback="Context limits one call. Leave run tokens blank to match context.">
+                      Each reply can use the context left after input. Leave run tokens blank for no cumulative cap.
+                    </Show>{" "}
+                    Run tokens cover input and output across all calls, including the final answer.
                     <Show when={accountLimit()}>
                       {" "}An optional model call cap includes the final answer and can stop a turn before
                       the tool limit in your account settings.

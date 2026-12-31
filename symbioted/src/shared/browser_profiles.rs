@@ -37,7 +37,7 @@ pub(super) fn presets() -> Value {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct RunLimits {
-    // Omitted tokens preserve the original behavior of following the context.
+    // A cumulative spending limit is optional and independent of context.
     tokens: Option<u32>,
     // Older dashboards always submitted steps=8, even when untouched.
     // Preserve other overrides. A new explicit model_calls=8 remains a cap.
@@ -54,7 +54,8 @@ struct Spec {
     destination: String,
     model: String,
     context_tokens: u32,
-    reply_tokens: u32,
+    #[serde(rename = "reply_tokens", skip_serializing)]
+    _legacy_reply_tokens: Option<u32>,
     daily_runs: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     run_limits: Option<RunLimits>,
@@ -97,21 +98,16 @@ impl Spec {
         ensure!(
             matches!(self.destination.as_str(), "local" | "hosted")
                 && self.daily_runs > 0
-                && self.reply_tokens < self.context_tokens
-                && self.context_tokens <= 1_000_000,
+                && (2..=1_000_000).contains(&self.context_tokens),
             "Check the destination and limits"
         );
-        let run_tokens = self
-            .run_limits
-            .as_ref()
-            .and_then(|r| r.tokens)
-            .unwrap_or(self.context_tokens);
+        let run_tokens = self.run_limits.as_ref().and_then(|r| r.tokens);
         let steps = self
             .run_limits
             .as_ref()
             .and_then(|r| r.model_calls.or_else(|| r.steps.filter(|n| n.get() != 8)));
         ensure!(
-            run_tokens > self.reply_tokens,
+            run_tokens.is_none_or(|n| n >= 2),
             "Run budget must include space for input"
         );
         let mut features = vec![];
@@ -163,7 +159,7 @@ impl Spec {
             "endpoint": self.endpoint, "destination": self.destination, "model": self.model,
             "context_tokens": self.context_tokens, "features": features,
             "outbound": if workspace_data { "workspace" } else { "prompt_only" },
-            "limits": {"reply_tokens": self.reply_tokens, "run_tokens":run_tokens,"steps":steps}
+            "limits": {"run_tokens":run_tokens,"steps":steps}
         });
         if let Some(key) = key {
             profile["secret_file"] = json!(dir.join(Uuid::parse_str(key)?.to_string()));
@@ -408,7 +404,7 @@ pub(super) fn settings(dir: &Path, db: &Connection, c: &Client) -> Result<Value>
         "SELECT EXISTS(SELECT 1 FROM settings WHERE name='machine-providers' AND value='upgraded')",
         [], |r| r.get::<_,bool>(0))?;
     Ok(
-        json!({"presets":presets(),"profiles":items,"machine_wide":managed,"upgraded":upgraded,"run_limits":true,"account_tool_limit":true,"file_tools":true,"worker_context":true}),
+        json!({"presets":presets(),"profiles":items,"machine_wide":managed,"upgraded":upgraded,"run_limits":true,"context_replies":true,"account_tool_limit":true,"file_tools":true,"worker_context":true}),
     )
 }
 
@@ -816,7 +812,14 @@ mod tests {
         }))?;
         let build = |s: &Spec| s.build(Path::new("."), "web-local", None);
         let original = build(&spec)?;
-        assert_eq!(original.limits().run_tokens, 8192);
+        assert_eq!(original.limits().run_tokens, None);
+        assert_eq!(original.limits().legacy_reply_tokens, None);
+        let current = serde_json::to_value(&spec)?;
+        assert!(current.get("reply_tokens").is_none());
+        assert_eq!(
+            build(&serde_json::from_value(current)?)?.limits(),
+            original.limits()
+        );
         assert_eq!(original.limits().steps, None);
         spec.run_limits = Some(serde_json::from_value(json!({"steps":8}))?);
         assert_eq!(build(&spec)?.limits().steps, None);
@@ -827,12 +830,12 @@ mod tests {
         spec.run_limits = Some(serde_json::from_value(json!({"tokens":48000,"steps":20}))?);
         let edited = build(&spec)?;
         assert_eq!(edited.limits().context_tokens, 8192);
-        assert_eq!(edited.limits().run_tokens, 48_000);
+        assert_eq!(edited.limits().run_tokens, Some(48_000));
         assert_eq!(edited.limits().steps.unwrap().get(), 20);
         assert_eq!(edited.scope(), original.scope());
         assert!(serde_json::from_value::<RunLimits>(json!({"steps":0})).is_err());
         assert!(serde_json::from_value::<RunLimits>(json!({"model_calls":0})).is_err());
-        for tokens in [512, 1_000_001] {
+        for tokens in [1, 1_000_001] {
             spec.run_limits = Some(serde_json::from_value(json!({"tokens":tokens}))?);
             assert!(build(&spec).is_err());
         }

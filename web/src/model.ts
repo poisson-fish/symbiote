@@ -65,7 +65,7 @@ export interface ManagedProfile {
     daily_runs: number
     run_limits?: { tokens?: number | null; steps?: number; model_calls?: number }
     context_tokens: number
-    reply_tokens: number
+    reply_tokens?: number
   }
 }
 // The chat-only route has its own history and never enters the folder list.
@@ -89,6 +89,7 @@ export interface Discovery {
   provider_settings?: {
     machine_wide?: boolean
     run_limits?: boolean
+    context_replies?: boolean
     account_tool_limit?: boolean
     file_tools?: boolean
     worker_context?: boolean

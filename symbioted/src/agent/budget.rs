@@ -7,7 +7,6 @@ const ANSWER: &str = "\nNo more tools. Answer the user now using only the availa
     Summarize findings and unfinished work. Do not request or simulate calls, print tool markup \
     or promise further actions.";
 const MIN_REPLY: u64 = 128;
-const MIN_OUTPUT: usize = 128;
 
 // Use the worker's existing partial-preview representation. Keep every
 // action, vendor continuation, result type and first row. In particular,
@@ -57,16 +56,20 @@ fn compact(
     Ok(best)
 }
 
+// Plan for a tool and its follow-up using a modest reserve. Never divide
+// the actual generation allowance in half or carry it across requests.
 pub(super) fn input(
     provider: &dyn Provider,
-    request: &ModelRequest,
-    available: u64,
+    request: &mut ModelRequest,
+    remaining: u64,
 ) -> Result<Option<u64>> {
-    let tokens = estimate(provider.input_bytes(request)?);
-    Ok(
-        (tokens + request.reply_tokens <= available && provider.fits_transport(request))
-            .then_some(tokens),
-    )
+    let context = provider.limits().context_tokens;
+    let cost = request.fit(provider, context.min(remaining))?;
+    if request.tools.is_empty() {
+        return Ok(cost);
+    }
+    let reserve = 1024.min(context / 4);
+    Ok(cost.filter(|&tokens| tokens + reserve <= context.min(remaining / 2)))
 }
 
 pub(super) struct Step<'a> {
@@ -87,21 +90,16 @@ pub(super) fn next<'a>(
 ) -> Result<Option<Step<'a>>> {
     let context = provider.limits().context_tokens;
     let available = context.min(remaining);
-    let working = if request.tools.is_empty() || closing.is_some() {
-        available
-    } else {
-        context.min(remaining / 2)
-    };
-    let mut cost = input(provider, request, working)?;
+    let mut cost = input(provider, request, remaining)?;
     if cost.is_none()
         && !request.history.is_empty()
         && let Some(history) = compact_history()
     {
         request.history = history;
-        cost = input(provider, request, working)?;
+        cost = input(provider, request, remaining)?;
     }
     if !request.tools.is_empty() && closing.is_none() && cost.is_none() {
-        if let Some((shorter, input)) = compact(request, |view| input(provider, view, working))? {
+        if let Some((shorter, input)) = compact(request, |view| input(provider, view, remaining))? {
             return Ok(Some(Step {
                 request: Cow::Owned(shorter),
                 input,
@@ -110,7 +108,7 @@ pub(super) fn next<'a>(
         }
         closing = Some(if !provider.fits_transport(request) {
             "The provider request reached the transport size limit."
-        } else if working < context {
+        } else if remaining / 2 < context {
             "Run token budget too low for another tool and an answer."
         } else {
             "Context window too small for another tool request."
@@ -134,12 +132,8 @@ pub(super) fn report(
     provider: &dyn Provider,
     previous: &ModelRequest,
     available: u64,
-    output_left: usize,
 ) -> Result<Option<ModelRequest>> {
-    if !previous.tools.is_empty()
-        || previous.observations.is_empty()
-        || output_left < MIN_OUTPUT.min(provider.limits().available_bytes(0))
-    {
+    if !previous.tools.is_empty() || previous.observations.is_empty() {
         return Ok(None);
     }
     let prepare = |request: &mut ModelRequest| {
@@ -154,8 +148,7 @@ pub(super) fn report(
     Ok(compact(previous, prepare)?.map(|(report, _)| report))
 }
 
-// Keep the full reply allowance when possible. A short final report is still
-// useful when the original allowance no longer fits the cumulative budget.
+// If there is too little room for a report, compact older evidence first.
 pub(super) fn answer(
     provider: &dyn Provider,
     request: &mut ModelRequest,
@@ -213,16 +206,8 @@ fn fit_reply(
     request: &mut ModelRequest,
     available: u64,
 ) -> Result<Option<u64>> {
-    let tokens = estimate(provider.input_bytes(request)?);
-    let room = available.saturating_sub(tokens);
-    if room < MIN_REPLY.min(request.reply_tokens) {
-        return Ok(None);
-    }
-    if room < request.reply_tokens {
-        request.reply_tokens = room;
-        return input(provider, request, available);
-    }
-    Ok(provider.fits_transport(request).then_some(tokens))
+    let cost = request.fit(provider, available)?;
+    Ok(cost.filter(|_| request.reply_tokens >= MIN_REPLY.min(available / 4)))
 }
 
 // Guard against a model consuming more of the remaining budget than expected
@@ -233,11 +218,7 @@ pub(super) fn can_report(
     request: &ModelRequest,
     action: &Tool,
     available: u64,
-    output_left: usize,
 ) -> Result<bool> {
-    if output_left < MIN_OUTPUT.min(provider.limits().available_bytes(0)) {
-        return Ok(false);
-    }
     let mut projected = request.clone();
     let result = match action {
         Tool::Create { .. } | Tool::Patch { .. } => ToolResult::Applied,
@@ -270,6 +251,28 @@ mod tests {
             "instruction":"Help", "user":"Inspect", "tools":["read","patch"],
             "observations":[], "reply_tokens":512
         }))?)
+    }
+
+    #[test]
+    fn reply_fills_each_rendered_window_without_crossing_decimal_boundaries() -> Result<()> {
+        let model = Mock::default();
+        let mut request = example()?;
+        for available in [30, 48, 129, 134, 1024, 1033, 4096, 10000, 65536, 1_000_000] {
+            for len in 0..8 {
+                request.user = "x".repeat(len);
+                let cost = request.fit(&model, available)?;
+                let input = estimate(model.input_bytes(&request)?);
+                if input >= available {
+                    assert_eq!(cost, None);
+                    continue;
+                }
+                assert_eq!(cost, Some(input));
+                assert!(request.reply_tokens > 0 && input + request.reply_tokens <= available);
+                request.reply_tokens += 1;
+                assert!(estimate(model.input_bytes(&request)?) + request.reply_tokens > available);
+            }
+        }
+        Ok(())
     }
 
     fn read(number: u32, text: &str) -> Observation {
@@ -323,7 +326,7 @@ mod tests {
             ToolResult::List {entries, truncated:true} if entries == &["first"]));
         assert_eq!(step.request.observations[1].result, list("b").result);
         assert_eq!(step.request.observations[2].result, list("c").result);
-        assert_eq!(serde_json::to_vec(&request)?, original);
+        assert_eq!(request.observations[0].result, list("a").result);
         Ok(())
     }
 
@@ -336,9 +339,8 @@ mod tests {
             before: "old".into(),
             after: "new".into(),
         };
-        assert!(!can_report(&model, &request, &patch, 1024, 1)?);
-        assert!(!can_report(&model, &request, &patch, 1, 1024)?);
-        assert!(can_report(&model, &request, &patch, 1024, 1024)?);
+        assert!(!can_report(&model, &request, &patch, 1)?);
+        assert!(can_report(&model, &request, &patch, 1024)?);
         request.observations = vec![
             read(1, &"x".repeat(1800)),
             Observation {
@@ -388,7 +390,7 @@ mod tests {
                 ..Limits::default()
             },
             Limits {
-                run_tokens: 1500,
+                run_tokens: Some(1500),
                 ..Limits::default()
             },
         ] {

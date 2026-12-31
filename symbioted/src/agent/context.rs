@@ -63,12 +63,7 @@ pub(super) fn attach(
     let base = request.instruction.len();
     request.instruction.push_str(&snapshot.text);
     let limits = provider.limits();
-    let fits =
-        budget::input(provider, request, limits.available_tokens(0))?.is_some_and(|tokens| {
-            request.tools.is_empty()
-                || limits.steps.is_some_and(|cap| cap.get() == 1)
-                || 2 * (tokens + limits.reply_tokens) <= limits.run_tokens
-        });
+    let fits = budget::input(provider, request, limits.remaining(0))?.is_some();
     if !fits {
         request.instruction.truncate(base);
         return Ok(None);
@@ -167,8 +162,7 @@ mod tests {
         impl Provider for Small {
             fn limits(&self) -> Limits {
                 Limits {
-                    run_tokens: 400,
-                    reply_tokens: 128,
+                    run_tokens: Some(400),
                     ..Limits::default()
                 }
             }

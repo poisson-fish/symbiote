@@ -62,6 +62,7 @@ pub struct Details {
 
 #[derive(Default)]
 pub struct Decoder {
+    pub(super) event_bytes: usize,
     pub ready: VecDeque<Chunk>,
     data: String,
     finish: Option<String>,
@@ -77,8 +78,9 @@ pub struct Decoder {
     tail: String,
 }
 impl Decoder {
-    pub fn new(key: Option<String>) -> Self {
+    pub fn new(key: Option<String>, event_bytes: usize) -> Self {
         Self {
+            event_bytes,
             key,
             ..Self::default()
         }
@@ -109,7 +111,7 @@ impl Decoder {
         if let Some(data) = line.strip_prefix("data:") {
             self.data.push_str(data.trim_start());
             self.data.push('\n');
-            ensure!(self.data.len() <= 128 * 1024, "oversize event");
+            ensure!(self.data.len() <= self.event_bytes, "oversize event");
         } else if line.is_empty() && !self.data.is_empty() {
             let data = std::mem::take(&mut self.data);
             let frame: serde_json::Value = serde_json::from_str(&data)?;
@@ -165,7 +167,7 @@ impl Decoder {
         if let Some(data) = line.strip_prefix("data:") {
             self.data.push_str(data.trim_start());
             self.data.push('\n');
-            ensure!(self.data.len() <= 65536, "oversize event");
+            ensure!(self.data.len() <= self.event_bytes, "oversize event");
         } else if line.is_empty() && !self.data.is_empty() {
             let data = std::mem::take(&mut self.data);
             if data.trim() == "[DONE]" {
@@ -224,7 +226,7 @@ impl Decoder {
                     if let Some(part) = delta.reasoning_content {
                         let value = self.reasoning.get_or_insert_with(String::new);
                         ensure!(
-                            value.len() + part.len() <= 128 * 1024,
+                            value.len() + part.len() <= self.event_bytes,
                             "oversize continuation"
                         );
                         value.push_str(&part);
@@ -323,7 +325,7 @@ mod responses_tests {
 
     #[test]
     fn preamble_and_tool_stay_separate_until_the_terminator() -> Result<()> {
-        let mut d = Decoder::new(Some("secret".into()));
+        let mut d = Decoder::new(Some("secret".into()), 131072);
         delta(
             &mut d,
             json!({"reasoning":"ignored","reasoning_content":"ignored"}),
@@ -353,7 +355,7 @@ mod responses_tests {
             ("id", "secret", "signature"),
             ("id", "private", "secret"),
         ] {
-            let mut d = Decoder::new(Some("secret".into()));
+            let mut d = Decoder::new(Some("secret".into()), 131072);
             delta(&mut d, json!({"reasoning_content":&reasoning[..3]}), None)?;
             let call = json!({"index":0,"id":id,"type":"function",
                 "function":{"name":"list","arguments":r#"{"path":"."}"#},
@@ -371,7 +373,7 @@ mod responses_tests {
                     || matches!(t, Chunk::Stop)
             ));
         }
-        let mut d = Decoder::default();
+        let mut d = Decoder::new(None, 131072);
         let fragment = json!({"index":0,"function":{},"extra_content":{"google":{"thought_signature":"signed"}}});
         delta(&mut d, json!({"tool_calls":[fragment]}), None)?;
         assert!(delta(&mut d, json!({"tool_calls":[fragment]}), Some("tool_calls")).is_err());
@@ -389,13 +391,13 @@ mod responses_tests {
             json!({"tool_calls":[call,call]}),
             json!({"tool_calls":[{"index":1,"function":{}}]}),
         ] {
-            let mut d = Decoder::default();
+            let mut d = Decoder::new(None, 131072);
             delta(&mut d, json!({"content":"Checking"}), None)?;
             delta(&mut d, json!({"tool_calls":[call]}), None)?;
             assert!(delta(&mut d, invalid, Some("tool_calls")).is_err());
             assert!(d.ready.iter().all(|c| matches!(c, Chunk::Text(_))));
         }
-        let mut d = Decoder::default();
+        let mut d = Decoder::new(None, 131072);
         delta(
             &mut d,
             json!({"content":"Checking","tool_calls":[call]}),
@@ -409,7 +411,7 @@ mod responses_tests {
 
     #[test]
     fn responses_need_completed_and_protect_split_token_echoes() -> Result<()> {
-        let mut decoder = Decoder::new(Some("secret".into()));
+        let mut decoder = Decoder::new(Some("secret".into()), 131072);
         let event = |d: &mut Decoder, json: &str| -> Result<()> {
             d.response_line(&format!("data: {json}"))?;
             d.response_line("")
@@ -427,7 +429,7 @@ mod responses_tests {
         assert!(matches!(decoder.ready.pop_front(),Some(Chunk::Usage(c)) if c.prompt_tokens==9));
         assert!(matches!(decoder.ready.pop_front(), Some(Chunk::Stop)));
         for op in ["response.failed", "response.incomplete", "error"] {
-            let mut d = Decoder::default();
+            let mut d = Decoder::new(None, 131072);
             assert!(event(&mut d, &format!(r#"{{"type":"{op}"}}"#)).is_err());
             assert!(d.ready.is_empty());
         }

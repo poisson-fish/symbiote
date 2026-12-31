@@ -328,7 +328,7 @@ impl Drop for Active {
 impl Active {
     fn start(
         id: Uuid,
-        request: Inference,
+        mut request: Inference,
         mut model: ChatCompletions,
         published: &Published<'_>,
     ) -> Result<Self, ErrorCode> {
@@ -388,6 +388,7 @@ impl Active {
                     input,
                     request.context.reply_tokens,
                 )?;
+                request.context.reply_tokens = reservation.reply;
                 current(&watched).map_err(|_| ErrorCode::Revoked)?;
                 if control.stopped() {
                     return Err(ErrorCode::LimitReached);

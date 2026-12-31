@@ -154,7 +154,7 @@ class TestProviderRole(Fixture):
         self.assertEqual(usage["estimated_input_tokens"], (len(data) + 3) // 4)
         model = json.loads(data)
         self.assertEqual(model["model"], "fixture")
-        self.assertEqual(model["max_tokens"], 64)
+        self.assertEqual(model["max_tokens"], 4096 - usage["estimated_input_tokens"])
         self.assertTrue(model["stream"])
         self.assertNotIn("tools", model)
         self.assertEqual([m["role"] for m in model["messages"]], ["system", "user"])
@@ -169,7 +169,7 @@ class TestProviderRole(Fixture):
                         dict(headers={"Authorization": KEY}), dict(profile="other"),
                         dict(tools=["read"]), dict(observations=[]), dict(reply_tokens=7)]:
             self.assertEqual(self.request(dict(prompt, **changes)), invalid)
-        self.profile["limits"] = {"run_tokens": 1024}
+        self.profile["limits"] = {"run_tokens": 2}
         self.assertEqual(self.request(prompt), [dict(type="error", code="limit_reached")])
         self.assertFalse(self.server.requests)
 
@@ -200,8 +200,8 @@ class TestProviderRole(Fixture):
 
     def test_output_reported_usage_and_timeout(self):
         self.profile["limits"] = {"output_bytes": 3, "seconds": 1}
-        for response in [text("too long"), text("ok").replace('"prompt_tokens":42', '"prompt_tokens":99999'),
-                         text("ok").replace('"completion_tokens":7', '"completion_tokens":1025'),
+        for response in [text("x"*16385), text("ok").replace('"prompt_tokens":42', '"prompt_tokens":99999'),
+                         text("ok").replace('"completion_tokens":7', '"completion_tokens":4097'),
                          threading.Event()]:
             self.server.replies.put(response)
             replies = self.request(dict(op="prompt", text="go"))
@@ -605,7 +605,10 @@ class TestProvider(Fixture):
             self.assertEqual(usage["model_calls"], 36)
             self.assertEqual(usage["estimated_input_tokens"], sum((len(r) + 3) // 4 for r in requests))
             self.assertLessEqual(usage["estimated_input_tokens"] + usage["estimated_output_tokens"], budget)
-            self.assertTrue(all((len(r) + 3) // 4 + 1024 <= context for r in requests))
+            for raw in requests:
+                allowance = json.loads(raw)["max_tokens"]
+                self.assertGreaterEqual(allowance, 1024)
+                self.assertLessEqual((len(raw) + 3) // 4 + allowance, context)
             history = json.loads(requests[34])["messages"]
             calls = [m["tool_calls"][0]["id"] for m in history if m["role"] == "assistant"]
             results = [m for m in history if m["role"] == "tool"]
@@ -654,8 +657,8 @@ class TestProvider(Fixture):
             for secret in ["private-thought", "atem:", "hidden"]:
                 self.assertNotIn(secret, json.dumps([report, events]))
 
-    def test_terminal_report_respects_step_output_and_run_limits(self):
-        for i, limits in enumerate([dict(steps=2), dict(output_bytes=170), dict(run_tokens=3000)]):
+    def test_terminal_report_respects_step_and_run_limits(self):
+        for i, limits in enumerate([dict(steps=2), dict(run_tokens=3000)]):
             self.profile.update(context_tokens=16384, limits=limits)
             self.state = self.root / f"limited-{i}"
             self.open()
@@ -756,10 +759,40 @@ class TestProvider(Fixture):
             self.assertLessEqual(tokens, 1000)
             print(f"Empty fixture with read tools: {len(data)} bytes, {tokens} cl100k_base tokens")
 
-    def test_step_output_and_usage_limits(self):
+    def test_long_reply_uses_remaining_context_after_tool_progress(self):
+        self.profile.update(context_tokens=65536, features=["read", "replay"],
+                            limits=dict(reply_tokens=64, output_bytes=1024))
+        self.open()
+        progress = "Checking. " * 1800
+        answer = "🧩 Done. " * 14000
+        self.server.replies.put(event({"content": progress}) + tool("list", '{"path":"."}'))
+        # The SSE envelope can exceed 2 MiB even for a modest response.
+        self.server.replies.put((": heartbeat " + " " * 1024 + "\n") * 2100 + text(answer))
+        self.submit(tool_call_limit=1)
+        events = self.finish()
+        self.assertEqual("".join(e.get("text", "") for e in events), progress + answer)
+        self.assertEqual(sum(e["type"] == "tool_started" for e in events), 1)
+        first, final = [r for r, _ in self.server.requests]
+        self.assertIn("tools", json.loads(first))
+        self.assertNotIn("tools", json.loads(final))
+        for raw in [first, final]:
+            self.assertEqual(json.loads(raw)["max_tokens"], 65536 - (len(raw) + 3) // 4)
+        self.assertGreater(json.loads(first)["max_tokens"], json.loads(final)["max_tokens"])
+
+    def test_explicit_run_budget_and_provider_length(self):
+        self.profile.update(context_tokens=32768, limits=dict(run_tokens=6200), features=[])
+        self.open()
+        self.server.replies.put(event({"content":"partial"}) + event({}, "length") + DONE)
+        self.submit()
+        events = self.finish("paused")
+        self.assertIn("provider stopped", events[-2]["message"])
+        raw = self.server.requests[0][0]
+        self.assertEqual(json.loads(raw)["max_tokens"], 6200 - (len(raw) + 3) // 4)
+
+    def test_step_context_and_usage_limits(self):
         self.profile["limits"] = {"steps": 1, "output_bytes": 64}
         self.open()
-        for response in [tool("list", '{"path":"."}'), text("a"*65),
+        for response in [tool("list", '{"path":"."}'), text("a"*16385),
                          text().replace('"prompt_tokens":42', '"prompt_tokens":99999')]:
             self.server.replies.put(response)
             self.submit()

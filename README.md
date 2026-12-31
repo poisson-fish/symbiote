@@ -120,8 +120,7 @@ The default `mock` stays offline. To use a streaming Chat Completions endpoint, 
     "features": ["read", "patch", "test", "usage"],
     "outbound": "workspace",
     "limits": {
-      "seconds": 120, "output_bytes": 16384,
-      "reply_tokens": 1024, "run_tokens": 16384
+      "seconds": 120
     }
   }
 }
@@ -147,7 +146,7 @@ For API key authentication add `"secret_file": "/absolute/path/to/key"` to the s
 - `workspace` permits selected tools and their results to reach the model. Enable `read` for single-file reads, searches and directory listings. Add `grep` for recursive search. Enable `patch` for reviewed replacements, add `create` for new files, and use `test` for isolated Python tests or named worker test runners. Test output can include source text. [Worker details in the system prompt](#worker-details-in-the-system-prompt) require separate opt-in.
 - The gateway accepts at most one structured tool call per response. Browser profiles and native Messages support progress text before a call. Add `replay` to workspace file profiles to opt into progress text with Chat Completions or [preserve tool context across paired calls](docs/gateway.md#send-a-png-and-reuse-context). Chat Completions requires a matching finish reason and `[DONE]`. Native Messages requires `message_stop`. Malformed, incomplete and parallel calls cannot trigger execution. A complete request with invalid file arguments can receive [one correction](docs/chat.md#when-a-turn-stops).
 - A turn allows **32 tool calls** by default, plus a separate final answer. In the browser, open **Settings → Account → Agent limits** or the direct gateway account menu to change the limit or select **No limit**. An optional positive `limits.steps` in a file profile caps all model requests, including corrections and the answer. Omit it to rely on the tool count and other budgets.
-- The gateway reserves reply space before each call. Under budget pressure it shortens older file previews before closing tools. It keeps the latest result and the original transcript. The last available call is for the answer. See [managed model budgets](docs/chat.md#model-budgets) and [answer recovery](docs/chat.md#when-a-turn-stops). Estimates use one token per four serialized bytes, rounded up. Provider counts appear separately when supplied. The larger of each count and estimate is charged after a call. The estimate cannot guarantee an exact provider token ceiling.
+- Each reply can use the context left after estimated input. For a cumulative input and output budget across all requests in a turn, set `limits.run_tokens`. With no value, there is no cumulative token cap. Older `limits.reply_tokens` and `limits.output_bytes` fields are accepted and ignored on upgraded providers. Under budget pressure it shortens older file previews before closing tools. It keeps the latest result and the original transcript. The last available call is for the answer. See [managed model budgets](docs/chat.md#model-budgets) and [answer recovery](docs/chat.md#when-a-turn-stops). Estimates use one token per four serialized bytes, rounded up. Provider counts appear separately when supplied. The larger of each count and estimate is charged after a call. The estimate cannot guarantee an exact provider token ceiling.
 - The gateway keeps recent exchanges and reconstructs an extractive checkpoint of older turns from saved events. Label important lines with `Decision`, `Constraint` or `Pending` to preserve them. Other details may be shortened. Source numbers refer to event sequences. Checkpointing makes no extra model call. If the checkpoint and recent exchange cannot fit, start a new session with a shorter prompt.
 
 ### Run a separate provider

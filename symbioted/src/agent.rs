@@ -36,48 +36,48 @@ use std::time::{Duration, Instant};
 pub struct Limits {
     #[serde(skip)]
     pub context_tokens: u64,
-    pub reply_tokens: u64,
-    pub run_tokens: u64,
+    // Old peers still enforce these fields. Ignore them in local profiles
+    // and never advertise them to another gateway.
+    #[serde(rename = "reply_tokens", skip_serializing)]
+    pub legacy_reply_tokens: Option<u64>,
+    #[serde(rename = "output_bytes", skip_serializing)]
+    pub legacy_output_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_tokens: Option<u64>,
     // An explicit provider ceiling counts inferences, including the answer.
     // Omission lets the account set the tool budget independently.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps: Option<std::num::NonZeroU32>,
     pub seconds: u64,
-    pub output_bytes: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
             context_tokens: 8192,
-            reply_tokens: 1024,
-            run_tokens: 16384,
+            legacy_reply_tokens: None,
+            legacy_output_bytes: None,
+            run_tokens: None,
             steps: None,
             seconds: 120,
-            output_bytes: 16384,
         }
     }
 }
 
 impl Limits {
-    fn available_tokens(self, spent: u64) -> u64 {
-        self.context_tokens
-            .min(self.run_tokens.saturating_sub(spent))
+    fn remaining(self, spent: u64) -> u64 {
+        self.run_tokens.unwrap_or(u64::MAX).saturating_sub(spent)
     }
 
-    fn available_bytes(self, output: usize) -> usize {
-        self.output_bytes
-            .saturating_sub(output)
-            .min(self.reply_tokens as usize * 4)
+    pub(crate) fn available_tokens(self, spent: u64) -> u64 {
+        self.context_tokens.min(self.remaining(spent))
     }
 
     pub(crate) fn validate(self, context: u64) -> Result<()> {
         ensure!(
             (1..=600).contains(&self.seconds)
-                && (1..=65536).contains(&self.output_bytes)
-                && (1..=16384).contains(&self.reply_tokens)
-                && self.reply_tokens < context
-                && (1..=1_000_000).contains(&self.run_tokens),
+                && context > 1
+                && self.run_tokens.is_none_or(|n| (1..=1_000_000).contains(&n)),
             "invalid model limits"
         );
         Ok(())
@@ -122,6 +122,34 @@ pub struct ModelRequest {
 }
 
 impl ModelRequest {
+    // Size the rendered request, including schemas, history, images and
+    // private replay. The decimal token count is itself part of that body.
+    fn fit(&mut self, provider: &dyn Provider, available: u64) -> Result<Option<u64>> {
+        let limits = provider.limits();
+        let ceiling = available
+            .min(limits.legacy_reply_tokens.unwrap_or(u64::MAX))
+            .min(limits.legacy_output_bytes.map_or(u64::MAX, |n| n / 4));
+        if ceiling == 0 {
+            return Ok(None);
+        }
+        self.reply_tokens = ceiling;
+        let mut input = estimate(provider.input_bytes(self)?);
+        let room = ceiling.min(available.saturating_sub(input)).max(1);
+        self.reply_tokens = room;
+        if room.ilog10() != ceiling.ilog10() {
+            input = estimate(provider.input_bytes(self)?);
+            // At a power of ten the extra digit can consume the last token.
+            let adjusted = ceiling.min(available.saturating_sub(input));
+            if adjusted > room && adjusted.ilog10() == room.ilog10() {
+                self.reply_tokens = adjusted;
+            }
+        }
+        Ok(
+            (self.reply_tokens <= available.saturating_sub(input) && provider.fits_transport(self))
+                .then_some(input),
+        )
+    }
+
     fn validate_call(&self, tool: &Tool, prior: &[Observation]) -> Result<()> {
         ensure!(
             self.tools.iter().any(|n| n == tool.name()),
@@ -288,6 +316,18 @@ fn estimate(bytes: usize) -> u64 {
     bytes.div_ceil(4) as u64
 }
 
+// Even a fully JSON-escaped delta must fit a single local or fleet frame.
+pub(crate) fn text_frames(mut text: &str) -> impl Iterator<Item = &str> {
+    std::iter::from_fn(move || {
+        if text.is_empty() {
+            return None;
+        }
+        let (part, tail) = text.split_at(text.floor_char_boundary(8192));
+        text = tail;
+        Some(part)
+    })
+}
+
 #[cfg(feature = "gateway")]
 pub fn run(
     user: String,
@@ -353,7 +393,6 @@ impl Completion {
         provider: &dyn Provider,
         request: &ModelRequest,
         control: Control<'_>,
-        remaining: usize,
         usage: &mut Usage,
         mut emit: impl FnMut(String) -> Result<()>,
     ) -> Result<()> {
@@ -368,7 +407,7 @@ impl Completion {
                     "unexpected tool after text"
                 );
             }
-            self.push(chunk, request, remaining, usage, &mut emit)?;
+            self.push(chunk, request, usage, &mut emit)?;
             if self.length {
                 break;
             }
@@ -384,7 +423,6 @@ impl Completion {
         &mut self,
         chunk: Chunk,
         request: &ModelRequest,
-        remaining: usize,
         usage: &mut Usage,
         emit: &mut impl FnMut(String) -> Result<()>,
     ) -> Result<()> {
@@ -413,13 +451,9 @@ impl Completion {
                     "invalid text stream"
                 );
                 self.bytes += text.len();
-                if self.bytes <= remaining {
-                    // Even a fully escaped delta must fit a local protocol frame.
-                    let mut rest = text.as_str();
-                    while !rest.is_empty() {
-                        let (part, tail) = rest.split_at(rest.floor_char_boundary(8192));
+                if estimate(self.bytes) <= request.reply_tokens {
+                    for part in text_frames(&text) {
                         emit(part.to_owned())?;
-                        rest = tail;
                     }
                 }
             }
@@ -439,7 +473,7 @@ impl Completion {
             Chunk::Length => self.length = true,
             Chunk::Stop => self.stopped = true,
         }
-        self.length |= self.bytes > remaining;
+        self.length |= estimate(self.bytes) > request.reply_tokens;
         Ok(())
     }
 
@@ -550,14 +584,13 @@ impl Run<'_> {
             history,
             user,
             observations: vec![],
-            reply_tokens: limits.reply_tokens,
+            reply_tokens: 0, // sized after history and tool selection
         };
         let mut context = context::attach(provider, control, &mut request, sample)?;
         let prompt_len = request.instruction.len();
         let mut corrected = false;
         let mut repeated = false;
         let mut spent = 0u64;
-        let mut output = 0usize;
         let mut compact_history = Some(|| self.history.render(true, workspace));
         let mut report_reason = None;
         let usage = &mut *self.usage;
@@ -574,9 +607,6 @@ impl Run<'_> {
             }
             if control.stopped() {
                 return pause(&mut emit, "Run time limit reached.");
-            }
-            if output >= limits.output_bytes {
-                return pause(&mut emit, "Output limit reached.");
             }
             let provider = scoped.as_deref().unwrap_or(self.provider);
             let closing = if request.tools.is_empty() {
@@ -597,7 +627,7 @@ impl Run<'_> {
             }) = budget::next(
                 provider,
                 &mut request,
-                limits.run_tokens.saturating_sub(spent),
+                limits.remaining(spent),
                 closing,
                 || compact_history.take().and_then(|render| render()),
                 |prompt| {
@@ -609,7 +639,7 @@ impl Run<'_> {
             else {
                 return pause(
                     &mut emit,
-                    "Context or run token limit reached. No room for the next request and reserved reply.",
+                    "The next request and answer do not fit in the remaining context or run budget.",
                 );
             };
             authorize(context.take().as_ref())?;
@@ -618,29 +648,19 @@ impl Run<'_> {
             let mut completion = Completion::default();
             let mut public = markup::PublicText::default();
             let mut visible = false;
-            let result = completion.read(
-                provider,
-                &model_request,
-                control,
-                limits
-                    .available_bytes(output)
-                    .min(model_request.reply_tokens as usize * 4),
-                usage,
-                |text| {
-                    let text = if workspace { public.push(&text) } else { text };
-                    if !text.is_empty() {
-                        visible |= !text.trim().is_empty();
-                        emit(EventKind::Delta { text })?;
-                    }
-                    Ok(())
-                },
-            );
+            let result = completion.read(provider, &model_request, control, usage, |text| {
+                let text = if workspace { public.push(&text) } else { text };
+                if !text.is_empty() {
+                    visible |= !text.trim().is_empty();
+                    emit(EventKind::Delta { text })?;
+                }
+                Ok(())
+            });
             if result.as_ref().is_err_and(|e| e.is::<NotDispatched>()) {
                 usage.model_calls -= 1;
                 usage.estimated_input_tokens -= input;
             }
             usage.estimated_output_tokens += estimate(completion.bytes);
-            output += completion.bytes;
             if self.cancel.load(Ordering::Acquire) {
                 return Ok(Finish::Cancelled);
             }
@@ -659,11 +679,16 @@ impl Run<'_> {
             }
             result?;
             if completion.length {
-                return pause(&mut emit, "Reply or output limit reached.");
+                let message = if estimate(completion.bytes) > model_request.reply_tokens {
+                    "The response exceeded the remaining context or run budget."
+                } else {
+                    "The model provider stopped generating at its token limit."
+                };
+                return pause(&mut emit, message);
             }
             let cost = completion.cost(input);
             spent = spent.saturating_add(cost);
-            if spent > limits.run_tokens || cost > limits.context_tokens {
+            if limits.run_tokens.is_some_and(|cap| spent > cap) || cost > limits.context_tokens {
                 return pause(&mut emit, "Reported usage exceeded the token limit.");
             }
             // Suppress a leaked envelope even if the provider also sent a
@@ -678,7 +703,6 @@ impl Run<'_> {
                             fresh.as_deref().unwrap_or(self.provider),
                             &model_request,
                             limits.available_tokens(spent),
-                            limits.output_bytes.saturating_sub(output),
                         )? {
                             emit(EventKind::Notice {
                                 message: format!(
@@ -740,7 +764,6 @@ impl Run<'_> {
                     &model_request,
                     &action,
                     limits.available_tokens(spent),
-                    limits.output_bytes.saturating_sub(output),
                 )?
             {
                 return pause(

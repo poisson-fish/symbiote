@@ -152,14 +152,13 @@ fn progress_and_call_share_a_budget_and_cannot_trigger_two_dispatches() -> anyho
         fn allows_tool_preamble(&self) -> bool {
             true
         }
-        fn limits(&self) -> agent::Limits {
-            agent::Limits {
-                output_bytes: if self.0 { 1024 } else { CALL.len() + 1 },
-                ..Default::default()
-            }
-        }
-        fn stream(&self, _: &ModelRequest) -> anyhow::Result<Stream> {
-            let mut items = vec![Chunk::Text("Looking".into()), Chunk::ToolJson(CALL.into())];
+        fn stream(&self, request: &ModelRequest) -> anyhow::Result<Stream> {
+            let progress = if self.0 {
+                "Looking".into()
+            } else {
+                "x".repeat(request.reply_tokens as usize * 4 - 1)
+            };
+            let mut items = vec![Chunk::Text(progress), Chunk::ToolJson(CALL.into())];
             if self.0 {
                 items.push(Chunk::ToolJson(CALL.into()));
             }
@@ -179,8 +178,8 @@ fn progress_and_call_share_a_budget_and_cannot_trigger_two_dispatches() -> anyho
     let (finish, usage) = run(false)?;
     assert_eq!(finish, Finish::Paused);
     assert_eq!(
-        usage.estimated_output_tokens,
-        (CALL.len() + 7).div_ceil(4) as u64
+        usage.estimated_input_tokens + usage.estimated_output_tokens,
+        agent::Limits::default().context_tokens + (CALL.len() - 1).div_ceil(4) as u64
     );
     assert!(run(true).is_err());
     Ok(())

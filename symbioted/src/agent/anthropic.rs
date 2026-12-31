@@ -69,9 +69,9 @@ pub(super) struct Decoder {
 }
 
 impl Decoder {
-    pub(super) fn new(key: Option<String>) -> Self {
+    pub(super) fn new(key: Option<String>, event_bytes: usize) -> Self {
         Self {
-            inner: sse::Decoder::new(key),
+            inner: sse::Decoder::new(key, event_bytes),
             ..Self::default()
         }
     }
@@ -92,7 +92,7 @@ impl Decoder {
         if let Some(data) = line.strip_prefix("data:") {
             self.data.push_str(data.trim_start());
             self.data.push('\n');
-            ensure!(self.data.len() <= 65536, "oversize event");
+            ensure!(self.data.len() <= self.inner.event_bytes, "oversize event");
         } else if line.is_empty() && !self.data.is_empty() {
             let f: Value = serde_json::from_str(&std::mem::take(&mut self.data))
                 .map_err(|_| anyhow::anyhow!("invalid Messages event"))?;

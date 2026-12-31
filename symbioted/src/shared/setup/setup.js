@@ -433,7 +433,6 @@ field("profile","preset").onchange = () => {
       : "Use a /v1 base, a /chat/completions endpoint or a native /messages endpoint.")
 }
 on("profile",async data => {
-  if (Number(data.reply_tokens) >= Number(data.context_tokens)) throw Error("Reply tokens must be less than context tokens.")
   if (data.key && data.secret_file) throw Error("Use either a pasted key or a private key file.")
   if ((data.key || data.secret_file) && !confirm("Use this API key for " + data.endpoint + "?")) return
   if (data.grep && !data.read) throw Error("Enable file reads for recursive search.")
@@ -447,9 +446,8 @@ on("profile",async data => {
     outbound:features.length ? "workspace" : "prompt_only", features
   }
   if (data.usage) features.push("usage")
-  const run_tokens = Number(data.run_tokens) || Math.max(16384,profile.context_tokens)
-  if (run_tokens <= Number(data.reply_tokens)) throw Error("Run tokens must be greater than reply tokens.")
-  profile.limits = {reply_tokens:Number(data.reply_tokens),run_tokens}
+  profile.limits = {}
+  if (data.run_tokens) profile.limits.run_tokens = Number(data.run_tokens)
   if (data.steps) profile.limits.steps = Number(data.steps)
   if (data.ca_file) profile.ca_file = data.ca_file
   if (data.secret_file) profile.secret_file = data.secret_file

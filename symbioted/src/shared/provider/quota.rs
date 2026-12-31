@@ -141,6 +141,7 @@ fn totals(mut file: &File) -> Result<(usize, u64)> {
 }
 
 pub(super) struct Reservation {
+    pub reply: u64,
     // Held until the HTTP reader actually stops, even on cancellation.
     _slot: File,
     path: PathBuf,
@@ -183,9 +184,14 @@ impl Quota {
             return Ok(Err(ErrorCode::Duplicate));
         }
         let (calls, spent) = totals(&file)?;
-        if calls >= self.daily_calls
-            || input.saturating_add(reply) > self.daily_tokens.saturating_sub(spent)
-        {
+        // The gateway asks for the remaining context. Reserve only what
+        // this publisher can still fund, under the same journal lock.
+        let reply = reply.min(
+            self.daily_tokens
+                .saturating_sub(spent)
+                .saturating_sub(input),
+        );
+        if calls >= self.daily_calls || reply == 0 {
             return Ok(Err(ErrorCode::QuotaExhausted));
         }
         for i in 0..self.concurrent {
@@ -213,6 +219,7 @@ impl Quota {
                 File::open(dir)?.sync_all()?;
             }
             return Ok(Ok(Reservation {
+                reply,
                 _slot: slot,
                 path,
                 request,
@@ -292,11 +299,12 @@ mod tests {
         )?;
         assert_eq!(reserve("a", id, 1, 1).err(), Some(ErrorCode::Duplicate));
         assert_eq!(
-            reserve("b", id, 40, 41).err(),
+            reserve("b", id, 80, 1).err(),
             Some(ErrorCode::QuotaExhausted)
         );
         // A different verified issuer has a separate ID namespace.
-        let second = reserve("b", id, 40, 40).unwrap();
+        let second = reserve("b", id, 40, 4096).unwrap();
+        assert_eq!(second.reply, 40);
         second.settle(
             Usage {
                 estimated_input_tokens: 40,
@@ -318,7 +326,7 @@ mod tests {
             daily_tokens: 100,
             ..Quota::default()
         };
-        let reserve = |id| quota.reserve(dir.path(), "p", "host", id, 30, 21);
+        let reserve = |id| quota.reserve(dir.path(), "p", "host", id, 30, 40);
         let id = Uuid::new_v4();
         let path = reserve(id).unwrap().path;
         assert_eq!(reserve(id).err(), Some(ErrorCode::Duplicate));

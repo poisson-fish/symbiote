@@ -54,24 +54,31 @@ fn prompt(
     let limits = provider.limits();
     let cancel = AtomicBool::new(false);
     let control = Control::new(&cancel, limits);
-    let request = ModelRequest {
+    if text.trim().is_empty() || text.len() > MAX_PROMPT {
+        return Err(ErrorCode::InvalidRequest);
+    }
+    let mut request = ModelRequest {
         instruction: "Answer the user's prompt with text only.".into(),
         user: text,
         history: String::new(),
         tools: vec![],
         observations: vec![],
-        reply_tokens: limits.reply_tokens,
+        reply_tokens: 0,
     };
-    let input = validate(provider, &request)?;
+    let input = request
+        .fit(provider, limits.available_tokens(0))
+        .map_err(|_| ErrorCode::InferenceFailed)?
+        .ok_or(ErrorCode::LimitReached)?;
     let mut usage = Usage::default();
     infer(provider, &request, input, control, &mut usage, emit)?;
     Ok(Reply::Finished { usage })
 }
 
 // Validate the exact serialized body before reserving any provider quota.
+#[cfg(feature = "remote-provider")]
 pub(crate) fn validate(provider: &dyn Provider, request: &ModelRequest) -> Result<u64, ErrorCode> {
     let limits = provider.limits();
-    if !(1..=limits.reply_tokens).contains(&request.reply_tokens)
+    if request.reply_tokens == 0
         || limits
             .steps
             .is_some_and(|cap| request.observations.len() >= cap.get() as usize)
@@ -86,7 +93,7 @@ pub(crate) fn validate(provider: &dyn Provider, request: &ModelRequest) -> Resul
             .map_err(|_| ErrorCode::InferenceFailed)?,
     );
     let available = limits.available_tokens(0);
-    if input + request.reply_tokens > available {
+    if request.reply_tokens > available.saturating_sub(input) {
         return Err(ErrorCode::LimitReached);
     }
     Ok(input)
@@ -101,22 +108,14 @@ pub(crate) fn infer(
     emit: impl FnMut(String) -> anyhow::Result<()>,
 ) -> Result<Completion, ErrorCode> {
     let start = Instant::now();
-    let mut limits = provider.limits();
-    limits.reply_tokens = request.reply_tokens;
+    let limits = provider.limits();
     *usage = Usage {
         model_calls: 1,
         estimated_input_tokens: input,
         ..Usage::default()
     };
     let mut completion = Completion::default();
-    let result = completion.read(
-        provider,
-        request,
-        control,
-        limits.available_bytes(0),
-        usage,
-        emit,
-    );
+    let result = completion.read(provider, request, control, usage, emit);
     usage.estimated_output_tokens = estimate(completion.bytes);
     usage.elapsed_ms = start.elapsed().as_millis() as u64;
     if control.stopped()
@@ -124,7 +123,7 @@ pub(crate) fn infer(
         || completion.cost(input) > limits.available_tokens(0)
         || usage
             .reported_output_tokens
-            .is_some_and(|n| n > limits.reply_tokens)
+            .is_some_and(|n| n > request.reply_tokens)
     {
         return Err(ErrorCode::LimitReached);
     }

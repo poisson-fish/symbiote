@@ -159,8 +159,6 @@ impl ChatCompletions {
         );
         let limits = Limits {
             context_tokens: 32768,
-            reply_tokens: 4096,
-            run_tokens: 32768,
             ..Limits::default()
         };
         let profile = PublicProfile {
@@ -792,6 +790,8 @@ impl Provider for ChatCompletions {
     fn limits(&self) -> Limits {
         Limits {
             context_tokens: self.profile.context_tokens,
+            legacy_reply_tokens: None,
+            legacy_output_bytes: None,
             ..self.limits
         }
     }
@@ -876,18 +876,24 @@ impl Provider for ChatCompletions {
             bail!(SignInRequired);
         }
         ensure!(response.status().is_success(), "endpoint refused request");
+        // A terminal event may repeat the entire reply, JSON-escaped.
+        // Bound an individual event, not the sum of all SSE framing.
+        let event_bytes = usize::try_from(r.reply_tokens)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(4 * 6)
+            .saturating_add(128 * 1024);
         Ok(Box::new(Events {
             runtime,
             control,
             response,
             buffer: Vec::new(),
-            total: 0,
+            event_bytes,
             decoder: if messages {
-                VendorStream::Messages(anthropic::Decoder::new(key))
+                VendorStream::Messages(anthropic::Decoder::new(key, event_bytes))
             } else if self.profile.subscription == Some(Subscription::ChatGpt) {
-                VendorStream::Responses(sse::Decoder::new(key))
+                VendorStream::Responses(sse::Decoder::new(key, event_bytes))
             } else {
-                VendorStream::Chat(sse::Decoder::new(key))
+                VendorStream::Chat(sse::Decoder::new(key, event_bytes))
             },
             replay: self.replay.clone(),
             scope: replay::target(&self.scope, r),
@@ -956,7 +962,7 @@ struct Events<'a> {
     control: Control<'a>,
     response: reqwest::Response,
     buffer: Vec<u8>,
-    total: usize,
+    event_bytes: usize,
     decoder: VendorStream,
     replay: Option<ReplayStore>,
     scope: [u8; 32],
@@ -995,10 +1001,9 @@ impl Events<'_> {
             } else {
                 let chunk = wait(&self.runtime, self.control, self.response.chunk())?
                     .context("incomplete stream")?;
-                self.total += chunk.len();
                 ensure!(
-                    self.total <= 2 * 1024 * 1024 && self.buffer.len() + chunk.len() <= 128 * 1024,
-                    "stream too large"
+                    self.buffer.len() + chunk.len() <= self.event_bytes,
+                    "oversize stream buffer"
                 );
                 self.buffer.extend_from_slice(&chunk);
             }
@@ -1058,9 +1063,7 @@ mod replay_tests {
                     ..Continuation::default()
                 };
                 store.record(target, step, raw, metadata, native)?;
-                assert!(super::super::budget::can_report(
-                    &model, &r, &action, 4096, 4096
-                )?);
+                assert!(super::super::budget::can_report(&model, &r, &action, 4096)?);
                 r.observations.push(Observation {
                     action: action.clone(),
                     result: ToolResult::Denied,

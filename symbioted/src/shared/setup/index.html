@@ -155,11 +155,11 @@
 <p>Use absolute paths to owner-only files outside every workspace.</p></details>
 <div class="grid">
 <label>Context tokens<input name="context_tokens" type="number" min="2" max="1000000" value="8192" required></label>
-<label>Reply tokens<input name="reply_tokens" type="number" min="1" max="16384" value="1024" required></label>
-<label>Run tokens<input name="run_tokens" type="number" min="2" max="1000000" placeholder="Context or 16384, whichever is larger"></label>
+<label>Run tokens<input name="run_tokens" type="number" min="2" max="1000000" placeholder="No cumulative cap"></label>
 <label>Model calls per run (including answer)<input name="steps" type="number" min="1" max="4294967295" placeholder="No provider cap"></label>
 <label>Runs per day<input name="daily_runs" type="number" min="1" value="100" required></label>
 </div>
+<p>Each reply can use the context left after input. Set run tokens to limit total input and output across all calls in a turn.</p>
 <label class="check"><input type="checkbox" name="usage">Request streamed token usage when supported</label>
 <label class="check"><input type="checkbox" name="read">Allow the model to read workspace files and receive results. Leave all tools off for conversation only.</label>
 <label class="check"><input type="checkbox" name="grep">Allow recursive search with file reads</label>

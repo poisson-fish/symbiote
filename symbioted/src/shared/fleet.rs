@@ -552,7 +552,19 @@ pub(super) async fn serve(app: Arc<App>, io: DuplexStream, claimed_pin: String) 
                     Ok(stream) => {
                         for item in stream {
                             let frame = match item {
-                                Ok(Chunk::Text(text)) => FleetFrame::Text { text },
+                                Ok(Chunk::Text(text)) => {
+                                    for part in crate::agent::text_frames(&text) {
+                                        if tx
+                                            .blocking_send(FleetFrame::Text {
+                                                text: part.to_owned(),
+                                            })
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    continue;
+                                }
                                 Ok(Chunk::ToolJson(json)) => FleetFrame::ToolJson { json },
                                 Ok(Chunk::Usage(usage)) => FleetFrame::Usage { usage },
                                 Ok(Chunk::Length) => FleetFrame::Length,
@@ -842,10 +854,6 @@ pub(super) fn is_owner(db: &Connection, c: &Client) -> bool {
 fn validate_infer_request(model: &dyn Provider, context: &ModelRequest) -> Result<()> {
     let limits = model.limits();
     ensure!(
-        (1..=limits.reply_tokens).contains(&context.reply_tokens),
-        "Fleet request exceeds reply token limit."
-    );
-    ensure!(
         limits
             .steps
             .is_none_or(|cap| context.observations.len() < cap.get() as usize),
@@ -853,8 +861,9 @@ fn validate_infer_request(model: &dyn Provider, context: &ModelRequest) -> Resul
     );
     let input_tokens = model.input_bytes(context)?.div_ceil(4) as u64;
     ensure!(
-        input_tokens <= limits.context_tokens.saturating_sub(context.reply_tokens),
-        "Fleet request exceeds context window."
+        context.reply_tokens > 0
+            && context.reply_tokens <= limits.available_tokens(0).saturating_sub(input_tokens),
+        "Fleet request exceeds context window or run budget."
     );
     Ok(())
 }
@@ -1018,6 +1027,8 @@ mod tests {
 
         let mut bad_reply = base_req();
         bad_reply.reply_tokens = 257;
+        assert!(validate_infer_request(&model, &bad_reply).is_ok());
+        bad_reply.reply_tokens = u64::MAX;
         assert!(validate_infer_request(&model, &bad_reply).is_err());
 
         let mut zero_reply = base_req();
