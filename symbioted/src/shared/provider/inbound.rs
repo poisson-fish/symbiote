@@ -13,7 +13,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
 };
@@ -198,6 +198,12 @@ impl Providers {
         )?;
         ensure!(model.revision == scope.destination, Problem::Revoked);
         Ok(Remote {
+            turn: ad
+                .profile
+                .features
+                .contains(&Feature::Replay)
+                .then(Uuid::new_v4),
+            replay_bytes: Default::default(),
             image: None,
             previous: ad
                 .profile
@@ -323,6 +329,8 @@ fn account(db: &Connection, actor: &str, device: &str, binding: &str) -> Result<
 }
 
 pub(in crate::shared) struct Remote {
+    turn: Option<Uuid>,
+    replay_bytes: Arc<AtomicUsize>,
     image: Option<Attachment>,
     previous: Option<Arc<Mutex<Vec<u8>>>>,
     revoked: Arc<AtomicBool>,
@@ -358,6 +366,7 @@ impl Remote {
         Frame::Infer {
             id,
             request: Box::new(Inference {
+                turn: self.turn,
                 session: self.session.into(),
                 access: self.access.clone(),
                 profile: self.profile.name.clone(),
@@ -391,6 +400,19 @@ impl Remote {
 }
 
 impl Provider for Remote {
+    fn prepare_answer(&self, request: &mut ModelRequest) -> Result<()> {
+        if self.turn.is_some() {
+            request.tools.clear();
+            return Ok(());
+        }
+        self.profile.legacy_answer(request)
+    }
+    fn can_trim_observations(&self) -> bool {
+        self.turn.is_none()
+    }
+    fn allows_tool_preamble(&self) -> bool {
+        self.turn.is_some()
+    }
     fn limits(&self) -> Limits {
         self.limits
     }
@@ -400,6 +422,7 @@ impl Provider for Remote {
     fn input_bytes(&self, request: &ModelRequest) -> Result<usize> {
         self.profile
             .input_size(request, self.image.as_ref().map(|i| i.data.as_ref()))
+            .map(|n| n.saturating_add(self.replay_bytes.load(Ordering::Acquire)))
     }
     fn fits_transport(&self, request: &ModelRequest) -> bool {
         // Check the complete envelope before the run spends a model call.
@@ -437,6 +460,7 @@ impl Provider for Remote {
         let revoked = self.revoked.clone();
         self.tx
             .try_send(Call {
+                replay_bytes: self.turn.map(|_| self.replay_bytes.clone()),
                 client: self.client.clone(),
                 session: self.session,
                 dispatched: dispatched.clone(),
@@ -491,6 +515,7 @@ impl Provider for Remote {
 }
 
 struct Call {
+    replay_bytes: Option<Arc<AtomicUsize>>,
     client: Client,
     session: protocol::SessionId,
     dispatched: Arc<AtomicBool>,
@@ -610,7 +635,7 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         ensure!(call.id == id && (1..=8192).contains(&text.len()), "invalid delta");
                         call.deliver(Ok(Chunk::Text(text)))?;
                     }
-                    Frame::Finished {id, tool, usage} => {
+                    Frame::Finished {id, tool, usage, replay_bytes} => {
                         let call = active.take().context("unsolicited completion")?;
                         ensure!(call.id == id, "wrong completion");
                         check(&db)?;
@@ -618,6 +643,11 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                         if !call.authorized(&db) {
                             call.deliver(Err(Problem::Revoked.into()))?;
                             continue;
+                        }
+                        match (&call.replay_bytes,replay_bytes) {
+                            (Some(total),Some(bytes)) if bytes<=256*1024 => total.store(bytes as usize, Ordering::Release),
+                            (None,None)=>(),
+                            _=>bail!("unnegotiated replay"),
                         }
                         if let Some(counts) = usage { call.deliver(Ok(Chunk::Usage(counts)))?; }
                         if let Some(action) = tool {

@@ -248,6 +248,7 @@ pub(in crate::shared) async fn connect(
     .map_err(|_| anyhow::anyhow!("provider enrollment refused or interrupted"))?;
     eprintln!("Provider connected.");
     Published {
+        continuations: Default::default(),
         dir,
         issuer: &issuer,
         policy: &policy,
@@ -328,12 +329,26 @@ impl Active {
     fn start(
         id: Uuid,
         request: Inference,
-        model: ChatCompletions,
+        mut model: ChatCompletions,
         published: &Published<'_>,
     ) -> Result<Self, ErrorCode> {
         if id.is_nil() || request.session.is_nil() {
             return Err(ErrorCode::InvalidRequest);
         }
+        if model.profile.features.contains(&Feature::Replay) != request.turn.is_some() {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        let cache = published.continuations.clone();
+        let key = ChannelKey::from(&request);
+        let replay = if let Some(turn) = request.turn {
+            let store = cache
+                .open(&key, turn, &request.context)
+                .map_err(|_| ErrorCode::InvalidRequest)?;
+            model.set_replay(store.store.clone());
+            Some(store)
+        } else {
+            None
+        };
         let input = validate_request(&model, &request.context)?;
         let quota = published.policy.profiles[&request.profile].quota;
         let dir = published.dir.to_owned();
@@ -394,10 +409,21 @@ impl Active {
                     .map_err(|_| ErrorCode::InferenceFailed)?;
                 result
             })();
+            let replay_bytes = replay.map(|lease| {
+                let bytes = lease.store.overhead_bytes() as u32;
+                if result.as_ref().is_ok_and(|r| {
+                    r.pending.is_some()
+                        || (!request.context.observations.is_empty() && r.rejected.is_some())
+                }) {
+                    lease.preserve();
+                }
+                bytes
+            });
             let frame = match result {
                 Ok(completion) => Frame::Finished {
                     id,
-                    tool: completion.pending,
+                    tool: completion.pending.or(completion.rejected),
+                    replay_bytes,
                     usage: completion.reported,
                 },
                 Err(code) => Frame::Failed { id, code },
@@ -409,6 +435,7 @@ impl Active {
 }
 
 struct Published<'a> {
+    continuations: Arc<crate::shared::replay::ReplayCache>,
     dir: &'a Path,
     issuer: &'a str,
     policy: &'a Policy,
@@ -478,6 +505,7 @@ impl Published<'_> {
             tokio::select! {
                 _ = tick.tick() => {
                     presence.check(active.is_some())?;
+                    self.continuations.expire();
                     if cache.as_ref().is_some_and(transfer::Snapshot::expired) {
                         cache = None;
                     }
@@ -720,6 +748,7 @@ mod tests {
             "context":{"instruction":"answer","user":"hi","reply_tokens":32,"tools":[],"observations":[]}
         }))?;
         let published = Published {
+            continuations: Default::default(),
             dir: dir.path(),
             issuer: "host",
             policy: &policy,

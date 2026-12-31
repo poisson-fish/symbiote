@@ -18,6 +18,7 @@ impl Worker {
         Ok((dir, name))
     }
 
+    #[cfg(feature = "remote-worker")]
     pub(crate) fn export_file(&self, path: &str) -> Result<(String, Vec<u8>)> {
         let (dir, name) = self.parent(path)?;
         let file = self.child(&dir, name)?;
@@ -100,8 +101,14 @@ impl Worker {
         })();
         let removed = unlinkat(&dir, stage.as_str(), AtFlags::empty());
         result?;
-        removed?;
-        dir.sync_all()?;
+        // Once linkat succeeds, the requested name exists. Never return a
+        // denial which could cause a caller to repeat an applied operation.
+        if removed.is_err() {
+            eprintln!("File published, but staging cleanup failed.");
+        }
+        if dir.sync_all().is_err() {
+            eprintln!("File published, but directory durability was not confirmed.");
+        }
         Ok(())
     }
 }

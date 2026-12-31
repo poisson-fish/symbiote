@@ -82,7 +82,37 @@ impl Worker {
         })
     }
 
+    fn create_review(&self, path: &str, content: &str) -> Result<(String, Review)> {
+        let vacant = self.vacant(path)?;
+        let revision = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(&vacant, content))?)
+        );
+        let detail = similar::TextDiff::configure()
+            .timeout(Duration::from_millis(100))
+            .diff_lines("", content)
+            .unified_diff()
+            .header("/dev/null", path)
+            .to_string();
+        ensure!(detail.len() <= 8192, "diff too large");
+        Ok((
+            vacant,
+            Review {
+                policy: "local-create-v1".into(),
+                revision,
+                detail: if content.is_empty() {
+                    format!("Create empty file {path}")
+                } else {
+                    detail
+                },
+            },
+        ))
+    }
+
     pub(super) fn review_patch(&self, action: &Tool) -> Result<Review> {
+        if let Tool::Create { path, content } = action {
+            return Ok(self.create_review(path, content)?.1);
+        }
         Ok(self.edit(action)?.review)
     }
 
@@ -93,6 +123,13 @@ impl Worker {
         deadline: Instant,
     ) -> Result<ToolResult> {
         let action = &permit.request().action;
+        if let Tool::Create { path, content } = action {
+            let (vacant, review) = self.create_review(path, content)?;
+            self.import_file(path, &vacant, content.as_bytes(), || {
+                permit.valid(&review, cancel) && Instant::now() < deadline
+            })?;
+            return Ok(ToolResult::Applied);
+        }
         let edit = self.edit(action)?;
         edit.original.try_lock()?;
         ensure!(permit.valid(&edit.review, cancel), "review expired");
@@ -126,5 +163,88 @@ impl Worker {
             let _ = unlinkat(&edit.parent, stage.as_str(), AtFlags::empty());
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn creation_requires_current_vacancy_content_and_permit() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        fs::create_dir(root.join("sub"))?;
+        let worker = Worker::open(root)?;
+        let request = |path: &str| ToolRequest {
+            workspace: WORKSPACE.into(),
+            action: Tool::Create {
+                path: path.into(),
+                content: "first\n".into(),
+            },
+        };
+        let req = request("sub/new");
+        let expires = Instant::now() + Duration::from_secs(20);
+        let Decision::Approval(review) = worker.decide(&req) else {
+            panic!("missing review")
+        };
+        assert!(review.detail.contains("+first"));
+        let commit = |request, review, cancel| {
+            worker.approved(
+                Permit {
+                    request,
+                    review,
+                    expires,
+                },
+                &AtomicBool::new(cancel),
+                expires,
+            )
+        };
+        assert_eq!(worker.execute(&req), ToolResult::Denied);
+        assert_eq!(
+            commit(req.clone(), review.clone(), true),
+            ToolResult::Denied
+        );
+        let mut different = req.clone();
+        different.action = Tool::Create {
+            path: "sub/new".into(),
+            content: "different".into(),
+        };
+        assert_eq!(commit(different, review.clone(), false), ToolResult::Denied);
+        let target = root.join("sub/new");
+        assert!(!target.exists());
+        fs::write(&target, "won the race")?;
+        assert_eq!(
+            commit(req.clone(), review.clone(), false),
+            ToolResult::Denied
+        );
+        assert_eq!(fs::read_to_string(&target)?, "won the race");
+        fs::rename(root.join("sub"), root.join("moved"))?;
+        fs::create_dir(root.join("sub"))?;
+        assert_eq!(commit(req.clone(), review, false), ToolResult::Denied);
+        assert!(!target.exists());
+        let Decision::Approval(review) = worker.decide(&req) else {
+            panic!("missing review")
+        };
+        assert_eq!(commit(req, review, false), ToolResult::Applied);
+        assert_eq!(fs::read_to_string(&target)?, "first\n");
+        std::os::unix::fs::symlink(root.join("sub"), root.join("redirect"))?;
+        std::os::unix::fs::symlink(root.join("missing"), root.join("link"))?;
+        for path in [
+            "sub/new",
+            "./file",
+            "../file",
+            "secret.txt",
+            ".env",
+            "link",
+            "redirect/file",
+        ] {
+            assert!(
+                matches!(worker.decide(&request(path)), Decision::Deny),
+                "{path}"
+            );
+        }
+        Ok(())
     }
 }

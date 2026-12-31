@@ -38,6 +38,8 @@ export interface ManagedProfile {
     endpoint: string
     destination: string
     read: boolean
+    grep?: boolean
+    create?: boolean
     patch?: boolean
     test?: boolean
     sandbox?: boolean
@@ -46,6 +48,7 @@ export interface ManagedProfile {
     command_approval?: "ask" | "task" | "unattended"
     share_fleet?: boolean
     daily_runs: number
+    run_limits?: { tokens?: number | null; steps: number }
     context_tokens: number
     reply_tokens: number
   }
@@ -70,6 +73,8 @@ export interface Discovery {
   chat_only?: Worker
   provider_settings?: {
     machine_wide?: boolean
+    run_limits?: boolean
+    file_tools?: boolean
     upgraded?: boolean
     publications?: Array<{ model: Model; version: string; workspaces: string[] }>
     presets: [string, string][]

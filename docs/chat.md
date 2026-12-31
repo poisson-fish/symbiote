@@ -50,6 +50,12 @@ The gateway root opens the most recent accessible, unarchived conversation unles
 
 The gateway returns up to 256 recent sessions. The browser keeps the latest 200 activity entries after merging adjacent text fragments. Chat history stays on the gateway. Nexus keeps a non-exportable browser key and the approved gateway fingerprint in site storage. It also remembers the selected gateway in the tab. No action is queued or automatically resubmitted after a disconnect. If sending was interrupted, verify the session before trying again.
 
+## Model budgets
+
+In the provider editor, **Context tokens** limits a single request including its reserved reply. **Run tokens** limits cumulative input and output for one user turn. Leave it blank to follow the context setting, as older profiles do. Repeated instructions, schemas and earlier results count again on each model call. **Calls per run** defaults to eight and includes the final answer. Changing a budget does not change the destination of an existing chat. Older agents omit these controls.
+
+For a fleet-shared profile the hosting machine counts one unit for each local user turn and one for each incoming fleet inference, including follow-ups, against one UTC daily allowance. An unshared profile keeps the per-actor daily turn allowance. Streamed usage, when supported, lets the gateway reconcile estimates against provider-reported counts.
+
 ## Workspace tools and model responses
 
 The agent offers a tool only when the connected worker, workspace policy, user grants and model profile permit it. A prompt-only profile or **No workspace** sends no tools.
@@ -57,13 +63,21 @@ The agent offers a tool only when the connected worker, workspace policy, user g
 | Worker tools | Availability |
 | --- | --- |
 | `list`, `read`, `search` | Enable file reads for the provider. List a directory, read up to 32 lines or find the first literal match in a file. |
+| `grep` | Opt in alongside file reads to search below a directory for a literal string. Results include relative paths and line numbers. A truncated result can be narrowed to a subdirectory. |
+| `create` | Opt in alongside patch access to propose a new file in an existing directory on macOS or Linux. Each creation needs review and refuses to overwrite an existing path. |
 | `patch` | Reviewed replacement of one exact match in an existing file on macOS or Linux. |
-| `test` | Reviewed Python unit tests on a Linux worker that passes the isolation checks. |
+| `test` | Reviewed Linux Python unit tests or [named Docker test runners](gateway.md#named-test-runners) configured on the worker. |
 | `shell`, `powershell`, `sandbox` | Select one [command mode](gateway.md#agent-commands). Host mode uses the worker account's Unix shell or Windows PowerShell. Sandbox mode uses a disposable Docker container. |
-| `range` | Read up to 300 more bytes when a command or test returns an output handle in this turn. |
+| `range` | Read up to 1,536 contiguous bytes of command or test output. Long previews show both ends and the omitted byte range. |
 
 Providers saved in the browser can stream a progress message before requesting one tool. Open **Agent activity** to see the message, call and result. Only a complete, validated structured request can run. A missing stream terminator stops the call. An unknown action outcome includes the call ID so you can check it before repeating the action.
 
-The model server controls reasoning. The provider editor sends no reasoning switch or effort level. Separate `reasoning` and `reasoning_content` fields are ignored. Leading `<think>` text sent as ordinary message content is part of the transcript.
+### When a turn stops
+
+The gateway allows one correction per turn for a complete, recognized file or range request with invalid arguments. The first call counts toward the budget and never reaches the worker. Malformed streams and unapproved changes stop without an automatic retry. If a sequence of up to three read calls repeats with identical results, the next call asks for a final answer without tools.
+
+Later turns mark unfinished replies and can carry short, permission-filtered action outcomes. These include whether a change was applied and whether a command exited successfully. If the gateway cannot confirm the outcome of an action, it restricts the session to reads. Check the call ID and verify the workspace or external destination before starting a new session for further changes.
+
+The model server controls reasoning. The provider editor sends no reasoning switch or effort level. The inference host can reuse tool IDs, a tool preamble, `reasoning_content` and Gemini thought signatures within one turn. Private continuation fields stay in memory on that host and are excluded from the transcript. Remote hosts release this state after a final response or after ten idle minutes. A separate `reasoning` field is ignored. Leading `<think>` text sent as ordinary message content is part of the transcript.
 
 See the [isolated browser rehearsal](windows-and-wsl.md#browser-checks) for Chromium and WebKit checks and [licenses](../web/licenses.txt) for the bundled assets.

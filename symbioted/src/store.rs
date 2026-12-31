@@ -268,6 +268,11 @@ impl Store {
                     "retrieved"
                 }
                 ToolResult::Applied => "applied",
+                ToolResult::Output { status, .. }
+                    if crate::agent::history::execution_uncertain(status) =>
+                {
+                    "unknown"
+                }
                 ToolResult::Output { status, .. } => status,
                 ToolResult::Denied => "denied",
                 _ => "read",
@@ -285,6 +290,38 @@ impl Store {
         let event = insert(&tx, self.id, run, kind)?;
         tx.commit()?;
         Ok(event)
+    }
+
+    // Join only actions from this session and run. Reconciliation may have
+    // completed after the immutable transcript stopped. Never read arguments
+    // or worker results to fill the gap.
+    pub(crate) fn recover_history(&self, history: &mut crate::agent::History) -> Result<()> {
+        // Only shared stores have worker receipts. Bind each receipt to
+        // the immutable workspace identity of the original session.
+        let sql = if self._lock.is_none() {
+            "SELECT CASE WHEN a.decision!='approved' THEN 'denied'
+                         WHEN a.outcome='retrieved' THEN a.outcome ELSE c.status END
+             FROM approvals a JOIN runs r ON r.id=a.run
+             JOIN scopes s ON s.session=r.session AND s.worker=a.target
+             LEFT JOIN calls c ON c.call=a.call AND c.run=a.run
+                              AND c.worker=s.worker AND c.root=s.root
+             WHERE a.call=?1 AND a.run=?2 AND r.session=?3 AND r.finished=1"
+        } else {
+            "SELECT CASE WHEN a.decision='approved' THEN a.outcome ELSE 'denied' END
+             FROM approvals a JOIN runs r ON r.id=a.run
+             WHERE a.call=?1 AND a.run=?2 AND r.session=?3 AND r.finished=1"
+        };
+        history.recover(|run, call| {
+            let receipt = self
+                .db
+                .query_row(
+                    sql,
+                    params![call.to_string(), run.to_string(), self.id.to_string()],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .optional()?;
+            Ok(receipt.flatten())
+        })
     }
 
     pub fn replay(&self, after: u64, mut emit: impl FnMut(Event) -> Result<()>) -> Result<()> {

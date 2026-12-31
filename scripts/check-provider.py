@@ -1,4 +1,5 @@
 """Black-box gateway and provider regressions. No model, key or external network needed."""
+from contextlib import closing
 import http.server
 import json
 import os
@@ -45,6 +46,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         request = self.rfile.read(int(self.headers["Content-Length"]))
         self.server.requests.append((request, self.headers.get("Authorization")))
+        self.server.native = (self.path, self.headers.get("x-api-key"), self.headers.get("anthropic-version"))
         answer = self.server.replies.get(timeout=4)
         if isinstance(answer, threading.Event):
             answer.set()
@@ -290,6 +292,53 @@ class TestProvider(Fixture):
         for file in self.state.iterdir():
             self.assertNotIn(KEY.encode(), file.read_bytes())
 
+    def test_native_messages_tool_and_terminal_boundary(self):
+        def frame(kind, **fields):
+            return f"event: {kind}\ndata: {json.dumps(dict(type=kind, **fields))}\n\n"
+
+        def response(action=False):
+            start = frame("message_start", message=dict(role="assistant", usage=dict(
+                input_tokens=12, cache_creation_input_tokens=4, cache_read_input_tokens=5)))
+            start += frame("content_block_start", index=0, content_block=dict(type="text", text=""))
+            start += frame("content_block_delta", index=0,
+                           delta=dict(type="text_delta", text="Look." if action else "Finished."))
+            start += frame("content_block_stop", index=0)
+            if action:
+                start += frame("content_block_start", index=1,
+                               content_block=dict(type="tool_use", id="toolu_123", name="list", input={}))
+                for piece in ('{"pa', 'th":"."}'):
+                    start += frame("content_block_delta", index=1,
+                                   delta=dict(type="input_json_delta", partial_json=piece))
+                start += frame("content_block_stop", index=1)
+            return start + frame("message_delta", usage=dict(output_tokens=7),
+                                 delta=dict(stop_reason="tool_use" if action else "end_turn"))
+
+        self.profile.update(endpoint=self.server.url.removesuffix("/chat/completions") + "/messages",
+                            limits=dict(steps=2))
+        stop = frame("message_stop")
+        self.server.replies.put(response(True) + stop)
+        self.server.replies.put(response() + stop)
+        self.open()
+        self.submit()
+        events = self.finish()
+        self.assertEqual(events[-1]["usage"]["reported_input_tokens"], 42)
+        self.assertEqual(events[-1]["usage"]["cached_input_tokens"], 10)
+        self.assertEqual(self.server.native, ("/v1/messages", KEY, "2023-06-01"))
+        self.assertIsNone(self.server.requests[0][1])
+        first, last = [json.loads(data) for data, _ in self.server.requests]
+        self.assertTrue(first["system"])
+        self.assertTrue(first["tool_choice"]["disable_parallel_tool_use"])
+        self.assertTrue(first["tools"][0]["input_schema"])
+        self.assertNotIn("tools", last)
+        action, result = last["messages"][-2:]
+        self.assertEqual(action["content"][0]["text"], "Look.")
+        self.assertEqual(action["content"][1], dict(type="tool_use", name="list",
+                                                    id="toolu_123", input=dict(path=".")))
+        self.assertEqual(result["content"][0]["tool_use_id"], "toolu_123")
+        self.server.replies.put(response(True))  # EOF after message_delta
+        self.submit()
+        self.assertFalse(any(e["type"] == "tool" for e in self.finish("failed")))
+
     def test_fragmented_call_and_scope(self):
         (self.work / "log").write_text("FAILED\n")
         self.server.replies.put(tool("search", '{"path":"log","query":"FAILED"}'))
@@ -304,6 +353,8 @@ class TestProvider(Fixture):
         self.assertEqual(events[-1]["usage"]["model_calls"], 2)
         request = json.loads(self.server.requests[1][0])
         self.assertEqual(request["messages"][-1]["role"], "tool")
+        self.assertEqual(request["messages"][-2]["tool_calls"][0]["id"], "id1")
+        self.assertEqual(request["messages"][-1]["tool_call_id"], "id1")
         self.assertNotIn(KEY, json.dumps(events))
         self.stop(self.proc)
         self.profile.update(features=[], outbound="prompt_only", endpoint=self.server.url.removesuffix("/chat/completions"))
@@ -319,19 +370,100 @@ class TestProvider(Fixture):
         self.submit()
         self.finish("failed")
 
+    def test_continuations_stay_in_the_originating_inference_turn(self):
+        self.profile["features"].append("replay")
+        self.open()
+        # Two dialects on the compatibility endpoint, both using fragmented
+        # arguments. Extra vendor fields must never be forwarded wholesale.
+        args = '{"path": "."}'
+        private = ["private-signature", "private-thought", "vendor-id", "other-id"]
+        self.server.replies.put(event({"content": "Looking."})
+            + event({"tool_calls": [{"index": 0, "id": "vendor-id", "type": "function",
+                "extra_content": {"google": {"thought_signature": "private-signature"},
+                                  "unexpected": "ignored"},
+                "function": {"name": "list", "arguments": args[:4]}}]})
+            + event({"tool_calls": [{"index": 0, "function": {"arguments": args[4:]}}]})
+            + event({}, "tool_calls") + DONE)
+        self.server.replies.put(event({"reasoning_content": "private-"})
+            + event({"reasoning_content": "thought"})
+            + tool("list", args).replace('"id1"', '"other-id"'))
+        self.server.replies.put(text("Finished."))
+        self.submit()
+        events = self.finish()
+        self.assertEqual([e["text"] for e in events if e["type"] == "delta"],
+                         ["Looking.", "Finished."])
+        messages = json.loads(self.server.requests[2][0])["messages"]
+        first, result, second, result2 = messages[-4:]
+        self.assertEqual(first["content"], "Looking.")
+        self.assertEqual(first["tool_calls"][0], {"id": "vendor-id", "type": "function",
+            "extra_content": {"google": {"thought_signature": "private-signature"}},
+            "function": {"name": "list", "arguments": args}})
+        self.assertEqual(result["tool_call_id"], "vendor-id")
+        self.assertEqual(second["reasoning_content"], "private-thought")
+        self.assertEqual(result2["tool_call_id"], "other-id")
+        self.server.replies.put(text("OK"))
+        self.submit("Another turn")
+        self.finish()
+        self.stop(self.proc)
+        for value in private:
+            self.assertNotIn(value, json.dumps(events))
+            self.assertNotIn(value.encode(), self.server.requests[-1][0])
+            for path in self.state.iterdir():
+                self.assertNotIn(value.encode(), path.read_bytes())
+
     def test_incomplete_malformed_and_mixed(self):
         self.open()
         call = tool("list", '{"path":"."}')
         for data in [call[:-len(DONE)], call.replace('"index": 0', '"index": 1'),
                      call.replace('"tool_calls"}', '"stop"}'), event({"content": "ok"})+call,
                      tool("list", '{"path":"x","path":"y"}'), tool("list", '{"path":'),
-                     tool("read", '{"path":"x","start":0,"count":1}'),
                      tool("list", '{"path":"x","approve":true}'),
                      'data: {bad json}\n\n'+DONE]:
             self.server.replies.put(data)
             self.submit()
             for item in self.finish("failed"):
                 self.assertIn(item["type"], ("delta", "notice", "finished"))
+
+    def test_single_argument_correction_after_complete_call(self):
+        (self.work / "real.txt").write_text("evidence")
+        self.profile.update(context_tokens=16384, features=["read", "replay"])
+        self.open()
+        invalid = tool("read", '{"path":"never-copy-this","start":0,"count":33}')
+        self.server.replies.put(invalid)
+        self.server.replies.put(tool("read", '{"path":"real.txt","start":1,"count":1}'))
+        self.server.replies.put(text("Done."))
+        self.submit()
+        events = self.finish()
+        self.assertEqual(events[-1]["usage"]["model_calls"], 3)
+        self.assertEqual([e["result"]["lines"][0]["text"] for e in events if "result" in e], ["evidence"])
+        self.assertNotIn("never-copy-this", json.dumps(events))
+        corrected = json.loads(self.server.requests[1][0])
+        self.assertIn("count between 1 and 32", corrected["messages"][0]["content"])
+        self.assertNotIn("never-copy-this", json.dumps(corrected))
+        self.assertNotIn("Invalid read arguments", self.server.requests[2][0].decode())
+        self.server.replies.put(invalid)
+        self.server.replies.put(invalid)
+        self.submit()
+        events = self.finish("paused")
+        self.assertEqual(events[-1]["usage"]["model_calls"], 2)
+        self.assertFalse(any("result" in e for e in events))
+        self.server.replies.put(invalid[:-len(DONE)])
+        self.submit()
+        self.assertEqual(self.finish("failed")[-1]["usage"]["model_calls"], 1)
+
+    def test_read_cycle_requests_one_final_answer(self):
+        self.profile.update(context_tokens=32768)
+        self.open()
+        for path in ["a", "b", "a", "b"]:
+            (self.work / path).mkdir(exist_ok=True)
+            self.server.replies.put(tool("list", json.dumps(dict(path=path))))
+        self.server.replies.put(text("Both empty."))
+        self.submit()
+        events = self.finish()
+        self.assertEqual(events[-1]["usage"]["model_calls"], 5)
+        self.assertTrue(any("Repeated reads" in e.get("message", "") for e in events))
+        self.assertNotIn("tools", json.loads(self.server.requests[-1][0]))
+        self.assertIn("tools", json.loads(self.server.requests[-2][0]))
 
     def test_cancel_and_timeout_while_waiting_for_headers(self):
         self.profile["limits"] = {"seconds": 1}
@@ -365,6 +497,28 @@ class TestProvider(Fixture):
         history = json.loads(self.server.requests[-1][0])["messages"][1]["content"]
         for part in ["#1", "SQLite", "review schema", "Never edit config", "most recent"]:
             self.assertIn(part, history)
+
+    def test_seven_read_windows_leave_room_for_answer(self):
+        lines = [f"let value_{i:03} = inputs[{i:03}];" for i in range(224)]
+        (self.work / "fixture.rs").write_text("\n".join(lines))
+        self.profile.update(context_tokens=16384, limits=dict(run_tokens=16384, steps=8))
+        for start in range(1, 225, 32):
+            self.server.replies.put(tool("read", json.dumps(dict(path="fixture.rs", start=start, count=32)))
+                                    .replace('"id1"', f'"read_{start}"'))
+        self.server.replies.put(text("Finished."))
+        self.open()
+        self.submit("Read the file in seven consecutive windows.")
+        events = self.finish()
+        self.assertEqual(events[-1]["usage"]["model_calls"], 8)
+        self.assertLess(events[-1]["usage"]["estimated_input_tokens"], 16384)
+        request = json.loads(self.server.requests[-1][0])
+        self.assertNotIn("tools", request)
+        results = [json.loads(m["content"]) for m in request["messages"] if m["role"] == "tool"]
+        self.assertEqual([r["start"] for r in results], list(range(1, 225, 32)))
+        self.assertEqual([line for r in results for line in r["lines"]], lines)
+        # The compact model view must not alter typed transcript events.
+        returned = [e["result"]["lines"] for e in events if e["type"] == "tool_finished"]
+        self.assertEqual([row["number"] for result in returned for row in result], list(range(1, 225)))
 
     def test_idle_discovery_and_request_size(self):
         self.open()
@@ -407,6 +561,79 @@ class TestProvider(Fixture):
             self.assertEqual(events[-2]["type"], "notice")
             self.assertLessEqual(sum(len(e.get("text", "")) for e in events), 64)
         self.assertEqual(len(self.server.requests), 3)
+
+    @unittest.skipUnless(os.name == "posix", "reviewed writes need Unix")
+    def test_repo_search_and_reviewed_creation(self):
+        self.profile.update(features=["read", "grep", "patch", "create"], context_tokens=16384)
+        self.open()
+        sub = self.work / "src"
+        sub.mkdir()
+        (sub / "app.rs").write_text("start\nneedle\n")
+        (self.work / ".env").write_text("private needle")
+        (self.work / "shortcut").symlink_to(sub)
+        self.server.replies.put(tool("grep", json.dumps(dict(path=".", query="needle"))))
+        self.server.replies.put(text("One match."))
+        self.submit()
+        result = self.finish()[1]["result"]
+        self.assertEqual(result["hits"], [dict(path="src/app.rs", number=2, text="needle")])
+        self.assertNotIn("private needle", self.server.requests[-1][0].decode())
+        path = sub / "new.rs"
+        for case in ["deny", "changed", "approve"]:
+            self.server.replies.put(tool("create", json.dumps(dict(path="src/new.rs", content="hello\n"))))
+            run = self.submit()
+            self.assertEqual(self.receive()["kind"]["type"], "action")
+            proposal = self.receive()
+            self.assertEqual(proposal["type"], "approval")
+            self.assertIn("hello", proposal["review"]["detail"])
+            self.assertFalse(path.exists())
+            if case == "changed":
+                path.write_text("owner\n")
+            if case == "approve":
+                self.server.replies.put(text("Created."))
+            self.send("decide", session=self.session, run=run, call=proposal["call"], approve=case != "deny")
+            self.finish("complete" if case == "approve" else "paused")
+            if case == "deny":
+                self.assertFalse(path.exists())
+            elif case == "changed":
+                self.assertEqual(path.read_text(), "owner\n")
+                path.unlink()
+            else:
+                self.assertEqual(path.read_text(), "hello\n")
+
+    @unittest.skipUnless(os.name == "posix", "reviewed writes need Unix")
+    def test_restart_after_publication_keeps_the_receipt_private(self):
+        self.profile.update(features=["read", "patch", "create"], context_tokens=16384)
+        self.open()
+        session = self.session
+        started = threading.Event()
+        self.server.replies.put(tool("create", json.dumps(dict(path="new.txt", content="local-only"))))
+        self.server.replies.put(started)
+        run = self.submit()
+        self.assertEqual(self.receive()["kind"]["type"], "action")
+        proposal = self.receive()
+        self.send("decide", session=session, run=run, call=proposal["call"], approve=True)
+        self.assertEqual(self.receive()["kind"]["result"]["result"], "applied")
+        self.assertTrue(started.wait(timeout=3))
+        # Kill this disposable gateway after the worker committed but before the
+        # model wrote a final answer. Reopen the same history from disk.
+        self.proc.kill()
+        self.proc.wait(timeout=5)
+        self.proc.stdin.close()
+        self.proc.stdout.close()
+        self.assertNotIn(KEY.encode(), self.proc.stderr.read())
+        self.proc.stderr.close()
+        self.open()
+        self.assertEqual(self.session, session)
+        self.server.replies.put(text("Verify the previous change."))
+        self.submit("Check progress")
+        self.finish()
+        self.assertEqual(len(self.server.requests), 3)
+        history = json.loads(self.server.requests[-1][0])["messages"][1]["content"]
+        self.assertIn("write applied, verify separately", history)
+        self.assertIn("[incomplete: interrupted]", history)
+        self.assertNotIn("local-only", history)
+        self.assertNotIn("new.txt", history)
+        self.assertEqual((self.work / "new.txt").read_text(), "local-only")
 
     def test_patch_races_and_audit(self):
         import sqlite3
@@ -464,7 +691,7 @@ class TestProvider(Fixture):
             self.send("decide", session=self.session, run=run, call=call, approve=True)
             self.assertEqual(self.receive()["type"], "error")
         self.stop(self.proc)
-        with sqlite3.connect(self.state / "sessions.sqlite3") as db:
+        with closing(sqlite3.connect(self.state / "sessions.sqlite3")) as db:
             audit = db.execute("SELECT * FROM approvals ORDER BY rowid").fetchall()
             self.assertNotIn("violet", repr(audit))
             self.assertNotIn("approve your own edits", repr(audit))
@@ -513,7 +740,7 @@ class TestProvider(Fixture):
             wait_for(b"REVIEWACTION", b"color.txt", b"-red", b"+green", b"Ctrl+Y")
             self.assertEqual(path.read_text(), "red\n")
             os.write(master, b"\x19")
-            wait_for(b"Complete", b"patchapplied")
+            wait_for(b"Complete", b"filechangeapplied")
             self.assertEqual(path.read_text(), "green\n")
             os.write(master, b"\x11")
             self.assertEqual(proc.wait(timeout=5), 0)
@@ -563,7 +790,7 @@ class Checks(unittest.TestCase):
                     self.assertFalse(struct.unpack_from("H", flags, 16)[0] & 1, name)
         with self.assertRaises(OSError):
             socket.create_connection(("192.0.2.1", 443), timeout=.2)
-        print("sandbox-ok"+"a"*390+"after-preview", flush=True)
+        print("sandbox-ok"+"a"*1100+"middle-marker"+"b"*2000+"after-preview", flush=True)
 
     def test_wait(self):
         subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "symbiote-child-441"], start_new_session=True)
@@ -602,11 +829,12 @@ class Checks(unittest.TestCase):
         self.assertEqual(result["status"], "exit status: 0", result)
         self.assertIn("sandbox-ok", result["text"])
         self.assertGreater(result["omitted_bytes"], 100)
+        self.assertIn("after-preview", result["text"])
         handle = result["handle"]
-        self.server.replies.put(tool("range", json.dumps(dict(handle=handle, offset=300, bytes=250))))
+        self.server.replies.put(tool("range", json.dumps(dict(handle=handle, offset=512, bytes=1536))))
         self.server.replies.put(text())
         events = self.finish()
-        self.assertIn("after-preview", events[1]["result"]["text"])
+        self.assertIn("middle-marker", events[1]["result"]["text"])
         self.assertEqual(json.loads(self.server.requests[0][0])["tools"][0]["function"]["name"], "test")
         self.assertEqual(len(json.loads(self.server.requests[0][0])["tools"]), 1)
         approve("output")

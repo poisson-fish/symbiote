@@ -156,13 +156,20 @@
 <div class="grid">
 <label>Context tokens<input name="context_tokens" type="number" min="2" max="1000000" value="8192" required></label>
 <label>Reply tokens<input name="reply_tokens" type="number" min="1" max="16384" value="1024" required></label>
+<label>Run tokens<input name="run_tokens" type="number" min="2" max="1000000" placeholder="Context or 16384, whichever is larger"></label>
+<label>Calls per run<input name="steps" type="number" min="1" max="32" value="8" required></label>
 <label>Runs per day<input name="daily_runs" type="number" min="1" value="100" required></label>
 </div>
 <label class="check"><input type="checkbox" name="usage">Request streamed token usage when supported</label>
 <label class="check"><input type="checkbox" name="read">Allow the model to read workspace files and receive results. Leave all tools off for conversation only.</label>
+<label class="check"><input type="checkbox" name="grep">Allow recursive search with file reads</label>
+<label class="check"><input type="checkbox" name="patch">Allow reviewed file edits</label>
+<label class="check"><input type="checkbox" name="create">Allow reviewed file creation with edits</label>
+<label class="check"><input type="checkbox" name="test">Allow reviewed isolated tests</label>
+<label class="check"><input type="checkbox" name="replay">Allow progress text before a tool call on Chat Completions</label>
 <label class="check"><input type="checkbox" name="sandbox">Allow sandbox commands and results</label>
 <label class="check"><input type="checkbox" name="host">Allow full host commands and results</label>
-<p>Commands also require matching account and workspace permissions. Results are sent to this model.</p>
+<p>Tools also require matching account and workspace permissions. Results are sent to this model.</p>
 <button class="primary">Add provider</button>
 </form>
 </details>

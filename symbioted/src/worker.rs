@@ -2,12 +2,15 @@
 //! path by name from the process working directory.
 #[cfg(feature = "remote-worker")]
 mod command;
+#[cfg(feature = "remote-worker")]
+pub(crate) use command::CommandInput;
+mod grep;
 mod inspect;
 #[cfg(unix)]
 mod patch;
 #[cfg(target_os = "linux")]
 mod sandbox;
-#[cfg(all(unix, feature = "remote-worker"))]
+#[cfg(unix)]
 mod transfer;
 
 #[cfg(unix)]
@@ -256,6 +259,9 @@ impl Worker {
         let file = &resolved;
         #[cfg(windows)]
         let file = resolved.last().unwrap();
+        if let Tool::Grep { path, query } = &request.action {
+            return self.grep(file, path, query);
+        }
         if let Tool::List { .. } = request.action {
             return self.list(file);
         }
@@ -325,17 +331,45 @@ fn preview(number: u32, line: &str, truncated: &mut bool) -> SourceLine {
     }
 }
 
+// Ranges stay contiguous. The initial preview includes the end of long logs
+// where test failures usually appear. Omitted offsets are original UTF-8 bytes.
+// Bound the encoded JSON too, including control characters escaped as \uXXXX.
 fn output_page(data: &str, start: usize, limit: usize, status: &str, id: &str) -> ToolResult {
-    let end = data.floor_char_boundary((start + limit).min(data.len()));
-    ToolResult::Output {
-        status: status.to_owned(),
-        text: data[start..end].into(),
-        omitted_bytes: data.len() - end,
-        handle: (end < data.len()).then(|| id.to_owned()),
+    let mut budget = limit.min(crate::protocol::OUTPUT_BYTES as usize);
+    loop {
+        let end = data.floor_char_boundary(start.saturating_add(budget).min(data.len()));
+        let (text, omitted_bytes) = if status != "range" && end < data.len() {
+            let head = data.floor_char_boundary(budget / 3);
+            let tail = data.ceil_char_boundary(data.len() - (budget - head));
+            let text = format!(
+                "{}\n[bytes {head}..{tail} omitted]\n{}",
+                &data[..head],
+                &data[tail..]
+            );
+            (text, tail - head)
+        } else {
+            (data[start..end].to_string(), data.len() - end)
+        };
+        let result = ToolResult::Output {
+            status: status.to_owned(),
+            text,
+            omitted_bytes,
+            handle: (omitted_bytes > 0).then(|| id.to_owned()),
+        };
+        if serde_json::to_vec(&result).is_ok_and(|v| v.len() <= MAX_PREVIEW) {
+            return result;
+        }
+        if budget <= 4 {
+            return ToolResult::Denied;
+        }
+        budget = budget * 3 / 4;
     }
 }
 
 impl Tools for Worker {
+    fn file_tool(&self, name: &str) -> bool {
+        name == "grep" || (name == "create" && cfg!(unix))
+    }
     fn supports(&self, effect: Effect) -> bool {
         match effect {
             Effect::Disclose => false,
@@ -419,6 +453,46 @@ impl Tools for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn initial_output_includes_the_failure_and_ranges_are_contiguous() -> Result<()> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let data = format!("start{}assertion failed", "界".repeat(1500));
+        let preview = output_page(&data, 0, 1536, "exit 1", &id);
+        let ToolResult::Output {
+            text,
+            handle,
+            omitted_bytes,
+            ..
+        } = preview
+        else {
+            panic!()
+        };
+        assert!(text.starts_with("start") && text.ends_with("assertion failed"));
+        assert_eq!(handle.as_ref(), Some(&id));
+        assert!(omitted_bytes >= data.len() - 1536);
+        let escaped = "\u{1}世界\n".repeat(600);
+        for output in [data, escaped] {
+            let mut start = 0;
+            while start < output.len() {
+                let page = output_page(&output, start, 1536, "range", &id);
+                assert!(serde_json::to_vec(&page)?.len() <= MAX_PREVIEW);
+                let ToolResult::Output {
+                    text,
+                    omitted_bytes,
+                    ..
+                } = page
+                else {
+                    panic!()
+                };
+                assert!(!text.is_empty());
+                assert!(output[start..].starts_with(&text));
+                start += text.len();
+                assert_eq!(omitted_bytes, output.len() - start);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn expired_and_foreign_handles_are_denied() -> Result<()> {
         let tmp = tempfile::tempdir()?;

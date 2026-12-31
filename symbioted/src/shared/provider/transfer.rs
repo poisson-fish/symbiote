@@ -10,6 +10,8 @@ const CHUNK: usize = 32 * 1024;
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ChannelKey {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<Uuid>,
     pub session: Uuid,
     pub access: Access,
     pub profile: String,
@@ -19,6 +21,7 @@ pub(super) struct ChannelKey {
 impl From<&Inference> for ChannelKey {
     fn from(r: &Inference) -> Self {
         Self {
+            turn: r.turn,
             session: r.session,
             access: r.access.clone(),
             profile: r.profile.clone(),
@@ -323,6 +326,7 @@ impl Download {
         }
         Ok((
             Inference {
+                turn: target.turn,
                 session: target.session,
                 access: target.access,
                 profile: target.profile,

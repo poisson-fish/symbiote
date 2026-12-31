@@ -456,28 +456,33 @@ fn enroll(
             seen.insert(item.name.as_str())
                 && item.root.len() == 64
                 && item.policy.len() == 64
-                && item.tools.len() <= 12
+                && item.tools.len() <= 22
                 && item
                     .tools
                     .iter()
                     .filter(|s| command_kind(s).is_some())
                     .count()
                     <= 1
-                && item.tools.iter().all(|s| matches!(
-                    s.as_str(),
-                    "read"
-                        | "list"
-                        | "search"
-                        | "powershell"
-                        | "shell"
-                        | "sandbox"
-                        | "patch"
-                        | "test"
-                        | "range"
-                        | "transfer"
-                        | "desktop"
-                        | "terminal"
-                )),
+                && item.tools.iter().all(|s| s
+                    .strip_prefix("runner:")
+                    .is_some_and(|id| name(id).is_ok())
+                    || matches!(
+                        s.as_str(),
+                        "read"
+                            | "list"
+                            | "search"
+                            | "grep"
+                            | "create"
+                            | "powershell"
+                            | "shell"
+                            | "sandbox"
+                            | "patch"
+                            | "test"
+                            | "range"
+                            | "transfer"
+                            | "desktop"
+                            | "terminal"
+                    )),
             "invalid inventory"
         );
         let prior: Option<(String, String)> = tx
@@ -520,6 +525,15 @@ fn enroll(
     tx.commit()?;
     Ok(binding)
 }
+// A denied lookup says nothing about whether the earlier execution ran.
+// The journal records an actual denial as a Result containing Denied.
+pub(super) fn receipt(answer: Answer) -> Answer {
+    match answer {
+        Answer::Result { .. } | Answer::Absent => answer,
+        _ => Answer::Unknown,
+    }
+}
+
 pub(super) fn record(db: &Connection, call: Uuid, answer: &Answer) -> Result<()> {
     let status = match answer {
         Answer::Result {
@@ -527,12 +541,10 @@ pub(super) fn record(db: &Connection, call: Uuid, answer: &Answer) -> Result<()>
         } => "applied",
         Answer::Result {
             result: ToolResult::Output { status, .. },
-        } => match status.as_str() {
-            "cancelled" => "cancelled",
-            "timeout" => "timeout",
-            "output limit" => "output limit",
-            _ => "executed",
-        },
+        } if status == "range" => "read",
+        Answer::Result {
+            result: ToolResult::Output { status, .. },
+        } => crate::agent::history::execution_status(status).unwrap_or("unknown"),
         Answer::Result {
             result: ToolResult::Denied,
         }
@@ -542,14 +554,24 @@ pub(super) fn record(db: &Connection, call: Uuid, answer: &Answer) -> Result<()>
         _ => "unknown",
     };
     let tx = db.unchecked_transaction()?;
-    tx.execute(
-        "UPDATE calls SET status=? WHERE call=?",
+    // A late reconnect or failed lookup must not overwrite a settled receipt.
+    // An absent marker can precede dequeue of a newly sent job on reconnect.
+    if tx.execute(
+        "UPDATE calls SET status=? WHERE call=? AND status IN ('sent','unknown','not accepted')",
         params![status, call.to_string()],
-    )?;
-    tx.execute(
-        "UPDATE approvals SET outcome=?,finished_ms=? WHERE call=? AND decision='approved'",
-        params![status, now() as i64, call.to_string()],
-    )?;
+    )? == 1
+    {
+        // Keep the approval audit vocabulary stable. The calls ledger
+        // distinguishes command success, failure and unknown completion.
+        let audit = match status {
+            "exit 0" | "nonzero exit" | "terminated" => "executed",
+            other => other,
+        };
+        tx.execute(
+            "UPDATE approvals SET outcome=?,finished_ms=? WHERE call=? AND decision='approved'",
+            params![audit, now() as i64, call.to_string()],
+        )?;
+    }
     tx.commit()?;
     Ok(())
 }
@@ -575,7 +597,7 @@ fn reconcile(dir: &Path, worker: &str, peer: Peer) -> Result<()> {
         for (row, raw) in calls {
             let call = raw.parse()?;
             let answer = peer.call(Job::Lookup { call }, Instant::now() + LEASE, || true)?;
-            record(&db, call, &answer)?;
+            record(&db, call, &receipt(answer))?;
             cursor = row;
         }
     }
@@ -585,6 +607,83 @@ fn reconcile(dir: &Path, worker: &str, peer: Peer) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_confirmed_matching_worker_receipts_resolve_prior_execution() -> Result<()> {
+        use crate::protocol::{CallId, Effect, Event, EventKind, RequestId, RunId, SessionId};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("history.sqlite3");
+        let db = Connection::open(&path)?;
+        db.execute_batch(include_str!("../schema.sql"))?;
+        db.execute_batch(include_str!("shared.sql"))?;
+        let session = SessionId::random();
+        let run = RunId::random();
+        let call = CallId::random();
+        db.execute(
+            "INSERT INTO sessions VALUES(?,'workspace')",
+            [session.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO runs VALUES(?,?,'request',1)",
+            params![run.to_string(), session.to_string()],
+        )?;
+        db.execute("INSERT INTO scopes(session,owner,segment,worker,root,profile,destination) VALUES(?,'ari','lab','desk','root','chat','pin')",[session.to_string()])?;
+        db.execute("INSERT INTO approvals(call,run,actor,target,tool,args_sha256,revision,policy,proposed_ms,expires_ms,decision) VALUES(?,?,'ari','desk','shell','','','',0,0,'approved')",params![call.to_string(),run.to_string()])?;
+        db.execute(
+            "INSERT INTO turns VALUES(?,'ari','local','chat',0)",
+            [run.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO calls VALUES(?,?,'desk','other-root','sent',0)",
+            params![call.to_string(), run.to_string()],
+        )?;
+        let mut history = crate::agent::History::default();
+        history.observe(&Event {
+            session,
+            run,
+            sequence: 1,
+            kind: EventKind::User {
+                request: RequestId::random(),
+                text: "check".into(),
+            },
+        });
+        history.observe(&Event {
+            session,
+            run,
+            sequence: 2,
+            kind: EventKind::Action {
+                call,
+                effect: Effect::Execute,
+            },
+        });
+        let result = |status: &str| Answer::Result {
+            result: ToolResult::Output {
+                status: status.into(),
+                text: "workspace contents".into(),
+                omitted_bytes: 0,
+                handle: None,
+            },
+        };
+        assert!(matches!(receipt(Answer::Denied), Answer::Unknown));
+        record(&db, call.into(), &Answer::Absent)?;
+        record(&db, call.into(), &result("unknown"))?;
+        let status = || {
+            db.query_row("SELECT status FROM calls", [], |row| {
+                row.get::<_, String>(0)
+            })
+        };
+        assert_eq!(status()?, "unknown");
+        record(&db, call.into(), &result("exit 1"))?;
+        record(&db, call.into(), &Answer::Unknown)?;
+        assert_eq!(status()?, "nonzero exit");
+        let store = crate::store::Store::shared(Connection::open(path)?, session);
+        store.recover_history(&mut history)?;
+        assert!(history.unresolved());
+        db.execute("UPDATE calls SET root='root'", [])?;
+        store.recover_history(&mut history)?;
+        assert!(!history.unresolved());
+        Ok(())
+    }
+
     #[test]
     fn enrollment_requires_both_pins_and_an_unused_live_invitation() -> Result<()> {
         let dir = tempfile::tempdir()?;

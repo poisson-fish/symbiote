@@ -75,7 +75,9 @@ pub enum Outbound {
 #[serde(rename_all = "snake_case")]
 pub enum Feature {
     Read,
+    Grep,
     Patch,
+    Create,
     Test,
     Host,
     Sandbox,
@@ -85,4 +87,8 @@ pub enum Feature {
     Browser,
     Images,
     Compact,
+    // Native Messages request/stream formatting. Derived from /messages.
+    Anthropic,
+    // Host-local continuation state across paired inference calls.
+    Replay,
 }

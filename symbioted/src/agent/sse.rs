@@ -1,6 +1,6 @@
 //! Only emit a tool after one complete choice, a matching finish reason
 //! and the SSE terminator. Never concatenate two separate calls.
-use super::Chunk;
+use super::{Chunk, replay::Continuation};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::collections::VecDeque;
@@ -20,6 +20,7 @@ struct Choice {
 #[derive(Deserialize)]
 struct Delta {
     content: Option<String>,
+    reasoning_content: Option<String>,
     role: Option<String>,
     tool_calls: Option<Vec<Fragment>>,
     function_call: Option<serde_json::Value>,
@@ -31,6 +32,17 @@ struct Fragment {
     id: Option<String>,
     r#type: Option<String>,
     function: Function,
+    extra_content: Option<ExtraContent>,
+}
+// Only replay explicitly supported vendor keys. Never forward arbitrary
+// metadata or the surrounding response object.
+#[derive(Deserialize)]
+struct ExtraContent {
+    google: Option<Google>,
+}
+#[derive(Deserialize)]
+struct Google {
+    thought_signature: Option<String>,
 }
 #[derive(Deserialize)]
 struct Function {
@@ -54,6 +66,8 @@ pub struct Decoder {
     data: String,
     finish: Option<String>,
     id: Option<String>,
+    reasoning: Option<String>,
+    signature: Option<String>,
     name: String,
     arguments: String,
     text: bool,
@@ -68,6 +82,25 @@ impl Decoder {
             key,
             ..Self::default()
         }
+    }
+
+    pub(super) fn continuation(&mut self) -> Result<Continuation> {
+        let id = self.id.take().context("missing call id")?;
+        if let Some(key) = &self.key {
+            for part in [Some(&id), self.reasoning.as_ref(), self.signature.as_ref()]
+                .into_iter()
+                .flatten()
+            {
+                ensure!(!part.contains(key), "invalid echo");
+            }
+        }
+        Ok(Continuation {
+            id,
+            arguments: Some(std::mem::take(&mut self.arguments)),
+            reasoning: self.reasoning.take(),
+            signature: self.signature.take(),
+            ..Continuation::default()
+        })
     }
 
     // Responses streams have a typed terminal event. An interrupted stream
@@ -147,7 +180,8 @@ impl Decoder {
                         let raw =
                             format!("{{\"tool\":{},{}", serde_json::to_string(&self.name)?, args);
                         if let Some(key) = &self.key {
-                            let action: crate::protocol::Tool = serde_json::from_str(&raw)?;
+                            let action: crate::protocol::Tool = serde_json::from_str(&raw)
+                                .map_err(|_| anyhow::anyhow!("invalid model tool call"))?;
                             // Compare the serialized forms so quotes and backslashes
                             // in a credential cannot disguise a tool argument echo.
                             let quoted = serde_json::to_string(key)?;
@@ -187,6 +221,14 @@ impl Decoder {
                             && delta.refusal.is_none(),
                         "unsupported choice"
                     );
+                    if let Some(part) = delta.reasoning_content {
+                        let value = self.reasoning.get_or_insert_with(String::new);
+                        ensure!(
+                            value.len() + part.len() <= 128 * 1024,
+                            "oversize continuation"
+                        );
+                        value.push_str(&part);
+                    }
                     if let Some(content) = delta.content.filter(|s| !s.is_empty()) {
                         ensure!(!self.tool_started, "text after tool fragment");
                         self.text = true;
@@ -202,6 +244,17 @@ impl Decoder {
                             "invalid call"
                         );
                         self.tool_started = true;
+                        if let Some(value) = call
+                            .extra_content
+                            .and_then(|x| x.google)
+                            .and_then(|x| x.thought_signature)
+                        {
+                            ensure!(
+                                self.signature.is_none() && (1..=65536).contains(&value.len()),
+                                "invalid signature"
+                            );
+                            self.signature = Some(value);
+                        }
                         if let Some(id) = call.id.filter(|v| !v.is_empty()) {
                             ensure!(self.id.is_none() && id.len() <= 256, "duplicate call");
                             self.id = Some(id);
@@ -290,6 +343,39 @@ mod responses_tests {
             matches!(d.ready.pop_front(), Some(Chunk::ToolJson(t)) if t==r#"{"tool":"list","path":"."}"#)
         );
         assert!(matches!(d.ready.pop_front(), Some(Chunk::Stop)));
+        Ok(())
+    }
+
+    #[test]
+    fn continuation_metadata_never_echoes_credentials_or_unknown_fields() -> Result<()> {
+        for (id, reasoning, signature) in [
+            ("secret", "private", "signature"),
+            ("id", "secret", "signature"),
+            ("id", "private", "secret"),
+        ] {
+            let mut d = Decoder::new(Some("secret".into()));
+            delta(&mut d, json!({"reasoning_content":&reasoning[..3]}), None)?;
+            let call = json!({"index":0,"id":id,"type":"function",
+                "function":{"name":"list","arguments":r#"{"path":"."}"#},
+                "extra_content":{"google":{"thought_signature":signature}}});
+            delta(
+                &mut d,
+                json!({"reasoning_content":&reasoning[3..],"tool_calls":[call]}),
+                Some("tool_calls"),
+            )?;
+            d.line("data: [DONE]")?;
+            d.line("")?;
+            assert!(d.continuation().is_err());
+            assert!(d.ready.iter().all(
+                |t| matches!(t, Chunk::ToolJson(raw) if raw==r#"{"tool":"list","path":"."}"#)
+                    || matches!(t, Chunk::Stop)
+            ));
+        }
+        let mut d = Decoder::default();
+        let fragment = json!({"index":0,"function":{},"extra_content":{"google":{"thought_signature":"signed"}}});
+        delta(&mut d, json!({"tool_calls":[fragment]}), None)?;
+        assert!(delta(&mut d, json!({"tool_calls":[fragment]}), Some("tool_calls")).is_err());
+        assert!(d.ready.is_empty());
         Ok(())
     }
 

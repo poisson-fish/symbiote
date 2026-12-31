@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tokio::{
@@ -32,6 +32,7 @@ use tokio_util::codec::{FramedRead, LinesCodec};
 const HANDSHAKE: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_INFER: usize = 8;
+const MAX_FLEET_LINE: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Peer {
@@ -66,6 +67,8 @@ impl Peer {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Advertised {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    replay: bool,
     id: String,
     profile: PublicProfile,
     limits: Limits,
@@ -81,8 +84,12 @@ enum FleetRequest {
     Describe {
         #[serde(default)]
         include_approval: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        include_replay: bool,
     },
     Infer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn: Option<Uuid>,
         profile: String,
         revision: String,
         context: ModelRequest,
@@ -96,6 +103,7 @@ enum FleetFrame {
     Text { text: String },
     ToolJson { json: String },
     Usage { usage: Counts },
+    Replay { bytes: u32 },
     Length,
     Stop,
     Failed { message: String },
@@ -103,6 +111,7 @@ enum FleetFrame {
 
 #[derive(Clone)]
 struct CachedModel {
+    replay: bool,
     peer_id: Uuid,
     peer_cert: CertificateDer<'static>,
     profile_id: String,
@@ -115,6 +124,7 @@ struct CachedModel {
 
 #[derive(Clone)]
 pub(super) struct Fleet {
+    continuations: Arc<super::replay::ReplayCache>,
     dir: PathBuf,
     own_pin: String,
     handle: tokio::runtime::Handle,
@@ -130,6 +140,7 @@ impl Fleet {
         Self {
             dir,
             own_pin,
+            continuations: Default::default(),
             handle: tokio::runtime::Handle::current(),
             peers: Default::default(),
             models: Default::default(),
@@ -171,6 +182,8 @@ impl Fleet {
             .cloned()
             .context("fleet provider unavailable or changed")?;
         Ok(FleetProvider {
+            turn: entry.replay.then(Uuid::new_v4),
+            replay_bytes: Default::default(),
             dir: self.dir.clone(),
             handle: self.handle.clone(),
             peer_id: entry.peer_id,
@@ -189,6 +202,7 @@ impl Fleet {
     }
 
     pub(super) async fn sync_once(&self) -> Result<bool> {
+        self.continuations.expire();
         let link = relay::Link::managed(&self.dir, true)?;
         let peers = timeout(CALL_TIMEOUT, link.fleet()).await??;
         *self.peers.lock().unwrap() = peers.clone();
@@ -235,6 +249,7 @@ impl Fleet {
                 };
                 model.provider = display.clone();
                 next.push(CachedModel {
+                    replay: item.replay,
                     peer_id: peer.id,
                     peer_cert: cert.clone(),
                     profile_id: item.id,
@@ -253,27 +268,16 @@ impl Fleet {
             .retain(|id, _| active_peers.contains(id));
         next.sort_by(|a, b| a.model.selector.cmp(&b.model.selector));
         let mut guard = self.models.lock().unwrap();
-        let old_sig: Vec<(&str, &str, ApprovalMode)> = guard
-            .iter()
-            .map(|m| {
-                (
-                    m.model.selector.as_str(),
-                    m.model.revision.as_str(),
-                    m.command_approval,
-                )
-            })
-            .collect();
-        let new_sig: Vec<(&str, &str, ApprovalMode)> = next
-            .iter()
-            .map(|m| {
-                (
-                    m.model.selector.as_str(),
-                    m.model.revision.as_str(),
-                    m.command_approval,
-                )
-            })
-            .collect();
-        let changed = old_sig != new_sig;
+        // Limits are deliberately outside the destination pin. Refresh the
+        // cached admission policy even when a profile keeps the same model.
+        let changed = guard.len() != next.len()
+            || guard.iter().zip(&next).any(|(old, new)| {
+                old.model.selector != new.model.selector
+                    || old.model.revision != new.model.revision
+                    || old.command_approval != new.command_approval
+                    || old.replay != new.replay
+                    || old.limits != new.limits
+            });
         if changed {
             *guard = next;
         }
@@ -305,7 +309,9 @@ fn validate_advertised(item: &Advertised) -> Result<()> {
                 Destination::Local | Destination::Hosted | Destination::Tailnet
             )
             && (p.outbound == Outbound::Workspace
-                || p.features.iter().all(|f| *f == Feature::Usage)),
+                || p.features
+                    .iter()
+                    .all(|f| matches!(f, Feature::Usage | Feature::Anthropic))),
         "invalid fleet profile"
     );
     Ok(())
@@ -316,16 +322,31 @@ async fn fetch_catalog(
     peer_id: Uuid,
     cert: CertificateDer<'static>,
 ) -> Result<Vec<Advertised>> {
+    // Strict older peers close on an unknown field. Only retry catalog
+    // discovery, never an inference which may already have incurred a charge.
+    match describe(link, peer_id, cert.clone(), true).await {
+        Ok(profiles) => Ok(profiles),
+        Err(_) => describe(link, peer_id, cert, false).await,
+    }
+}
+
+async fn describe(
+    link: &relay::Link,
+    peer_id: Uuid,
+    cert: CertificateDer<'static>,
+    include_replay: bool,
+) -> Result<Vec<Advertised>> {
     timeout(CALL_TIMEOUT, async {
         let stream = link.dial_peer(peer_id, cert).await?;
         let (input, mut out) = tokio::io::split(stream);
         let mut req = serde_json::to_vec(&FleetRequest::Describe {
             include_approval: true,
+            include_replay,
         })?;
         req.push(b'\n');
         out.write_all(&req).await?;
         out.flush().await?;
-        let mut lines = FramedRead::new(input, LinesCodec::new_with_max_length(256 * 1024));
+        let mut lines = FramedRead::new(input, LinesCodec::new_with_max_length(MAX_FLEET_LINE));
         let line = lines.next().await.context("closed")??;
         let FleetFrame::Catalog { profiles } = serde_json::from_str(&line)? else {
             bail!("unexpected fleet response");
@@ -396,18 +417,34 @@ pub(super) async fn serve(app: Arc<App>, io: DuplexStream, claimed_pin: String) 
     );
     ensure!(leaf_pin == claimed_pin, "peer pin mismatch");
     let (input, mut out) = tokio::io::split(tls);
-    let mut lines = FramedRead::new(input, LinesCodec::new_with_max_length(256 * 1024));
+    let mut lines = FramedRead::new(input, LinesCodec::new_with_max_length(MAX_FLEET_LINE));
     let raw = timeout(HANDSHAKE, lines.next())
         .await?
         .context("closed")??;
     let request: FleetRequest = serde_json::from_str(&raw)?;
     match request {
-        FleetRequest::Describe { include_approval } => {
+        FleetRequest::Describe {
+            include_approval,
+            include_replay,
+        } => {
             let db = state::open(&app.dir)?;
             let shared = browser_profiles::shared_for_fleet(&app.dir, &db)?;
             let profiles = shared
                 .into_iter()
+                .filter(|s| {
+                    include_replay
+                        || !s.profile.features.iter().any(|feature| {
+                            matches!(
+                                feature,
+                                Feature::Grep
+                                    | Feature::Create
+                                    | Feature::Anthropic
+                                    | Feature::Replay
+                            )
+                        })
+                })
                 .map(|s| Advertised {
+                    replay: include_replay,
                     id: s.id,
                     profile: s.profile,
                     limits: s.limits,
@@ -424,6 +461,7 @@ pub(super) async fn serve(app: Arc<App>, io: DuplexStream, claimed_pin: String) 
             let _ = timeout(Duration::from_secs(2), lines.next()).await;
         }
         FleetRequest::Infer {
+            turn,
             profile,
             revision,
             context,
@@ -440,7 +478,7 @@ pub(super) async fn serve(app: Arc<App>, io: DuplexStream, claimed_pin: String) 
                 let _ = timeout(Duration::from_secs(2), lines.next()).await;
                 return Ok(());
             };
-            let (model, daily_runs, actual_revision) = {
+            let (mut model, daily_runs, actual_revision) = {
                 let db = state::open(&app.dir)?;
                 browser_profiles::resolve_fleet(&app.dir, &db, &profile)?
             };
@@ -456,6 +494,19 @@ pub(super) async fn serve(app: Arc<App>, io: DuplexStream, claimed_pin: String) 
                 let _ = timeout(Duration::from_secs(2), lines.next()).await;
                 return Ok(());
             }
+            let scope = (&leaf_pin, &profile, &revision);
+            let cache = &app.fleet.continuations;
+            ensure!(
+                turn.is_some() || !model.profile.features.contains(&Feature::Anthropic),
+                "native profile requires replay"
+            );
+            let mut replay = if let Some(turn) = turn {
+                let store = cache.open(scope, turn, &context)?;
+                model.set_replay(store.store.clone());
+                Some(store)
+            } else {
+                None
+            };
             if let Err(err) = validate_infer_request(&model, &context) {
                 write_frame(
                     &mut out,
@@ -486,6 +537,7 @@ pub(super) async fn serve(app: Arc<App>, io: DuplexStream, claimed_pin: String) 
             let (tx, mut rx) = tokio::sync::mpsc::channel::<FleetFrame>(32);
             let cancel = Arc::new(AtomicBool::new(false));
             let cancel_worker = cancel.clone();
+            let continuing = !context.observations.is_empty();
             let worker = tokio::task::spawn_blocking(move || {
                 let deadline =
                     std::time::Instant::now() + Duration::from_secs(model.limits().seconds);
@@ -522,12 +574,40 @@ pub(super) async fn serve(app: Arc<App>, io: DuplexStream, claimed_pin: String) 
                     }
                 }
             });
+            let mut tool = false;
+            let mut accepted = false;
             while let Some(frame) = rx.recv().await {
+                if let FleetFrame::ToolJson { json } = &frame {
+                    tool = true;
+                    accepted = serde_json::from_str::<crate::protocol::Tool>(json)
+                        .is_ok_and(|action| action.validate().is_ok());
+                }
+                let stop = matches!(frame, FleetFrame::Stop);
+                if stop
+                    && tool
+                    && let Some(lease) = replay.take()
+                {
+                    let bytes = lease.store.overhead_bytes() as u32;
+                    if accepted || continuing {
+                        lease.preserve();
+                    } else {
+                        drop(lease);
+                    }
+                    if write_frame(&mut out, &FleetFrame::Replay { bytes })
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
                 let done = matches!(
                     frame,
                     FleetFrame::Stop | FleetFrame::Length | FleetFrame::Failed { .. }
                 );
-                if write_frame(&mut out, &frame).await.is_err() || done {
+                if write_frame(&mut out, &frame).await.is_err() {
+                    break;
+                }
+                if done {
                     break;
                 }
             }
@@ -549,6 +629,8 @@ async fn write_frame<W: AsyncWrite + Unpin>(out: &mut W, frame: &FleetFrame) -> 
 }
 
 pub(super) struct FleetProvider {
+    turn: Option<Uuid>,
+    replay_bytes: Arc<AtomicUsize>,
     pub command_approval: ApprovalMode,
     dir: PathBuf,
     handle: tokio::runtime::Handle,
@@ -604,7 +686,7 @@ impl Iterator for FleetStream<'_> {
                     self.done = true;
                     return Some(Err(anyhow::anyhow!("{message}")));
                 }
-                Ok(Ok(FleetFrame::Catalog { .. })) => {
+                Ok(Ok(FleetFrame::Catalog { .. } | FleetFrame::Replay { .. })) => {
                     self.done = true;
                     return Some(Err(anyhow::anyhow!("unexpected fleet catalog")));
                 }
@@ -622,7 +704,42 @@ impl Iterator for FleetStream<'_> {
     }
 }
 
+impl FleetProvider {
+    fn payload(&self, request: &ModelRequest) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec(&FleetRequest::Infer {
+            turn: self.turn,
+            profile: self.profile_id.clone(),
+            revision: self.remote_revision.clone(),
+            context: request.clone(),
+        })?;
+        ensure!(bytes.len() <= MAX_FLEET_LINE, "fleet request too large");
+        bytes.push(b'\n');
+        Ok(bytes)
+    }
+}
+
 impl Provider for FleetProvider {
+    fn input_bytes(&self, request: &ModelRequest) -> Result<usize> {
+        self.profile
+            .input_size(request, None)
+            .map(|size| size.saturating_add(self.replay_bytes.load(Ordering::Acquire)))
+    }
+
+    fn fits_transport(&self, request: &ModelRequest) -> bool {
+        self.payload(request).is_ok()
+    }
+
+    fn prepare_answer(&self, request: &mut ModelRequest) -> Result<()> {
+        if self.turn.is_some() {
+            request.tools.clear();
+            return Ok(());
+        }
+        self.profile.legacy_answer(request)
+    }
+    fn can_trim_observations(&self) -> bool {
+        self.turn.is_none()
+    }
+
     fn label(&self) -> Option<&str> {
         Some(&self.label)
     }
@@ -651,26 +768,28 @@ impl Provider for FleetProvider {
         let dir = self.dir.clone();
         let peer_id = self.peer_id;
         let peer_cert = self.peer_cert.clone();
-        let profile = self.profile_id.clone();
-        let revision = self.remote_revision.clone();
-        let context = request.clone();
+        let payload = self.payload(request)?;
+        let replay = self.turn.map(|_| self.replay_bytes.clone());
         let (tx, rx) = std::sync::mpsc::channel::<Result<FleetFrame>>();
         let task = self.handle.spawn(async move {
             let result = async {
                 let link = relay::Link::managed(&dir, true)?;
                 let stream = timeout(CALL_TIMEOUT, link.dial_peer(peer_id, peer_cert)).await??;
                 let (input, mut out) = tokio::io::split(stream);
-                let mut payload = serde_json::to_vec(&FleetRequest::Infer {
-                    profile,
-                    revision,
-                    context,
-                })?;
-                payload.push(b'\n');
                 out.write_all(&payload).await?;
                 out.flush().await?;
-                let mut lines = FramedRead::new(input, LinesCodec::new_with_max_length(256 * 1024));
+                let mut lines =
+                    FramedRead::new(input, LinesCodec::new_with_max_length(MAX_FLEET_LINE));
                 while let Some(line) = timeout(Duration::from_secs(90), lines.next()).await? {
                     let frame: FleetFrame = serde_json::from_str(&line?)?;
+                    if let FleetFrame::Replay { bytes } = frame {
+                        ensure!(bytes <= 256 * 1024, "invalid replay size");
+                        replay
+                            .as_ref()
+                            .context("unexpected replay size")?
+                            .store(bytes as usize, Ordering::Release);
+                        continue;
+                    }
                     let done = matches!(
                         frame,
                         FleetFrame::Stop | FleetFrame::Length | FleetFrame::Failed { .. }
@@ -732,6 +851,17 @@ fn validate_infer_request(model: &dyn Provider, context: &ModelRequest) -> Resul
     Ok(())
 }
 
+// Shared browser profiles use one UTC allowance across local turns and
+// remote inferences. Both paths call this while holding an immediate transaction.
+pub(super) fn shared_usage(db: &Connection, profile: &str, day: i64) -> Result<u32> {
+    Ok(db.query_row(
+        "SELECT (SELECT count(*) FROM turns WHERE profile=?1 AND day=?2)
+              + (SELECT count(*) FROM fleet_turns WHERE profile=?1 AND day=?2)",
+        rusqlite::params![profile, day],
+        |r| r.get(0),
+    )?)
+}
+
 fn reserve_fleet_turn(
     db: &mut Connection,
     peer_pin: &str,
@@ -740,12 +870,7 @@ fn reserve_fleet_turn(
 ) -> Result<bool> {
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let day = now() as i64 / 86_400_000;
-    let used: u32 = tx.query_row(
-        "SELECT (SELECT count(*) FROM turns WHERE profile=?1 AND day=?2)
-              + (SELECT count(*) FROM fleet_turns WHERE profile=?1 AND day=?2)",
-        rusqlite::params![profile, day],
-        |r| r.get(0),
-    )?;
+    let used = shared_usage(&tx, profile, day)?;
     if used >= daily_runs {
         return Ok(false);
     }
@@ -762,6 +887,59 @@ mod tests {
     use super::*;
     use crate::agent::profile::ChatCompletions;
 
+    #[tokio::test]
+    async fn fleet_counts_the_rendered_input_and_bounds_the_separate_envelope() -> Result<()> {
+        let model = ChatCompletions::managed(
+            "fixture",
+            serde_json::json!({
+                "endpoint":"http://127.0.0.1:11434/v1","destination":"local",
+                "model":"fixture","context_tokens":16384,"features":["read"],"outbound":"workspace"
+            }),
+        )?;
+        let fleet = FleetProvider {
+            turn: None,
+            replay_bytes: Default::default(),
+            command_approval: ApprovalMode::Ask,
+            dir: PathBuf::new(),
+            handle: tokio::runtime::Handle::current(),
+            peer_id: Uuid::nil(),
+            peer_cert: CertificateDer::from(Vec::<u8>::new()),
+            profile_id: "fixture".into(),
+            remote_revision: "revision".into(),
+            profile: model.profile.clone(),
+            limits: model.limits(),
+            label: String::new(),
+            scope: String::new(),
+        };
+        let mut request: ModelRequest = serde_json::from_value(serde_json::json!({
+            "instruction":"Help","user":"Inspect","reply_tokens":128,
+            "tools":["list","read","search"], "observations":[{
+                "action":{"tool":"read","path":"file","start":1,"count":1},
+                "result":{"result":"read","lines":[{"number":1,"text":"evidence"}],"truncated":false}
+            }]
+        }))?;
+        assert_eq!(fleet.input_bytes(&request)?, model.input_bytes(&request)?);
+        assert_ne!(
+            fleet.input_bytes(&request)?,
+            serde_json::to_vec(&request)?.len()
+        );
+        assert!(fleet.fits_transport(&request));
+        let mut unsupported = request.clone();
+        unsupported.tools.clear();
+        unsupported.observations[0].action = crate::protocol::Tool::Shell {
+            script: "false".into(),
+        };
+        unsupported.observations[0].result = crate::protocol::ToolResult::Denied;
+        assert!(fleet.prepare_answer(&mut unsupported).is_err());
+        fleet.prepare_answer(&mut request)?;
+        assert!(request.tools.is_empty() && request.observations.is_empty());
+        assert!(request.history.contains("evidence") && !request.instruction.contains("evidence"));
+        assert_eq!(fleet.input_bytes(&request)?, model.input_bytes(&request)?);
+        request.history = "x".repeat(MAX_FLEET_LINE);
+        assert!(!fleet.fits_transport(&request));
+        Ok(())
+    }
+
     #[test]
     fn approval_metadata_is_negotiated_with_older_agents() -> Result<()> {
         #[derive(Deserialize)]
@@ -771,12 +949,14 @@ mod tests {
         }
         let request = serde_json::to_string(&FleetRequest::Describe {
             include_approval: true,
+            include_replay: false,
         })?;
         let _: Legacy = serde_json::from_str(&request)?;
         assert!(matches!(
             serde_json::from_str::<FleetRequest>(r#"{"op":"describe"}"#)?,
             FleetRequest::Describe {
-                include_approval: false
+                include_approval: false,
+                include_replay: false
             }
         ));
         Ok(())
@@ -790,6 +970,19 @@ mod tests {
         assert!(reserve_fleet_turn(&mut db, "peer-a", "web-gpu", 2)?);
         assert!(reserve_fleet_turn(&mut db, "peer-b", "web-gpu", 2)?);
         assert!(!reserve_fleet_turn(&mut db, "peer-a", "web-gpu", 2)?);
+        let day = now() as i64 / 86_400_000;
+        assert_eq!(shared_usage(&db, "web-gpu", day)?, 2);
+        assert_eq!(shared_usage(&db, "web-gpu", day + 1)?, 0);
+        db.execute_batch(
+            "INSERT INTO sessions VALUES('session','workspace');
+             INSERT INTO runs VALUES('run','session','request',1);",
+        )?;
+        db.execute(
+            "INSERT INTO turns VALUES('run','local','client','web-gpu',?)",
+            [day],
+        )?;
+        assert_eq!(shared_usage(&db, "web-gpu", day)?, 3);
+        assert!(!reserve_fleet_turn(&mut db, "peer-b", "web-gpu", 3)?);
         // Different profile keeps its own quota.
         assert!(reserve_fleet_turn(&mut db, "peer-a", "web-other", 1)?);
 

@@ -90,6 +90,7 @@ impl Chat {
                     "unexpected approval"
                 );
                 let target = match &action {
+                    Tool::Create { path, .. } => format!("Create file  {}", literal(path)),
                     Tool::Patch { path, .. } => format!("Replace file  {}", literal(path)),
                     Tool::PowerShell { script }
                     | Tool::Shell { script }
@@ -168,11 +169,15 @@ impl Chat {
                     EventKind::ToolStarted { action, .. } => {
                         let label = match action {
                             Tool::EditPrompt { .. } => "Prompt preferences".into(),
+                            Tool::Grep { path, query } => {
+                                format!("Search tree   {path}  ·  {query}")
+                            }
                             Tool::Search { path, query } => format!("Search   {path}  ·  {query}"),
                             Tool::Read { path, start, count } => {
                                 format!("Read     {path}  ·  lines {start}–{}", start + count - 1)
                             }
-                            Tool::Patch { .. }
+                            Tool::Create { .. }
+                            | Tool::Patch { .. }
                             | Tool::PowerShell { .. }
                             | Tool::Shell { .. }
                             | Tool::Sandbox { .. }
@@ -194,6 +199,11 @@ impl Chat {
                             self.approval = None;
                         }
                         let label = match result {
+                            ToolResult::Grep { hits, truncated } => format!(
+                                "{} matches{}",
+                                hits.len(),
+                                if truncated { " (partial)" } else { "" }
+                            ),
                             ToolResult::Search {
                                 hit: Some(line), ..
                             } => format!("match at line {}", line.number),
@@ -213,7 +223,7 @@ impl Chat {
                             ToolResult::PromptEdit { pending: false } => {
                                 "prompt updated for future runs".into()
                             }
-                            ToolResult::Applied => "patch applied".into(),
+                            ToolResult::Applied => "file change applied".into(),
                             ToolResult::Output {
                                 status,
                                 text,

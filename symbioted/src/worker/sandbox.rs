@@ -343,7 +343,13 @@ impl Worker {
             deadline.min(Instant::now() + Duration::from_secs(20)),
         )?;
         let id = uuid::Uuid::new_v4().to_string();
-        let page = output_page(&data, 0, 300, &status, &id);
+        let page = output_page(
+            &data,
+            0,
+            crate::protocol::OUTPUT_BYTES as usize,
+            &status,
+            &id,
+        );
         *self.output.lock().unwrap() = Some((id, Instant::now() + Duration::from_secs(60), data));
         Ok(page)
     }

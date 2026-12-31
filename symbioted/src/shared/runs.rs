@@ -126,6 +126,14 @@ impl Tools for Live {
     fn execute(&self, _: &ToolRequest) -> ToolResult {
         ToolResult::Denied
     }
+    fn test_runners(&self) -> Vec<&str> {
+        self.peer
+            .iter()
+            .flat_map(|p| &p.tools)
+            .filter_map(|t| t.strip_prefix("runner:"))
+            .take(8)
+            .collect()
+    }
     fn prompt_layers(&self) -> String {
         self.prompt.layers()
     }
@@ -141,6 +149,11 @@ impl Tools for Live {
             return true;
         }
         self.automatic_tools && self.rights.contains("approve") && self.rights.contains("output")
+    }
+    fn file_tool(&self, name: &str) -> bool {
+        self.peer
+            .as_ref()
+            .is_some_and(|p| p.tools.iter().any(|t| t == name))
     }
     fn gateway_tool(&self, name: &str) -> bool {
         if self.peer.is_none() {
@@ -213,15 +226,17 @@ pub(super) fn submit(
         );
     }
     let mut provider_approval = ApprovalMode::Unattended;
-    let browser_version = if scope.provider_binding.is_none()
-        && !app.cfg.profiles.contains_key(&scope.profile)
-    {
-        let (version, limit) = super::browser_profiles::run_policy(&db, &client, &scope.profile)?;
-        provider_approval = limit;
-        Some(version)
-    } else {
-        None
-    };
+    let mut shared_quota = false;
+    let browser_version =
+        if scope.provider_binding.is_none() && !app.cfg.profiles.contains_key(&scope.profile) {
+            let (version, limit, shared) =
+                super::browser_profiles::run_policy(&db, &client, &scope.profile)?;
+            provider_approval = limit;
+            shared_quota = shared;
+            Some(version)
+        } else {
+            None
+        };
     let (provider, remote, quota): (Arc<dyn agent::Provider>, _, _) = if is_fleet {
         let fleet = app.fleet.resolve(&scope.profile, &scope.destination)?;
         provider_approval = fleet.command_approval;
@@ -269,11 +284,15 @@ pub(super) fn submit(
             );
         }
         if let Some(daily_runs) = quota {
-            let used: u32 = db.query_row(
-                "SELECT count(*) FROM turns WHERE actor=? AND profile=? AND day=?",
-                params![client.actor, scope.profile, day],
-                |r| r.get(0),
-            )?;
+            let used: u32 = if shared_quota {
+                super::fleet::shared_usage(db, &scope.profile, day)?
+            } else {
+                db.query_row(
+                    "SELECT count(*) FROM turns WHERE actor=? AND profile=? AND day=?",
+                    params![client.actor, scope.profile, day],
+                    |r| r.get(0),
+                )?
+            };
             ensure!(used < daily_runs, "quota exhausted");
         }
         db.execute(
@@ -318,7 +337,13 @@ pub(super) fn submit(
                     }
                     Ok(())
                 })?;
-                run.check(None)?;
+                let rights = run.check(None)?;
+                if run.peer.is_some() && rights.contains("output") && run.rights.contains("output")
+                {
+                    store.recover_history(&mut history)?;
+                } else {
+                    history.hide_outcomes();
+                }
                 agent::Run {
                     provider: provider.as_ref(),
                     worker: run.as_ref(),
@@ -464,11 +489,16 @@ impl Live {
                     );
                 }
             } else if t.effect() != Effect::Read {
+                let permission = if matches!(t, Tool::Create { .. }) {
+                    "patch"
+                } else {
+                    t.name()
+                };
                 ensure!(
-                    current.contains(t.name())
+                    current.contains(permission)
                         && current.contains("approve")
                         && current.contains("output")
-                        && self.rights.contains(t.name()),
+                        && self.rights.contains(permission),
                     "tool denied"
                 );
             }
@@ -737,18 +767,29 @@ impl Live {
         } else {
             ToolProgress::Worker(call)
         };
-        let answer = rpc(Job::Execute { action, review }).unwrap_or(Answer::Unknown);
+        let mut answer = rpc(Job::Execute { action, review }).unwrap_or(Answer::Unknown);
+        // A lookup is read-only and cannot execute the accepted action again.
+        // Use the same pinned peer, live grants and original deadline. A lost
+        // connection is reconciled separately when the worker reconnects.
+        if matches!(answer, Answer::Unknown)
+            && tool.effect() != Effect::Read
+            && Instant::now() + LEASE < deadline
+            && self.check(Some(&tool)).is_ok()
+        {
+            answer =
+                hub::receipt(rpc(Job::Lookup { call: call.into() }).unwrap_or(Answer::Unknown));
+        }
+        if matches!(&answer, Answer::Result { result } if !result.matches(&tool)) {
+            answer = Answer::Unknown;
+        }
         hub::record(&db, call.into(), &answer)?;
         if matches!(answer, Answer::Result { .. } | Answer::Denied) {
             *progress = ToolProgress::Returned;
         }
         self.check(Some(&tool))?;
         match answer {
-            Answer::Result { result } => {
-                ensure!(result.matches(&tool), "mismatched result");
-                Ok(result)
-            }
-            Answer::Denied => Ok(ToolResult::Denied),
+            Answer::Result { result } => Ok(result),
+            Answer::Denied | Answer::Absent => Ok(ToolResult::Denied),
             _ => bail!("unknown outcome"),
         }
     }

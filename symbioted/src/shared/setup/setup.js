@@ -430,20 +430,26 @@ field("profile","preset").onchange = () => {
   field("profile","secret_file").value=""
   text("providerHint",endpoint.includes("googleapis.com") ? "Use a Google AI Studio API key. Eligible Google AI subscribers can apply developer credits to the project’s Cloud Billing account."
       : endpoint.includes("openai.com") ? "Use a separately billed OpenAI API key. ChatGPT plan access uses a separate sign-in."
-      : "Use a streaming Chat Completions base ending in /v1 or the full /chat/completions URL.")
+      : "Use a /v1 base, a /chat/completions endpoint or a native /messages endpoint.")
 }
 on("profile",async data => {
   if (Number(data.reply_tokens) >= Number(data.context_tokens)) throw Error("Reply tokens must be less than context tokens.")
   if (data.key && data.secret_file) throw Error("Use either a pasted key or a private key file.")
   if ((data.key || data.secret_file) && !confirm("Use this API key for " + data.endpoint + "?")) return
-  const features = ["read","sandbox","host"].filter(key => data[key])
+  if (data.grep && !data.read) throw Error("Enable file reads for recursive search.")
+  if (data.create && !data.patch) throw Error("Enable reviewed edits for file creation.")
+  const features = ["read","grep","patch","create","test","sandbox","host"].filter(key => data[key])
+  if (data.replay && !features.length) throw Error("Progress before a tool call requires a workspace tool.")
+  if (data.replay) features.push("replay")
   const profile = {
     model:data.model, destination:data.destination, endpoint:data.endpoint,
     context_tokens:Number(data.context_tokens),
     outbound:features.length ? "workspace" : "prompt_only", features
   }
   if (data.usage) features.push("usage")
-  profile.limits = {reply_tokens:Number(data.reply_tokens),run_tokens:Math.max(16384,profile.context_tokens)}
+  const run_tokens = Number(data.run_tokens) || Math.max(16384,profile.context_tokens)
+  if (run_tokens <= Number(data.reply_tokens)) throw Error("Run tokens must be greater than reply tokens.")
+  profile.limits = {reply_tokens:Number(data.reply_tokens),run_tokens,steps:Number(data.steps)}
   if (data.ca_file) profile.ca_file = data.ca_file
   if (data.secret_file) profile.secret_file = data.secret_file
   if (data.destination === "tailnet") profile.tailnet_ip = data.tailnet_ip

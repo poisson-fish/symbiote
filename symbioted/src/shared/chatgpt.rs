@@ -432,7 +432,7 @@ mod tests {
         let body: Value = serde_json::from_slice(&provider.profile.body(&request)?)?;
         assert_eq!(
             body,
-            json!({"instructions":"instruction","model":"model","store":false,"stream":true,
+            json!({"instructions":"instruction","model":"model","max_output_tokens":123,"store":false,"stream":true,
             "input":[{"role":"user","content":"prior"},{"role":"user","content":"hi"}]})
         );
         request.tools.push("read".into());

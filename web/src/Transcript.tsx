@@ -103,6 +103,7 @@ function Approval(props: { chat: Chat; review: Review }) {
     sandbox: "Disposable sandbox · /bin/sh",
     test: "Run test command",
     patch: "Apply file patch",
+    create: "Create new file",
     web_search: "Send search query",
     fetch_page: "Retrieve public page",
     browser: "Run isolated browser",

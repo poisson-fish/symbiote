@@ -246,6 +246,7 @@ pub fn serve(
         }
         Ok(())
     })?;
+    store.recover_history(&mut history)?;
     protocol::send(&mut output, &Reply::Ready)?;
 
     let (tx, rx) = mpsc::sync_channel(16);
@@ -416,6 +417,7 @@ pub fn serve(
                 let event = store.append(*run, kind)?;
                 history.observe(&event);
                 if matches!(event.kind, EventKind::Finished { .. }) {
+                    store.recover_history(&mut history)?;
                     active = None;
                 }
                 Reply::Event(event)

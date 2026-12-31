@@ -189,6 +189,8 @@ export function ProviderEditor(p: { chat: Chat }) {
           // A visibility refresh may replace the selected worker object
           // while the user is copying a key. Seed these checkboxes once.
           const selectedWorkers = current?.workers ?? bindings()
+          const [readOn, setReadOn] = createSignal(current ? !!spec?.read : true)
+          const [patchOn, setPatchOn] = createSignal(!!spec?.patch)
           const [sandboxOn, setSandboxOn] = createSignal(!!spec?.sandbox)
           const [hostOn, setHostOn] = createSignal(!!spec?.host)
           const [shareFleetOn, setShareFleetOn] = createSignal(!!spec?.share_fleet)
@@ -215,10 +217,10 @@ export function ProviderEditor(p: { chat: Chat }) {
                   url.password ||
                   url.search ||
                   url.hash ||
-                  !/\/(v1|v1beta\/openai|chat\/completions)\/?$/.test(url.pathname)
+                  !/\/(v1|v1beta\/openai|chat\/completions|messages)\/?$/.test(url.pathname)
                 )
                   return setError(
-                    "Use a /v1 base or /chat/completions endpoint without credentials, query parameters or fragments.",
+                    "Use /v1, /chat/completions or /messages without credentials, query parameters or fragments.",
                   )
                 if (
                   destination === "hosted"
@@ -230,6 +232,9 @@ export function ProviderEditor(p: { chat: Chat }) {
                   )
                 if (Number(data.get("reply_tokens")) >= Number(data.get("context_tokens")))
                   return setError("Reply tokens must be less than context tokens.")
+                const runTokens = Number(data.get("run_tokens"))
+                if (runTokens && runTokens <= Number(data.get("reply_tokens")))
+                  return setError("Run tokens must be greater than reply tokens.")
                 const token = key.value.trim()
                 if (current?.credential_error && !token)
                   return setError("Enter a replacement API key to save this provider.")
@@ -245,10 +250,14 @@ export function ProviderEditor(p: { chat: Chat }) {
                     endpoint,
                     destination,
                     daily_runs: Number(data.get("daily_runs")),
+                    ...(data.has("steps")
+                      ? { run_limits: { tokens: runTokens || null, steps: Number(data.get("steps")) } }
+                      : {}),
                     context_tokens: Number(data.get("context_tokens")),
                     reply_tokens: Number(data.get("reply_tokens")),
                     read: data.has("read"),
                     patch: data.has("patch"),
+                    ...(settings()?.file_tools ? { grep: data.has("grep"), create: data.has("create") } : {}),
                     test: data.has("test"),
                     sandbox: data.has("sandbox"),
                     host: data.has("host"),
@@ -328,7 +337,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                   </label>
                 </Show>
                 <p class="text-xs leading-5 text-muted">
-                  Streaming Chat Completions · use a /v1 base or full /chat/completions URL.
+                  Use a /v1 base, a /chat/completions endpoint or a native /messages endpoint.
                   <Show when={address().includes("googleapis.com")}>
                     {" "}
                     Use a Google AI Studio key for the project with your developer credits.
@@ -398,6 +407,32 @@ export function ProviderEditor(p: { chat: Chat }) {
                       value={spec?.reply_tokens ?? 1024}
                     />
                   </label>
+                  <Show when={settings()?.run_limits}>
+                    <label>
+                      Run tokens
+                      <input
+                        class={input}
+                        type="number"
+                        name="run_tokens"
+                        min="2"
+                        max="1000000"
+                        placeholder="Match context"
+                        value={spec?.run_limits?.tokens ?? ""}
+                      />
+                    </label>
+                    <label>
+                      Calls per run
+                      <input
+                        class={input}
+                        type="number"
+                        name="steps"
+                        min="1"
+                        max="32"
+                        required
+                        value={spec?.run_limits?.steps ?? 8}
+                      />
+                    </label>
+                  </Show>
                   <label>
                     Runs per day
                     <input
@@ -411,6 +446,17 @@ export function ProviderEditor(p: { chat: Chat }) {
                     />
                   </label>
                 </div>
+                <Show when={settings()?.run_limits}>
+                  <p class="text-xs leading-5 text-muted">
+                    Context limits one call. Run tokens cover input and output across all calls,
+                    including the final answer. Leave blank to match context.
+                  </p>
+                </Show>
+                <Show when={shareFleetOn()}>
+                  <p class="text-xs leading-5 text-muted">
+                    Each local turn and each incoming fleet model call uses one daily unit.
+                  </p>
+                </Show>
                 <label class="flex items-center gap-2">
                   <input class="!m-0 !size-4 shrink-0" name="usage" type="checkbox" checked={spec?.usage} />
                   Request streamed token usage
@@ -420,14 +466,33 @@ export function ProviderEditor(p: { chat: Chat }) {
                     class="!m-0 !size-4 shrink-0"
                     name="read"
                     type="checkbox"
-                    checked={current ? spec?.read : true}
+                    checked={readOn()}
+                    onChange={(e) => setReadOn(e.currentTarget.checked)}
                   />
                   Allow file reads and send results to this model when a workspace is selected
                 </label>
+                <Show when={settings()?.file_tools && readOn()}>
+                  <label class="ml-6 flex items-center gap-2">
+                    <input class="!m-0 !size-4 shrink-0" name="grep" type="checkbox" checked={spec?.grep} />
+                    Allow recursive text search across workspace files
+                  </label>
+                </Show>
                 <label class="flex items-center gap-2">
-                  <input class="!m-0 !size-4 shrink-0" name="patch" type="checkbox" checked={spec?.patch} />
+                  <input
+                    class="!m-0 !size-4 shrink-0"
+                    name="patch"
+                    type="checkbox"
+                    checked={patchOn()}
+                    onChange={(e) => setPatchOn(e.currentTarget.checked)}
+                  />
                   Allow reviewed file edits
                 </label>
+                <Show when={settings()?.file_tools && patchOn()}>
+                  <label class="ml-6 flex items-center gap-2">
+                    <input class="!m-0 !size-4 shrink-0" name="create" type="checkbox" checked={spec?.create} />
+                    Allow reviewed creation of new files
+                  </label>
+                </Show>
                 <label class="flex items-center gap-2">
                   <input class="!m-0 !size-4 shrink-0" name="test" type="checkbox" checked={spec?.test} />
                   Allow isolated tests

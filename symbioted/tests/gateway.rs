@@ -18,6 +18,9 @@ use symbioted::worker::Worker;
 struct CountingMock(AtomicU32);
 
 impl Provider for CountingMock {
+    fn tools(&self, worker: &dyn Tools) -> Vec<&'static str> {
+        Mock::default().tools(worker)
+    }
     fn stream(&self, request: &ModelRequest) -> Result<Stream> {
         self.0.fetch_add(1, Ordering::SeqCst);
         Mock {

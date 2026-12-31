@@ -65,7 +65,7 @@ In Nexus-managed mode (`symbioted up`), every attached folder automatically runs
 **Live browser settings.** The gateway owner can opt in when creating a gateway. For an existing installation, stop it, open local setup, select **Model providers → Manage API providers from chat and Nexus → Save browser access**, then restart. Use a trusted browser and Nexus site. Any browser authenticated as the gateway owner can then configure hosted HTTPS and gateway loopback routes for workers the owner already has permission to use.
 
 1. Open the model picker in chat and select **Manage providers**, or connect to this gateway on an updated Nexus site and open its gear menu → **Model providers**.
-2. Choose **Add provider**. Select a preset or **Custom · OpenAI-compatible**. Enter the profile name, the exact model ID and an API key if required. Use a streaming Chat Completions endpoint ending in `/v1` or the full `/chat/completions` path. Keep credentials out of URLs. For Ollama and LM Studio, loopback means the gateway computer.
+2. Choose **Add provider**. Select a preset or **Custom · OpenAI-compatible**. Enter the profile name, the exact model ID and an API key if required. Use a streaming Chat Completions endpoint ending in `/v1` or the full `/chat/completions` path. For native Anthropic [Messages streaming](https://platform.claude.com/docs/en/build-with-claude/streaming) choose the Messages preset or a full `/v1/messages` URL. It uses an API key, one [tool call](https://platform.claude.com/docs/en/agents-and-tools/tool-use/handle-tool-calls) at a time and no extended thinking blocks. Keep credentials out of URLs. For Ollama and LM Studio, loopback means the gateway computer.
 3. Check the destination, context and reply limits, daily run count and workers. Turn on usage reporting only for endpoints supporting streamed usage. Enable reads only if the model supports tool calls and may receive workspace data. Save, then select the profile in a new session.
 
 Browser profiles have a `web-` prefix and belong to the owner's account and segment. Changes take effect immediately and can interrupt a running turn. Leave the key blank on edit to retain it. Use a new profile for a different endpoint. Removing a profile or changing its destination details leaves earlier sessions read-only. Turning off browser management disables these routes. Account recovery retires the old identity's browser profiles and keys.
@@ -241,6 +241,30 @@ Install a local Docker engine running Linux containers. Run `docker pull debian:
 
 The worker streams a filtered workspace copy to `/work` over stdin. A change in the snapshot invalidates the review. Hidden files, protected names and links are omitted. Keep secrets out of the workspace. Limits are 16 MiB of source, 4,096 directory entries and depth below 24. The guest runs as UID 65534 with no external network, host mounts or Docker socket. It has a read-only image, temporary storage, one CPU, 256 MiB of memory and a 64-process limit. For a local integration test run `cargo test --locked -p symbioted --lib disposable_container -- --ignored`.
 
+### Named test runners
+
+On an upgraded worker with a local Docker engine, an owner can register up to eight fixed test commands in `worker.json`. Enable `test` on the worker and profile and grant the user `test`, `approve` and `output`. This is independent of permission to run arbitrary commands. Merge these fields into the worker policy.
+
+```json
+{
+  "test": true,
+  "test_runners": {
+    "ci": {
+      "image": "sha256:REPLACE_WITH_64_LOWERCASE_HEX_DIGITS",
+      "script": "npm test"
+    }
+  }
+}
+```
+
+Use the local image ID from `docker image inspect --format '{{.Id}}' IMAGE`. The Linux image needs `/usr/bin/timeout`, `/bin/sh`, `tar` and the project toolchain with dependencies ready offline. The [sandbox limits](#docker-sandbox) apply. Do not include secrets in scripts, images or project files. Restart the worker after editing the policy.
+
+The model sees runner names and can request `test` with `{"argv":["ci"]}`. Each approval shows the fixed image and script. Changed inputs invalidate the review. The worker never interpolates model arguments into the script. Use `execution.stop` to halt a runner.
+
+### Search and file creation
+
+Enable `grep` alongside `read`, or `create` alongside `patch`, in the model profile. These features are opt-in. For a separately paired worker also set `"grep": true` or `"create": true` in `worker.json` after upgrading both sides. Creating a file requires a Unix worker, patch permission and approval for that file. Managed local workers use the provider settings and existing workspace grants.
+
 ## Enroll a provider
 
 **Locally rehearsed only.** Pairing across machines remains pending. The provider initiates a mutual TLS WebSocket to the existing `workers_port`. The basic setup exchanges account IDs and heartbeats. [Publishing profiles](#publish-profiles-and-pin-sessions) is optional. Only published profiles can serve inference. This connection carries no worker commands. The [standard-stream provider](../README.md#run-a-separate-provider) still works independently.
@@ -345,6 +369,8 @@ A reserves the reply allowance and tries to compact history if the context excee
 Discovery, selection and reconnects make zero inference calls. If the provider goes offline or access changes, authorized history remains available by ID with the destination hidden. A shared chat never grants model access. To use another provider or a direct profile, open another session explicitly.
 
 ### Send a PNG and reuse context
+
+For paired providers, add `"replay"` to a workspace profile’s features on the inference host to preserve vendor tool IDs, preambles and private continuation fields for follow-up calls. Upgrade both ends first. Native Messages workspace profiles require this feature when paired. Direct inference uses in-memory replay automatically. File-based Chat Completions profiles need `"replay"` to accept text before a tool call. Fleet peers negotiate support at discovery.
 
 Use matching customer builds on the terminal, A and B. Both features are optional. On B, set `outbound` to `workspace` in an enrolled Chat Completions profile. Add `"compact"` to its `features` to enable context compression and reuse. Add `"images"` only when the selected endpoint supports inline PNG data URLs and is approved to receive the image on **every model call in the turn**. For example, `["read","usage","images","compact"]` also enables reads and usage reporting. Reconnect B and open a fresh session after changing features. Older peers can reject the new feature names. Remove both features and reconnect for the original text protocol.
 

@@ -94,6 +94,8 @@ enum Frame {
     Finished {
         id: Uuid,
         tool: Option<Tool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replay_bytes: Option<u32>,
         usage: Option<Counts>,
     },
     Failed {
@@ -105,6 +107,8 @@ enum Frame {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Inference {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn: Option<Uuid>,
     session: Uuid,
     access: Access,
     profile: String,
@@ -187,8 +191,13 @@ fn validate(profiles: &[Advertisement], accounts: &[Uuid]) -> Result<()> {
                     .iter()
                     .enumerate()
                     .all(|(i, f)| !p.features[..i].contains(f))
+                && (!p.features.contains(&Feature::Anthropic)
+                    || p.outbound == Outbound::PromptOnly
+                    || p.features.contains(&Feature::Replay))
                 && (p.outbound == Outbound::Workspace
-                    || p.features.iter().all(|f| *f == Feature::Usage)),
+                    || p.features
+                        .iter()
+                        .all(|f| matches!(f, Feature::Usage | Feature::Anthropic))),
             "invalid public profile"
         );
         ensure!(

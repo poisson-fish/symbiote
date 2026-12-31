@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     metadata::{Access, Endpoint, Section},
     protocol::{Decision, Effect, Permit, ToolRequest, Tools, WORKSPACE},
-    worker::Worker,
+    worker::{CommandInput, Worker},
 };
 #[cfg(unix)]
 use std::os::unix::{
@@ -40,7 +40,34 @@ enum Execution {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct TestRunner {
+    image: String,
+    script: String,
+}
+impl TestRunner {
+    fn validate(&self) -> Result<()> {
+        // A local image ID, never a mutable tag, flag or remote reference.
+        ensure!(
+            self.image
+                .strip_prefix("sha256:")
+                .is_some_and(|hash| hash.len() == 64
+                    && hash
+                        .bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())),
+            "test runner requires a local image ID"
+        );
+        Tool::Sandbox {
+            script: self.script.clone(),
+        }
+        .validate()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Policy {
+    #[serde(default)]
+    test_runners: std::collections::BTreeMap<String, TestRunner>,
     #[serde(default)]
     execution: Execution,
     #[serde(default)]
@@ -61,6 +88,10 @@ struct Policy {
     #[serde(default)]
     sections: Vec<Section>,
     #[serde(default)]
+    grep: bool,
+    #[serde(default)]
+    create: bool,
+    #[serde(default)]
     patch: bool,
     #[serde(default)]
     test: bool,
@@ -74,7 +105,10 @@ pub(super) fn local_root(dir: &Path, data: &[u8]) -> Result<String> {
 
 #[cfg(feature = "gateway")]
 fn local_node(dir: &Path, data: &[u8]) -> Result<Node> {
-    let node = Node::from_data(dir, None, data)?;
+    let mut node = Node::from_data(dir, None, data)?;
+    // A local worker and gateway share the same binary. Paired workers opt
+    // in explicitly since older gateways reject unknown inventory entries.
+    node.enable_file_tools(true, true);
     let gateway = dir.parent().context("missing gateway")?;
     let path = node.policy.workspace.canonicalize()?;
     #[cfg(windows)]
@@ -243,7 +277,15 @@ impl Node {
         if policy.patch && worker.supports(Effect::Write) {
             tools.push("patch".into())
         }
-        if policy.test && worker.supports(Effect::Execute) {
+        ensure!(policy.test_runners.len() <= 8, "too many test runners");
+        for (id, runner) in &policy.test_runners {
+            name(id)?;
+            runner.validate()?;
+            if policy.test {
+                tools.push(format!("runner:{id}"));
+            }
+        }
+        if policy.test && (worker.supports(Effect::Execute) || !policy.test_runners.is_empty()) {
             tools.push("test".into());
             tools.push("range".into())
         }
@@ -266,14 +308,27 @@ impl Node {
         #[cfg(not(target_os = "linux"))]
         let _ = policy.terminal;
         private_dir(&dir.join("journal"))?;
-        Ok(Self {
+        let mut node = Self {
             dir: dir.to_owned(),
             policy,
             revision: digest(data),
             root,
             worker,
             tools,
-        })
+        };
+        node.enable_file_tools(node.policy.grep, node.policy.create);
+        Ok(node)
+    }
+    fn enable_file_tools(&mut self, grep: bool, create: bool) {
+        if grep && !self.tools.iter().any(|t| t == "grep") {
+            self.tools.push("grep".into());
+        }
+        if create
+            && self.tools.iter().any(|t| t == "patch")
+            && !self.tools.iter().any(|t| t == "create")
+        {
+            self.tools.push("create".into());
+        }
     }
     fn current(&self) -> bool {
         read(&self.dir.join("worker.json")).is_ok_and(|data| digest(data) == self.revision)
@@ -287,6 +342,12 @@ impl Node {
                 && self.tools.iter().any(|s| s == a.tool.name()),
             "unavailable"
         );
+        if matches!(&a.tool, Tool::Test{argv} if argv.len()==1) {
+            ensure!(
+                a.approval.ask() && !self.dir.join("execution.stop").try_exists()?,
+                "test runner disabled"
+            );
+        }
         if command_kind(a.tool.name()).is_some() {
             ensure!(
                 a.approval <= self.policy.approval
@@ -301,6 +362,36 @@ impl Node {
             workspace: WORKSPACE.to_owned(),
             action: a.tool.clone(),
         })
+    }
+    // Recompute the full snapshot on execute. A change to the worker policy,
+    // selected runner, command or copied files invalidates the original review.
+    fn prepared_command(&self, a: &Action) -> Result<Option<(CommandInput, Review)>> {
+        if let Tool::Test { argv } = &a.tool
+            && let [id] = argv.as_slice()
+        {
+            let runner = self
+                .policy
+                .test_runners
+                .get(id)
+                .context("unknown test runner")?;
+            ensure!(self.policy.test && a.approval.ask(), "test not allowed");
+            let data = self.worker.sandbox_input(&runner.script, &runner.image)?;
+            let review = Review {
+                policy: "test-runner".into(),
+                revision: digest(serde_json::to_vec(&(a, &self.root, digest(data.bytes())))?),
+                detail: format!(
+                    "Run test {id} once in disposable Docker image {}. Filtered copy, no external network or host mounts. Up to 60 seconds and 64 KiB output.\n/bin/sh\n{}",
+                    runner.image, runner.script
+                ),
+            };
+            return Ok(Some((data, review)));
+        }
+        if command_kind(a.tool.name()).is_some() {
+            let data = self.worker.command_input(&a.tool)?;
+            let review = self.command_review(a, data.bytes())?;
+            return Ok(Some((data, review)));
+        }
+        Ok(None)
     }
     fn command_review(&self, a: &Action, snapshot: &[u8]) -> Result<Review> {
         let scope = if a.tool.name() == "sandbox" {
@@ -460,11 +551,8 @@ impl Node {
             Job::Lookup { call } => Ok(lookup(&journal, call).unwrap_or(Answer::Unknown)),
             Job::Review { action } => {
                 let request = self.request(&action)?;
-                if command_kind(action.tool.name()).is_some() {
-                    let data = self.worker.command_input(&request.action)?;
-                    return Ok(Answer::Review {
-                        review: self.command_review(&action, data.bytes())?,
-                    });
+                if let Some((_, review)) = self.prepared_command(&action)? {
+                    return Ok(Answer::Review { review });
                 }
                 let Decision::Approval(review) = self.worker.decide(&request) else {
                     bail!("denied")
@@ -475,13 +563,9 @@ impl Node {
                 let request = self.request(&action)?;
                 let deadline = Instant::now()
                     + Duration::from_millis(action.expires.saturating_sub(now()).min(60_000));
-                if command_kind(action.tool.name()).is_some() {
+                if let Some((data, actual)) = self.prepared_command(&action)? {
                     let expected = review.context("missing command review")?;
-                    let data = self.worker.command_input(&request.action)?;
-                    ensure!(
-                        expected == self.command_review(&action, data.bytes())?,
-                        "changed command"
-                    );
+                    ensure!(expected == actual, "changed command");
                     if self.policy.independent {
                         confirm(&self.dir, &action, &expected, stop, deadline)?;
                     }
@@ -1047,6 +1131,39 @@ mod tests {
     }
 
     #[test]
+    fn paired_file_extensions_require_opt_in_and_review() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let (worker, mut action) = fixture(temp.path(), "disabled")?;
+        let path = worker.dir.join("worker.json");
+        let mut policy: serde_json::Value = serde_json::from_slice(&read(&path)?)?;
+        action.tool = Tool::Grep {
+            path: ".".into(),
+            query: "needle".into(),
+        };
+        action.approval = ApprovalMode::Ask;
+        assert!(worker.request(&action).is_err());
+        policy["grep"] = true.into();
+        policy["create"] = true.into();
+        fs::write(&path, serde_json::to_vec(&policy)?)?;
+        let opted = Node::load(&worker.dir, None)?;
+        action.policy = opted.revision.clone();
+        assert!(opted.request(&action).is_ok());
+        action.tool = Tool::Create {
+            path: "new".into(),
+            content: "ok".into(),
+        };
+        assert!(opted.request(&action).is_err());
+        policy["patch"] = true.into();
+        fs::write(&path, serde_json::to_vec(&policy)?)?;
+        let writable = Node::load(&worker.dir, None)?;
+        action.policy = writable.revision.clone();
+        assert_eq!(writable.request(&action).is_ok(), cfg!(unix));
+        action.approval = ApprovalMode::Task;
+        assert!(writable.request(&action).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn commands_require_matching_mode_review_and_live_single_use_grant() -> Result<()> {
         for mode in ["disabled", "sandbox"] {
             let tmp = tempfile::tempdir()?;
@@ -1095,6 +1212,108 @@ mod tests {
         assert_eq!(text.trim(), "hello 世界");
         assert!(path.is_file());
         assert!(run(job(action)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_runners_pin_images_commands_and_workspace_without_host_access() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (original, mut action) = fixture(tmp.path(), "disabled")?;
+        let path = original.dir.join("worker.json");
+        let mut config: serde_json::Value = serde_json::from_slice(&read(&path)?)?;
+        let image = format!("sha256:{}", "a".repeat(64));
+        config["test"] = serde_json::json!(true);
+        config["test_runners"] = serde_json::json!({"ci":{"image":image,"script":"npm test"}});
+        let save = |config: &serde_json::Value| -> Result<Node> {
+            fs::write(&path, serde_json::to_vec(config)?)?;
+            Node::load(&original.dir, None)
+        };
+        let node = save(&config)?;
+        assert!(node.tools.iter().any(|t| t == "runner:ci"));
+        assert!(!node.tools.iter().any(|t| command_kind(t).is_some()));
+        action.policy = node.revision.clone();
+        action.tool = Tool::Test {
+            argv: vec!["ci".into()],
+        };
+        let run = |job| node.run(job, &AtomicBool::default(), &stream::Stream::default());
+        let review = |a| run(Job::Review { action: a });
+        assert!(review(action.clone()).is_err());
+        action.approval = ApprovalMode::Ask;
+        let Answer::Review { review: expected } = review(action.clone())? else {
+            panic!()
+        };
+        assert!(expected.detail.contains("npm test") && expected.detail.contains(&image));
+        let mut forged = action.clone();
+        forged.tool = Tool::Test {
+            argv: vec!["other".into()],
+        };
+        assert!(review(forged).is_err());
+        assert!(
+            run(Job::Execute {
+                action: action.clone(),
+                review: None
+            })
+            .is_err()
+        );
+        fs::write(node.policy.workspace.join("new.js"), "changed")?;
+        assert!(
+            run(Job::Execute {
+                action: action.clone(),
+                review: Some(expected)
+            })
+            .is_err()
+        );
+        create(&node.dir.join("execution.stop"), b"")?;
+        assert!(review(action).is_err());
+        config["test_runners"]["ci"]["image"] = serde_json::json!("--privileged");
+        assert!(save(&config).is_err());
+        config["test_runners"]["ci"]["image"] = serde_json::json!("node:latest");
+        assert!(save(&config).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires local Docker and a SYMBIOTE_TEST_IMAGE_ID for a Linux test image"]
+    fn named_runner_executes_only_the_reviewed_copy() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let (original, mut action) = fixture(tmp.path(), "disabled")?;
+        let path = original.dir.join("worker.json");
+        let mut config: serde_json::Value = serde_json::from_slice(&read(&path)?)?;
+        let image = std::env::var("SYMBIOTE_TEST_IMAGE_ID")?;
+        config["test"] = serde_json::json!(true);
+        config["test_runners"] = serde_json::json!({"ci":{"image":image,
+            "script":"set -e\ntest ! -e /sys/class/net/eth0\ntest ! -e .env\ntest -f app.rs\necho discarded > app.rs\nprintf 'success'"}});
+        fs::write(&path, serde_json::to_vec(&config)?)?;
+        let node = Node::load(&original.dir, None)?;
+        let file = node.policy.workspace.join("app.rs");
+        fs::write(&file, "original")?;
+        fs::write(node.policy.workspace.join(".env"), "hidden")?;
+        action.policy = node.revision.clone();
+        action.tool = Tool::Test {
+            argv: vec!["ci".into()],
+        };
+        action.approval = ApprovalMode::Ask;
+        let run = |job| node.run(job, &AtomicBool::default(), &stream::Stream::default());
+        let Answer::Review { review } = run(Job::Review {
+            action: action.clone(),
+        })?
+        else {
+            panic!()
+        };
+        let job = || Job::Execute {
+            action: action.clone(),
+            review: Some(review.clone()),
+        };
+        let Answer::Result {
+            result: ToolResult::Output { status, text, .. },
+        } = run(job())?
+        else {
+            panic!()
+        };
+        assert_eq!(status, "exit 0", "{text}");
+        assert!(text.ends_with("success"));
+        assert_eq!(fs::read_to_string(file)?, "original");
+        assert!(run(job()).is_err());
         Ok(())
     }
 

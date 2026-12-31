@@ -12,6 +12,9 @@ use symbioted::worker::Worker;
 struct RecordingMock(Mutex<Vec<Vec<u8>>>);
 
 impl Provider for RecordingMock {
+    fn tools(&self, worker: &dyn Tools) -> Vec<&'static str> {
+        Mock::default().tools(worker)
+    }
     fn stream(&self, request: &ModelRequest) -> anyhow::Result<Stream> {
         self.0.lock().unwrap().push(serde_json::to_vec(request)?);
         Mock::default().stream(request)
@@ -111,6 +114,9 @@ fn progress_and_call_share_a_budget_and_cannot_trigger_two_dispatches() -> anyho
     const CALL: &str = r#"{"tool":"search","path":"x","query":"y"}"#;
     struct Narrated(bool);
     impl Provider for Narrated {
+        fn tools(&self, worker: &dyn Tools) -> Vec<&'static str> {
+            Mock::default().tools(worker)
+        }
         fn allows_tool_preamble(&self) -> bool {
             true
         }

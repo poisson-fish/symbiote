@@ -125,7 +125,9 @@ impl Session {
                                 plain(&format!("[{}]", args.join(", "))),
                             )
                         }
-                        Tool::Patch { path, .. } => (plain(path), plain(&review.detail)),
+                        Tool::Create { path, .. } | Tool::Patch { path, .. } => {
+                            (plain(path), plain(&review.detail))
+                        }
                         Tool::WebSearch { .. } | Tool::FetchPage { .. } | Tool::Browser { .. } => (
                             plain(&review.detail),
                             plain(&serde_json::to_string_pretty(&action)?),

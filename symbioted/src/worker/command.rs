@@ -77,13 +77,13 @@ impl Archive {
 #[derive(Debug, PartialEq)]
 pub(crate) enum CommandInput {
     Host(Vec<u8>),
-    Sandbox(Vec<u8>),
+    Sandbox(Vec<u8>, String),
 }
 
 impl CommandInput {
     pub(crate) fn bytes(&self) -> &[u8] {
         match self {
-            Self::Host(bytes) | Self::Sandbox(bytes) => bytes,
+            Self::Host(bytes) | Self::Sandbox(bytes, _) => bytes,
         }
     }
 }
@@ -103,6 +103,12 @@ impl Worker {
             Tool::Shell { script } => return Ok(CommandInput::Host(script.as_bytes().to_vec())),
             _ => bail!("unsupported command"),
         };
+        self.sandbox_input(script, IMAGE)
+    }
+
+    pub(crate) fn sandbox_input(&self, script: &str, image: &str) -> Result<CommandInput> {
+        #[cfg(unix)]
+        self.check_root()?;
         let mut archive = Archive {
             tar: tar::Builder::new(Vec::new()),
             bytes: 16 * 1024 * 1024,
@@ -115,7 +121,10 @@ impl Worker {
             false,
         )?;
         archive.copy(self, &self.root, Path::new(""), 0)?;
-        Ok(CommandInput::Sandbox(archive.tar.into_inner()?))
+        Ok(CommandInput::Sandbox(
+            archive.tar.into_inner()?,
+            image.to_owned(),
+        ))
     }
 
     pub(crate) fn run_command(
@@ -126,9 +135,9 @@ impl Worker {
         live: impl Fn() -> bool,
     ) -> Result<ToolResult> {
         let (cmd, data, sandbox) = match input {
-            CommandInput::Sandbox(data) => {
+            CommandInput::Sandbox(data, image) => {
                 let container = Container::new()?;
-                (container.run(), data, Some(container))
+                (container.run(&image), data, Some(container))
             }
             CommandInput::Host(data) => {
                 #[cfg(unix)]
@@ -152,7 +161,13 @@ impl Worker {
             sandbox.stop();
         }
         let id = Uuid::new_v4().to_string();
-        let page = output_page(&text, 0, 300, &status, &id);
+        let page = output_page(
+            &text,
+            0,
+            crate::protocol::OUTPUT_BYTES as usize,
+            &status,
+            &id,
+        );
         *self.output.lock().unwrap() = Some((id, Instant::now() + Duration::from_secs(60), text));
         Ok(page)
     }
@@ -231,7 +246,7 @@ impl Container {
         cmd
     }
 
-    fn run(&self) -> Command {
+    fn run(&self, image: &str) -> Command {
         let mut cmd = self.docker();
         cmd.args([
             "run",
@@ -255,7 +270,7 @@ impl Container {
             "/work",
             "--env=HOME=/work",
             "--entrypoint=/usr/bin/timeout",
-            IMAGE,
+            image,
             "-s",
             "KILL",
             "60",

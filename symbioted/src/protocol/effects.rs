@@ -52,7 +52,7 @@ impl Tool {
             Self::WebSearch { .. } | Self::FetchPage { .. } | Self::Browser { .. } => {
                 Effect::Disclose
             }
-            Self::EditPrompt { .. } | Self::Patch { .. } => Effect::Write,
+            Self::EditPrompt { .. } | Self::Create { .. } | Self::Patch { .. } => Effect::Write,
             Self::PowerShell { .. }
             | Self::Shell { .. }
             | Self::Sandbox { .. }
@@ -68,9 +68,11 @@ impl Tool {
             Self::FetchPage { .. } => "fetch_page",
             Self::Browser { .. } => "browser",
             Self::List { .. } => "list",
+            Self::Grep { .. } => "grep",
             Self::Search { .. } => "search",
             Self::Read { .. } => "read",
             Self::Range { .. } => "range",
+            Self::Create { .. } => "create",
             Self::Patch { .. } => "patch",
             Self::Test { .. } => "test",
             Self::PowerShell { .. } => "powershell",

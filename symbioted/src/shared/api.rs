@@ -899,10 +899,20 @@ fn discovery_page(
                                                 && m.allows_command(t)
                                         }))
                             }
+                            "create" => {
+                                rights.contains("patch")
+                                    && rights.contains("output")
+                                    && rights.contains("approve")
+                            }
                             "test" | "patch" => {
                                 rights.contains(*t)
                                     && rights.contains("output")
                                     && rights.contains("approve")
+                            }
+                            id if id.starts_with("runner:") => {
+                                rights.contains("test")
+                                    && rights.contains("approve")
+                                    && rights.contains("output")
                             }
                             "range" => rights.contains("output"),
                             _ => true,

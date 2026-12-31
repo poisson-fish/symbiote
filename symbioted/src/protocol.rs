@@ -11,6 +11,7 @@ pub const VERSION: u16 = 1;
 pub const MAX_FRAME: usize = 64 * 1024;
 pub const MAX_PROMPT: usize = 4096;
 pub const MAX_PREVIEW: usize = 2048;
+pub const OUTPUT_BYTES: u32 = 1536;
 pub const MAX_LINES: u32 = 32;
 pub const WORKSPACE: &str = "local";
 
@@ -62,6 +63,10 @@ pub enum Tool {
         fields: Vec<FormField>,
         submit: bool,
     },
+    Create {
+        path: String,
+        content: String,
+    },
     Patch {
         path: String,
         before: String,
@@ -88,6 +93,10 @@ pub enum Tool {
     List {
         path: String,
     },
+    Grep {
+        path: String,
+        query: String,
+    },
     Search {
         path: String,
         query: String,
@@ -104,6 +113,14 @@ pub enum Tool {
 pub struct FormField {
     pub name: String,
     pub value: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GrepHit {
+    pub path: String,
+    pub number: u32,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -142,7 +159,9 @@ impl Tool {
             | Self::WebSearch { .. }
             | Self::FetchPage { .. }
             | Self::Browser { .. } => ".",
-            Self::Patch { path, .. }
+            Self::Create { path, .. }
+            | Self::Grep { path, .. }
+            | Self::Patch { path, .. }
             | Self::List { path }
             | Self::Search { path, .. }
             | Self::Read { path, .. } => path,
@@ -202,7 +221,7 @@ impl Tool {
                     }
                 }
             }
-            Self::Search { query, .. } => ensure!(
+            Self::Grep { query, .. } | Self::Search { query, .. } => ensure!(
                 (1..=128).contains(&query.len()) && !query.contains(['\r', '\n']),
                 "invalid query"
             ),
@@ -211,6 +230,10 @@ impl Tool {
                     && (1..=MAX_LINES).contains(count)
                     && start.checked_add(*count).is_some(),
                 "invalid range"
+            ),
+            Self::Create { content, .. } => ensure!(
+                content.len() <= 3072 && !content.contains('\0'),
+                "invalid file content"
             ),
             Self::Patch { before, after, .. } => ensure!(
                 !before.is_empty()
@@ -239,7 +262,7 @@ impl Tool {
                 )
             }
             Self::Range { handle, bytes, .. } => ensure!(
-                handle.len() == 36 && (1..=300).contains(bytes),
+                handle.len() == 36 && (1..=OUTPUT_BYTES).contains(bytes),
                 "invalid range"
             ),
             Self::List { .. } => {}
@@ -269,6 +292,10 @@ pub enum ToolResult {
     },
     List {
         entries: Vec<String>,
+        truncated: bool,
+    },
+    Grep {
+        hits: Vec<GrepHit>,
         truncated: bool,
     },
     Search {
@@ -303,9 +330,10 @@ impl ToolResult {
             (tool, self),
             (_, Self::Denied)
                 | (Tool::List { .. }, Self::List { .. })
+                | (Tool::Grep { .. }, Self::Grep { .. })
                 | (Tool::Search { .. }, Self::Search { .. })
                 | (Tool::Read { .. }, Self::Read { .. })
-                | (Tool::Patch { .. }, Self::Applied)
+                | (Tool::Create { .. } | Tool::Patch { .. }, Self::Applied)
                 | (
                     Tool::Test { .. }
                         | Tool::PowerShell { .. }
@@ -327,11 +355,20 @@ impl ToolResult {
 pub trait Tools: Send + Sync {
     fn execute(&self, request: &ToolRequest) -> ToolResult;
 
+    fn test_runners(&self) -> Vec<&str> {
+        Vec::new()
+    }
+
     fn prompt_layers(&self) -> String {
         String::new()
     }
 
     fn command_tool(&self, _name: &str) -> bool {
+        false
+    }
+
+    // Optional file capabilities must also be present on the selected worker.
+    fn file_tool(&self, _name: &str) -> bool {
         false
     }
 

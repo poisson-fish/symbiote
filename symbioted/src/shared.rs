@@ -43,6 +43,8 @@ mod prompts;
 #[cfg(any(feature = "gateway", feature = "remote-provider"))]
 mod provider;
 mod relay;
+#[cfg(any(feature = "gateway", feature = "remote-provider"))]
+mod replay;
 #[cfg(feature = "gateway")]
 mod runs;
 #[cfg(feature = "gateway")]

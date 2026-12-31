@@ -19,6 +19,10 @@ pub(super) fn presets() -> Value {
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
         ],
         [
+            "Anthropic Claude · Messages",
+            "https://api.anthropic.com/v1/messages"
+        ],
+        [
             "Anthropic Claude · compatibility API",
             "https://api.anthropic.com/v1"
         ],
@@ -32,6 +36,14 @@ pub(super) fn presets() -> Value {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct RunLimits {
+    // Omitted tokens preserve the original behavior of following the context.
+    tokens: Option<u32>,
+    steps: u32,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Spec {
     endpoint: String,
     destination: String,
@@ -39,8 +51,14 @@ struct Spec {
     context_tokens: u32,
     reply_tokens: u32,
     daily_runs: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_limits: Option<RunLimits>,
     #[serde(default)]
     read: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grep: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    create: Option<bool>,
     #[serde(default)]
     patch: bool,
     #[serde(default)]
@@ -66,12 +84,31 @@ impl Spec {
                 && self.context_tokens <= 1_000_000,
             "Check the destination and limits"
         );
+        let run_tokens = self
+            .run_limits
+            .as_ref()
+            .and_then(|r| r.tokens)
+            .unwrap_or(self.context_tokens);
+        let steps = self
+            .run_limits
+            .as_ref()
+            .map_or(crate::agent::Limits::default().steps, |r| r.steps);
+        ensure!(
+            run_tokens > self.reply_tokens,
+            "Run budget must include space for input"
+        );
         let mut features = vec![];
         if self.read {
             features.push("read");
         }
+        if self.grep == Some(true) {
+            features.push("grep");
+        }
         if self.patch {
             features.push("patch");
+        }
+        if self.create == Some(true) {
+            features.push("create");
         }
         if self.test {
             features.push("test");
@@ -90,7 +127,7 @@ impl Spec {
             "endpoint": self.endpoint, "destination": self.destination, "model": self.model,
             "context_tokens": self.context_tokens, "features": features,
             "outbound": if workspace_data { "workspace" } else { "prompt_only" },
-            "limits": {"reply_tokens": self.reply_tokens, "run_tokens":self.context_tokens}
+            "limits": {"reply_tokens": self.reply_tokens, "run_tokens":run_tokens,"steps":steps}
         });
         if let Some(key) = key {
             profile["secret_file"] = json!(dir.join(Uuid::parse_str(key)?.to_string()));
@@ -230,16 +267,14 @@ pub(super) fn run_policy(
     db: &Connection,
     client: &Client,
     id: &str,
-) -> Result<(String, ApprovalMode)> {
+) -> Result<(String, ApprovalMode, bool)> {
     let (version, raw): (String, String) = db.query_row(
         "SELECT version,config FROM browser_profiles WHERE segment=? AND id=?",
         params![client.segment, id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    Ok((
-        version,
-        serde_json::from_str::<Spec>(&raw)?.command_approval,
-    ))
+    let spec: Spec = serde_json::from_str(&raw)?;
+    Ok((version, spec.command_approval, spec.share_fleet))
 }
 
 pub(super) fn version(db: &Connection, client: &Client, id: &str) -> Result<String> {
@@ -336,7 +371,9 @@ pub(super) fn settings(dir: &Path, db: &Connection, c: &Client) -> Result<Value>
     let upgraded = managed && db.query_row(
         "SELECT EXISTS(SELECT 1 FROM settings WHERE name='machine-providers' AND value='upgraded')",
         [], |r| r.get::<_,bool>(0))?;
-    Ok(json!({"presets":presets(),"profiles":items,"machine_wide":managed,"upgraded":upgraded}))
+    Ok(
+        json!({"presets":presets(),"profiles":items,"machine_wide":managed,"upgraded":upgraded,"run_limits":true,"file_tools":true}),
+    )
 }
 
 #[derive(Deserialize)]
@@ -518,7 +555,7 @@ fn apply_checked(
         )?;
         tx.execute("DELETE FROM browser_profiles WHERE id=?", [&id])?;
     } else {
-        let spec = input.spec.context("Missing configuration")?;
+        let mut spec = input.spec.context("Missing configuration")?;
         let workers = if management::enabled(&tx)? {
             Vec::new()
         } else {
@@ -568,6 +605,13 @@ fn apply_checked(
         }
         if let Some((raw, _, _)) = &existing {
             let old: Spec = serde_json::from_str(raw)?;
+            // An older dashboard cannot edit independent limits. Preserve
+            // them on key rotation or changes to unrelated options.
+            spec.grep = spec.grep.or(old.grep.filter(|_| spec.read));
+            spec.create = spec.create.or(old.create.filter(|_| spec.patch));
+            if spec.run_limits.is_none() {
+                spec.run_limits = old.run_limits;
+            }
             ensure!(
                 old.endpoint == spec.endpoint && old.destination == spec.destination,
                 "Use a new profile for a new endpoint"
@@ -641,6 +685,68 @@ mod tests {
 
     fn apply(dir: &Path, db: &mut Connection, c: &Client, input: Change) -> Result<()> {
         apply_checked(dir, db, c, input, |_| Ok(()))
+    }
+
+    #[test]
+    fn expanded_file_tools_require_both_grants_and_worker_support() -> Result<()> {
+        use crate::protocol::{Effect, ToolRequest, ToolResult, Tools};
+        struct Fixture(bool);
+        impl Tools for Fixture {
+            fn execute(&self, _: &ToolRequest) -> ToolResult {
+                ToolResult::Denied
+            }
+            fn supports(&self, _: Effect) -> bool {
+                true
+            }
+            fn file_tool(&self, _: &str) -> bool {
+                self.0
+            }
+        }
+        let mut spec: Spec = serde_json::from_value(json!({
+            "endpoint":"http://127.0.0.1:11434/v1","destination":"local","model":"test",
+            "context_tokens":8192,"reply_tokens":512,"daily_runs":2,"read":true,"patch":true
+        }))?;
+        let build = |s: &Spec| s.build(Path::new("."), "web-local", None);
+        let old = build(&spec)?.profile.tools(Some(&Fixture(true)));
+        assert!(!old.contains(&"grep") && !old.contains(&"create"));
+        spec.grep = Some(true);
+        spec.create = Some(true);
+        let model = build(&spec)?;
+        assert_eq!(model.profile.tools(Some(&Fixture(false))), old);
+        let names = model.profile.tools(Some(&Fixture(true)));
+        assert!(names.contains(&"grep") && names.contains(&"create"));
+        spec.read = false;
+        assert!(build(&spec).is_err());
+        spec.read = true;
+        spec.patch = false;
+        assert!(build(&spec).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn managed_run_limits_are_independent_and_backwards_compatible() -> Result<()> {
+        use crate::agent::Provider;
+        let mut spec: Spec = serde_json::from_value(json!({
+            "endpoint":"http://127.0.0.1:11434/v1","destination":"local","model":"test",
+            "context_tokens":8192,"reply_tokens":512,"daily_runs":2
+        }))?;
+        let build = |s: &Spec| s.build(Path::new("."), "web-local", None);
+        let original = build(&spec)?;
+        assert_eq!(original.limits().run_tokens, 8192);
+        spec.run_limits = Some(RunLimits {
+            tokens: Some(48_000),
+            steps: 20,
+        });
+        let edited = build(&spec)?;
+        assert_eq!(edited.limits().context_tokens, 8192);
+        assert_eq!(edited.limits().run_tokens, 48_000);
+        assert_eq!(edited.limits().steps, 20);
+        assert_eq!(edited.scope(), original.scope());
+        for (tokens, steps) in [(Some(512), 8), (Some(1_000_001), 8), (None, 0), (None, 33)] {
+            spec.run_limits = Some(RunLimits { tokens, steps });
+            assert!(build(&spec).is_err());
+        }
+        Ok(())
     }
 
     #[test]

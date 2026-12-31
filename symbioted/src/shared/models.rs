@@ -94,6 +94,8 @@ impl Model {
             .iter()
             .map(|feature| match feature {
                 Feature::Read => "read",
+                Feature::Grep => "grep",
+                Feature::Create => "create",
                 Feature::Patch => "patch",
                 Feature::Test => "test",
                 Feature::Host => "host",
@@ -104,6 +106,8 @@ impl Model {
                 Feature::Browser => "browser",
                 Feature::Images => "images",
                 Feature::Compact => "compact",
+                Feature::Anthropic => "anthropic",
+                Feature::Replay => "replay",
             })
             .collect::<Vec<_>>()
             .join(", ");
