@@ -1,7 +1,7 @@
 // Owner opt-in. Browser profiles cannot name a local file, change a file
 // profile or grant worker access. The key goes only to its original URL.
 use super::{api::App, state::Client, *};
-use crate::agent::profile::ChatCompletions;
+use crate::agent::profile::{ChatCompletions, read_credential};
 use axum::{
     Json,
     extract::State,
@@ -286,9 +286,9 @@ pub(super) fn forget(db: &Connection, actor: &str) -> Result<Vec<Uuid>> {
     Ok(keys)
 }
 
-pub(super) fn settings(db: &Connection, c: &Client) -> Result<Value> {
+pub(super) fn settings(dir: &Path, db: &Connection, c: &Client) -> Result<Value> {
     let uid = owner(db, c)?;
-    let mut q = db.prepare("SELECT id,config,key_id IS NOT NULL,version FROM browser_profiles WHERE uid=? AND segment=? ORDER BY id")?;
+    let mut q = db.prepare("SELECT id,config,key_id,version FROM browser_profiles WHERE uid=? AND segment=? ORDER BY id")?;
     let mut items = vec![];
     let mut grants = db.prepare(
         "SELECT w.binding FROM grants g JOIN available_workspaces w ON w.name=g.worker WHERE actor=? AND segment=? AND permission=? ORDER BY worker",
@@ -302,7 +302,16 @@ pub(super) fn settings(db: &Connection, c: &Client) -> Result<Value> {
                 r.get::<_, String>(0)
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        items.push(json!({"id":id, "spec":spec, "workers":workers, "has_key":row.get::<_,bool>(2)?, "version":row.get::<_,String>(3)?}));
+        let key: Option<String> = row.get(2)?;
+        let mut profile = json!({"id":id, "spec":spec, "workers":workers, "has_key":key.is_some(), "version":row.get::<_,String>(3)?});
+        // Only the owner sees this flag. Never send file names, bytes or OS errors.
+        if let Some(key) = key
+            && !Uuid::parse_str(&key)
+                .is_ok_and(|id| read_credential(&dir.join(id.to_string()), None).is_ok())
+        {
+            profile["credential_error"] = json!(true);
+        }
+        items.push(profile);
     }
     Ok(json!({"presets":presets(),"profiles":items}))
 }
@@ -577,7 +586,21 @@ fn apply_checked(
     if (input.remove || new_key.is_some())
         && let Some(file) = old_key
     {
-        fs::remove_file(dir.join(Uuid::parse_str(file)?.to_string()))?;
+        // The change has committed. Cleanup must not report a failed save
+        // or suppress the inventory notification to other browsers.
+        match Uuid::parse_str(file) {
+            Ok(key) => {
+                if let Err(err) = fs::remove_file(dir.join(key.to_string()))
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!(
+                        "Provider saved but retired key cleanup failed: {}",
+                        err.kind()
+                    );
+                }
+            }
+            Err(_) => eprintln!("Provider saved but retired key reference was invalid"),
+        }
     }
     Ok(())
 }
@@ -630,7 +653,7 @@ mod tests {
             "daily_runs":7,"context_tokens":8192}});
         let change = |v: &Value| serde_json::from_value::<Change>(v.clone()).unwrap();
         assert!(apply(dir, &mut db, &sam, change(&input)).is_err());
-        assert!(settings(&db, &sam).is_err());
+        assert!(settings(dir, &db, &sam).is_err());
         let mut terminal = ari.clone();
         terminal.browser = false;
         assert!(apply(dir, &mut db, &terminal, change(&input)).is_err());
@@ -656,7 +679,7 @@ mod tests {
         assert!(!ari.rights(&db, "dev")?.contains("model-web-local"));
         apply(dir, &mut db, &ari, change(&input))?;
         assert!(apply(dir, &mut db, &ari, change(&input)).is_err());
-        let info = settings(&db, &ari)?;
+        let info = settings(dir, &db, &ari)?;
         assert!(!info.to_string().contains("fixture-private-key"));
         assert_eq!(info["profiles"][0]["has_key"], true);
         assert!(resolve(dir, &db, &ari, "web-local").is_ok());
@@ -679,6 +702,24 @@ mod tests {
         assert!(apply(dir, &mut db, &ari, change(&input)).is_err());
         assert!(ari.rights(&db, "dev")?.contains("model-web-local"));
         input["spec"] = info["profiles"][0]["spec"].clone();
+        input["key"] = json!("rotated");
+        apply(dir, &mut db, &ari, change(&input))?;
+        assert!(!key.exists());
+        let key = key_file(&db)?;
+        input["version"] = json!(version(&db, &ari, "web-local")?);
+        // A lost credential must be repairable even though the database
+        // still records a key and cleanup will find no previous file.
+        assert!(info["profiles"][0].get("credential_error").is_none());
+        fs::remove_file(&key)?;
+        let broken = settings(dir, &db, &ari)?;
+        assert_eq!(broken["profiles"][0]["credential_error"], true);
+        assert_eq!(broken["profiles"][0]["workers"], json!(["dev-folder"]));
+        assert!(
+            !broken
+                .to_string()
+                .contains(key.file_name().unwrap().to_str().unwrap())
+        );
+        assert!(resolve(dir, &db, &ari, "web-local").is_err());
         input["key"] = json!("replaced");
         apply(dir, &mut db, &ari, change(&input))?;
         assert!(!key.exists());
@@ -687,7 +728,9 @@ mod tests {
         assert_ne!(version(&db, &ari, "web-local")?, prior);
         assert_eq!(resolve(dir, &db, &ari, "web-local")?.2, binding);
         assert!(apply(dir, &mut db, &ari, change(&input)).is_err());
-        let version = settings(&db, &ari)?["profiles"][0]["version"].clone();
+        let repaired = settings(dir, &db, &ari)?;
+        assert!(repaired["profiles"][0].get("credential_error").is_none());
+        let version = repaired["profiles"][0]["version"].clone();
         apply(
             dir,
             &mut db,

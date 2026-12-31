@@ -1,11 +1,94 @@
 import { createMemo, createSignal, For, Show } from "solid-js"
 import { Pencil, Plus, Trash2 } from "lucide-solid"
 import type { Chat } from "./chat"
-import type { ManagedProfile } from "./model"
+import { providerIssue, type ManagedProfile, type Worker } from "./model"
+
+const keyWarning = "The machine can’t read the saved API key. Edit this provider to replace it."
+
+// Show saved profiles that aren't usable here alongside the real model
+// choices, even when the built-in demo model makes the list nonempty.
+export function WorkspaceProviders(p: { chat: Chat; worker: Worker; compact?: boolean }) {
+  const [busy, setBusy] = createSignal(false)
+  const [error, setError] = createSignal("")
+  const name = () => p.chat.workspaceName(p.worker.worker)
+  const missing = createMemo(() =>
+    p.chat.data()?.provider_settings?.profiles.filter((item) => providerIssue(item, p.worker)),
+  )
+  async function allow(item: ManagedProfile) {
+    if (busy() || providerIssue(item, p.worker) !== "unassigned") return
+    const { id, spec, version } = item
+    const permissions = [
+      spec.read && "read files",
+      spec.patch && "propose edits",
+      spec.test && "run tests",
+      spec.sandbox && "run sandbox commands",
+      spec.host && "run host commands",
+    ].filter(Boolean)
+    const access = permissions.length
+      ? "Subject to workspace permissions, this model can " + permissions.join(", ") + " and receive results."
+      : "This model will receive your messages and attachments."
+    const approval =
+      spec.host || spec.sandbox ? "\nCommand approval mode is " + (spec.command_approval ?? "ask") + "." : ""
+    if (!confirm(`Allow ${id} (${spec.model}) in ${name()}?\n${spec.endpoint}\n${access}${approval}`)) return
+    setError("")
+    setBusy(true)
+    try {
+      await p.chat.configure({ id, spec, version, workers: [...item.workers, p.worker.workspace_id] })
+    } catch (err) {
+      setError((err as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Show when={missing()?.length}>
+      <details open={!p.compact} class="rounded-xl border border-edge p-3 text-[13px]">
+        <summary class="cursor-pointer font-medium text-lilac">
+          Saved providers needing setup in {name()} ({missing()?.length})
+        </summary>
+        <For each={missing()}>
+          {(item) => (
+            <div class="mt-3 flex flex-wrap items-center gap-2 border-t border-edge pt-3">
+              <div class="min-w-0 flex-1">
+                <strong class="block break-all">{item.spec.model}</strong>
+                <span class="break-all text-muted">{item.id}</span>
+              </div>
+              <Show
+                when={providerIssue(item, p.worker) === "unassigned"}
+                fallback={
+                  <p class="w-full text-amber-200">
+                    {item.credential_error
+                      ? keyWarning
+                      : "Assigned but unavailable. Check the agent log and review the profile in Manage providers."}
+                  </p>
+                }
+              >
+                <button
+                  type="button"
+                  class="btn max-w-full truncate"
+                  disabled={!p.chat.ready() || p.chat.sending() || busy()}
+                  onClick={() => void allow(item)}
+                >
+                  Allow in {name()}
+                </button>
+              </Show>
+            </div>
+          )}
+        </For>
+        <Show when={error()}>
+          <p role="alert" class="mt-2 text-amber-200">
+            {error()}
+          </p>
+        </Show>
+      </details>
+    </Show>
+  )
+}
 
 export function ProviderEditor(p: { chat: Chat }) {
   const c = p.chat
   const settings = () => c.data()?.provider_settings
+  const fleet = () => c.fleetStatus?.()
   const labels = createMemo(
     () => new Map(c.workers().map((w) => [w.workspace_id, c.workspaceName(w.worker)])),
   )
@@ -35,11 +118,13 @@ export function ProviderEditor(p: { chat: Chat }) {
       setNotice(
         input.remove
           ? "Provider removed."
-          : bindings().length === 0
-            ? "Saved. Attach a workspace folder under Overview to use this provider for inference."
-            : !spec?.share_fleet && assigned === 0
-              ? "Saved, but no workspaces are selected. Edit this provider to allow it in workspaces or share it across your fleet."
-              : "Saved. Choose the profile in a new session to use it.",
+          : spec?.share_fleet
+            ? "Saved for all your workspaces on this machine. Local chats require an attached folder."
+            : bindings().length === 0
+              ? "Saved without workspace access. Attach a folder, then open its saved providers and choose “Allow in…”"
+              : assigned === 0
+                ? "Saved without workspace access. Choose a folder in the model picker or edit this provider to allow it in a workspace."
+                : "Saved. Choose the profile in a new session to use it.",
       )
     } catch (e) {
       setError((e as Error).message)
@@ -52,9 +137,19 @@ export function ProviderEditor(p: { chat: Chat }) {
   return (
     <div class="space-y-3 text-[13px]">
       <p class="leading-5 text-muted">
-        Private to {c.account.actor} in {c.segment()}. Keys are sent to this machine and stored in private
-        files.
+        Managed by {c.account.actor} in {c.segment()}. Keys stay in private files on this machine.
       </p>
+      <Show when={fleet() === "pending"}>
+        <p role="status" class="text-muted">
+          Updating fleet sharing in Nexus…
+        </p>
+      </Show>
+      <Show when={fleet() === "failed"}>
+        <p role="alert" class="text-amber-200">
+          Nexus hasn’t confirmed fleet sharing. Other machines may see outdated settings. Retrying
+          automatically.
+        </p>
+      </Show>
       <Show when={notice()}>
         <p role="status" class="text-mint">
           {notice()}
@@ -118,7 +213,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                   <div class="min-w-0 flex-1">
                     <div class="flex items-center gap-2 truncate font-medium">
                       <span class="truncate">{item.id}</span>
-                      <Show when={item.spec.share_fleet}>
+                      <Show when={item.spec.share_fleet && !item.credential_error && fleet() === "shared"}>
                         <span class="shrink-0 rounded bg-lilac/15 px-1.5 py-0.5 text-[11px] font-normal text-lilac">
                           Fleet
                         </span>
@@ -132,11 +227,16 @@ export function ProviderEditor(p: { chat: Chat }) {
                     <div class="truncate text-xs text-muted">
                       {item.spec.model} · {item.spec.daily_runs} runs/day
                       {item.spec.share_fleet
-                        ? " · All workspaces & fleet"
+                        ? fleet() === "shared" && !item.credential_error
+                          ? " · All workspaces & fleet"
+                          : " · Fleet sharing requested"
                         : item.workers.length > 0
                           ? ` · ${item.workers.length} ${item.workers.length === 1 ? "workspace" : "workspaces"}`
                           : ""}
                     </div>
+                    <Show when={item.credential_error}>
+                      <p class="mt-1 text-xs text-amber-200">{keyWarning}</p>
+                    </Show>
                   </div>
                   <button type="button" class="btn" disabled={busy()} onClick={() => edit(item)}>
                     <Pencil size={14} /> Edit
@@ -217,6 +317,8 @@ export function ProviderEditor(p: { chat: Chat }) {
                 if (Number(data.get("reply_tokens")) >= Number(data.get("context_tokens")))
                   return setError("Reply tokens must be less than context tokens.")
                 const token = key.value.trim()
+                if (current?.credential_error && !token)
+                  return setError("Enter a replacement API key to save this provider.")
                 if (token && !confirm("Save this key on this machine for " + endpoint + "?")) return
                 key.value = ""
                 void update({
@@ -336,16 +438,24 @@ export function ProviderEditor(p: { chat: Chat }) {
                 </label>
                 <label class="block">
                   API key
+                  <Show when={current?.credential_error}>
+                    <span class="block text-xs text-amber-200">
+                      This machine can’t read the saved key. Enter a replacement to save this profile.
+                    </span>
+                  </Show>
                   <input
                     ref={key}
                     class={input}
                     type="password"
                     autocomplete="new-password"
+                    required={!!current?.credential_error}
                     maxlength="4096"
                     placeholder={
-                      current?.has_key
-                        ? "Leave blank to keep existing key"
-                        : "Optional for unauthenticated endpoints"
+                      current?.credential_error
+                        ? "Enter a replacement key"
+                        : current?.has_key
+                          ? "Leave blank to keep existing key"
+                          : "Optional for unauthenticated endpoints"
                     }
                   />
                 </label>
@@ -458,11 +568,12 @@ export function ProviderEditor(p: { chat: Chat }) {
                   <legend class="pr-2 font-medium">Allow in workspaces</legend>
                   <Show when={bindings().length > 0 && shareFleetOn()}>
                     <p class="text-xs text-muted">
-                      Shared across your fleet — automatically usable in all your workspaces on this machine
-                      and other connected machines.
+                      This enables all your local workspaces. Other machines need Nexus to confirm sharing.
                     </p>
                   </Show>
-                  <Show when={bindings().length > 0 && !shareFleetOn() && current && current.workers.length === 0}>
+                  <Show
+                    when={bindings().length > 0 && !shareFleetOn() && current && current.workers.length === 0}
+                  >
                     <p class="text-xs text-amber-200">
                       Select at least one workspace below (or enable Share across fleet) so this provider
                       appears for inference.
@@ -472,8 +583,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                     each={bindings()}
                     fallback={
                       <p class="text-xs text-muted">
-                        No workspace folders attached yet. Add a folder under Overview to use providers for
-                        inference.
+                        No folders attached. For local chat, add a folder and then allow this provider in it.
                       </p>
                     }
                   >

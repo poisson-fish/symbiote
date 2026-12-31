@@ -104,6 +104,18 @@ fn private_file(path: &Path, workspace: Option<&Path>, limit: u64) -> Result<Vec
     Ok(data)
 }
 
+pub(crate) fn read_credential(path: &Path, workspace: Option<&Path>) -> Result<String> {
+    ensure!(path.is_absolute(), "credential reference must be absolute");
+    let key = String::from_utf8(private_file(path, workspace, 4096)?)
+        .map_err(|_| anyhow::anyhow!("invalid credential file"))?;
+    let key = key.trim();
+    ensure!(
+        !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()),
+        "invalid credential file"
+    );
+    Ok(key.to_owned())
+}
+
 fn http(builder: reqwest::ClientBuilder) -> Result<Client> {
     Ok(builder
         .no_proxy()
@@ -290,19 +302,11 @@ impl ChatCompletions {
             "workspace features require outbound workspace permission"
         );
         config.limits.validate(config.context_tokens)?;
-        let key = if let Some(path) = &config.secret_file {
-            ensure!(path.is_absolute(), "credential reference must be absolute");
-            let key = String::from_utf8(private_file(path, workspace, 4096)?)
-                .map_err(|_| anyhow::anyhow!("invalid credential file"))?;
-            let key = key.trim();
-            ensure!(
-                !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic()),
-                "invalid credential file"
-            );
-            Some(key.to_owned())
-        } else {
-            None
-        };
+        let key = config
+            .secret_file
+            .as_deref()
+            .map(|path| read_credential(path, workspace))
+            .transpose()?;
         let mut trust = None;
         if let Some(path) = &config.ca_file {
             ensure!(

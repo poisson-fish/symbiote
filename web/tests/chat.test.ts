@@ -7,12 +7,14 @@ import {
   bytes,
   canSeeImages,
   prompt,
+  providerIssue,
   routeFor,
   stripPng,
   titleOf,
   updateView,
   type Discovery,
   type Line,
+  type ManagedProfile,
   type Model,
   type Session,
   type Worker,
@@ -44,6 +46,33 @@ const data: Discovery = {
   workers: [worker],
   providers: [{ provider: "gpu", choices: { "gpu/vision": "pinned" } }],
 }
+
+test("saved profiles identify missing workspace access independently of the demo model", () => {
+  const profile: ManagedProfile = {
+    id: "web-private",
+    has_key: true,
+    workers: ["other"],
+    version: "1",
+    spec: {
+      endpoint: "https://example.test/v1",
+      model: "test",
+      destination: "hosted",
+      read: false,
+      usage: false,
+      daily_runs: 100,
+      context_tokens: 8192,
+      reply_tokens: 2048,
+    },
+  }
+  const workspace = { ...worker, models: [{ ...model, selector: "mock" }] }
+  assert.equal(providerIssue(profile, workspace), "unassigned")
+  assert.equal(providerIssue({ ...profile, credential_error: true }, workspace), "credential")
+  assert.equal(providerIssue({ ...profile, workers: [workspace.workspace_id] }, workspace), "unavailable")
+  const shared = { ...profile, spec: { ...profile.spec, share_fleet: true } }
+  assert.equal(providerIssue(shared, workspace), "unavailable")
+  workspace.models.push({ ...model, selector: profile.id })
+  assert.equal(providerIssue(profile, workspace), undefined)
+})
 
 test("a new session requires an online authorized pair and an exact gateway choice", () => {
   const route = routeFor(data, worker, model)!

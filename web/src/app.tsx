@@ -26,7 +26,7 @@ import { createChat, type Chat } from "./chat"
 import { Composer } from "./Composer"
 import { Dialog, type Panel } from "./Dialogs"
 import { gateway } from "./gateway"
-import { titleOf, type Account, type Connect, type Session, type Collection } from "./model"
+import { titleOf, type Account, type Connect, type Session, type Collection, type FleetStatus } from "./model"
 import { Transcript } from "./Transcript"
 import mark from "./mark.png"
 import "./style.css"
@@ -183,6 +183,7 @@ export type ChatHost = {
   switcher: (chat: Chat) => JSX.Element
   workspaceSettings: (worker: string, name: string) => JSX.Element
   addFolder: () => JSX.Element
+  fleetStatus?: () => FleetStatus
   attach: (chat: Chat, account: () => void) => () => void
 }
 
@@ -303,7 +304,13 @@ export function App(props: {
   disconnected?: boolean
   initialDraft?: string
 }) {
-  const c = createChat(props.account, props.connect, () => !!props.disconnected, props.initialDraft)
+  const c = createChat(
+    props.account,
+    props.connect,
+    () => !!props.disconnected,
+    props.initialDraft,
+    props.host?.fleetStatus,
+  )
   const { open: sidebar, setOpen: setSidebar, closeMobile } = props.host?.sidebar ?? createSidebar()
   const [details, setDetails] = createSignal(false)
   const [modal, setModal] = createSignal<{ panel: Panel; space?: Collection; item?: Session }>()
@@ -404,7 +411,8 @@ export function App(props: {
               chat={c}
               host={props.host}
               select={(worker) => {
-                if (!c.open(undefined, "", worker)) return
+                if (!c.id() && !c.worker() && (c.text() || c.files().length)) c.choose(worker)
+                else if (!c.open(undefined, "", worker)) return
                 setFilter("")
                 closeMobile()
                 props.host?.returnToChat()
@@ -604,6 +612,7 @@ export function App(props: {
             gatewayName={props.gatewayName}
             embedded={!!props.host}
             hosted={!!props.host && !props.demo}
+            machine={props.host?.machine}
             {...m}
             chat={c}
             close={close}

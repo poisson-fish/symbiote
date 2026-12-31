@@ -18,7 +18,7 @@ import {
 } from "lucide-solid"
 import { canSeeImages, titleOf, type Session, type Collection } from "./model"
 import type { Chat } from "./chat"
-import { ProviderEditor } from "./ProviderEditor"
+import { ProviderEditor, WorkspaceProviders } from "./ProviderEditor"
 
 export type Panel = "worker" | "model" | "search" | "account" | "share" | "archive" | "space" | "session"
 export function Dialog(props: {
@@ -26,6 +26,7 @@ export function Dialog(props: {
   panel: Panel
   hosted?: boolean
   embedded?: boolean
+  machine?: () => void
   gatewayName?: string
   space?: Collection
   item?: Session
@@ -40,6 +41,8 @@ export function Dialog(props: {
   const [role, setRole] = createSignal("view")
   const [error, setError] = createSignal("")
   const [busy, setBusy] = createSignal(false)
+  const choosingWorkspace = () =>
+    props.panel === "worker" || (props.panel === "model" && !c.worker() && c.workers().length > 0)
   let dialog!: HTMLDialogElement
   onMount(() => dialog.showModal())
   const headings: Record<Panel, string> = {
@@ -105,7 +108,7 @@ export function Dialog(props: {
     >
       <div class="p-5">
         <header class="mb-4 flex items-center justify-between">
-          <h2>{headings[props.panel]}</h2>
+          <h2>{headings[choosingWorkspace() ? "worker" : props.panel]}</h2>
           <button class="icon" title="Close" onClick={props.close}>
             <X size={18} />
           </button>
@@ -115,6 +118,10 @@ export function Dialog(props: {
             <Match when={props.panel === "model" || props.panel === "worker"}>
               <p class="hint">
                 {props.gatewayName || c.data()?.agent_host.origin} · {c.segment()}
+                <Show when={props.panel === "model" && c.worker()}>
+                  {" · "}
+                  {c.workspaceName(c.worker()?.worker)}
+                </Show>
               </p>
               <Show when={props.panel === "model" && c.data()?.provider_settings}>
                 <details class="space-y-3 rounded-xl border border-edge p-3">
@@ -127,59 +134,79 @@ export function Dialog(props: {
                   Changing the destination starts a new session. The current history stays here.
                 </p>
               </Show>
-              <Show when={c.text() || c.files().length}>
+              <Show when={(c.id() || c.group()) && (c.text() || c.files().length)}>
                 <p class="text-amber-200">
                   Starting a new session clears your draft. Check the destination before sending.
                 </p>
               </Show>
+              <Show when={!c.workers().length}>
+                <Show
+                  when={c.data()?.provider_settings}
+                  fallback={<p>No workspaces available. Ask the owner for access.</p>}
+                >
+                  <p>Attach a folder on the chat host, then allow a private provider in that workspace.</p>
+                  <Show when={props.machine}>
+                    <button
+                      class="btn"
+                      onClick={() => {
+                        props.close()
+                        props.machine?.()
+                      }}
+                    >
+                      Open machine settings
+                    </button>
+                  </Show>
+                </Show>
+              </Show>
               <Show
-                when={props.panel === "worker"}
+                when={choosingWorkspace() && c.workers().length}
                 fallback={
-                  <For
-                    each={c.worker()?.models}
-                    fallback={
-                      <p>
-                        {!c.worker()
-                          ? "No workspaces attached on this machine yet. Add a folder in machine settings to use providers for inference."
-                          : (c.data()?.provider_settings?.profiles.length ?? 0) > 0
-                            ? "No providers enabled for this workspace. Open Manage providers above to allow a provider in this workspace or share it across your fleet."
-                            : "No authorized providers in this workspace."}
-                      </p>
-                    }
-                  >
-                    {(model) => (
-                      <button
-                        class="option"
-                        aria-pressed={model.selector === c.profile()}
-                        onClick={() => select(c.worker()!.worker, model.selector)}
-                      >
-                        <Cpu size={18} />
-                        <div class="min-w-0 flex-1">
-                          <strong>{model.model}</strong>
-                          <p>
-                            {model.selector} via {model.provider} · {model.destination} · {model.origin}
-                          </p>
-                          <Show when={!props.embedded}>
+                  <>
+                    <For each={c.worker()?.models}>
+                      {(model) => (
+                        <button
+                          class="option"
+                          aria-pressed={model.selector === c.profile()}
+                          onClick={() => select(c.worker()!.worker, model.selector)}
+                        >
+                          <Cpu size={18} />
+                          <div class="min-w-0 flex-1">
+                            <strong>{model.model}</strong>
                             <p>
-                              {model.context_tokens.toLocaleString()} tokens ·{" "}
-                              {model.outbound.replace("_", " ")} · Billing {model.billing_owner}
+                              {model.selector} via {model.provider} · {model.destination} · {model.origin}
                             </p>
-                            <p>
-                              {model.features
-                                .filter((f) => f !== "images" || canSeeImages(c.worker(), model))
-                                .join(" · ")}
-                            </p>
+                            <Show when={!props.embedded}>
+                              <p>
+                                {model.context_tokens.toLocaleString()} tokens ·{" "}
+                                {model.outbound.replace("_", " ")} · Billing {model.billing_owner}
+                              </p>
+                              <p>
+                                {model.features
+                                  .filter((f) => f !== "images" || canSeeImages(c.worker(), model))
+                                  .join(" · ")}
+                              </p>
+                            </Show>
+                            <Show when={props.embedded}>
+                              <p>
+                                {model.outbound.replace("_", " ")} · Billing {model.billing_owner}
+                              </p>
+                            </Show>
+                          </div>
+                          {model.selector === c.profile() && <Check size={16} />}
+                        </button>
+                      )}
+                    </For>
+                    <Show when={c.worker()}>
+                      {(w) => (
+                        <>
+                          <WorkspaceProviders chat={c} worker={w()} />
+                          <Show when={!w().models.length && !c.data()?.provider_settings?.profiles.length}>
+                            <p>No authorized providers in this workspace.</p>
                           </Show>
-                          <Show when={props.embedded}>
-                            <p>
-                              {model.outbound.replace("_", " ")} · Billing {model.billing_owner}
-                            </p>
-                          </Show>
-                        </div>
-                        {model.selector === c.profile() && <Check size={16} />}
-                      </button>
-                    )}
-                  </For>
+                        </>
+                      )}
+                    </Show>
+                  </>
                 }
               >
                 <input
@@ -200,7 +227,7 @@ export function Dialog(props: {
                   {(w) => (
                     <button
                       class="option"
-                      disabled={!w.online || !w.models.length}
+                      disabled={!w.online || (!w.models.length && !c.data()?.provider_settings)}
                       aria-pressed={w.worker === c.worker()?.worker}
                       onClick={() => select(w.worker)}
                     >

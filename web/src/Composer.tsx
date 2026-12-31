@@ -267,11 +267,15 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
                 ? "Workspace paused"
                 : c.worker() && !c.worker()?.online
                   ? "Workspace offline"
-                  : !c.route()
-                    ? "Select an available provider"
-                    : c.model()?.origin +
-                      " · " +
-                      (c.model()?.outbound === "workspace" ? "Workspace access" : "Prompt only"))}
+                  : !c.worker()
+                    ? c.workers().length
+                      ? "Choose a workspace"
+                      : "No workspaces available"
+                    : !c.route()
+                      ? "Select an available provider"
+                      : c.model()?.origin +
+                        " · " +
+                        (c.model()?.outbound === "workspace" ? "Workspace access" : "Prompt only"))}
         </span>
         <Show
           when={c.size() > 3000 || c.files().length}

@@ -13,6 +13,7 @@ import {
   type Connect,
   type Connection,
   type Discovery,
+  type FleetStatus,
   type Frame,
   type Library,
   type Line,
@@ -28,13 +29,15 @@ export function createChat(
   connect: Connect,
   disconnected: () => boolean = () => false,
   draft = "",
+  fleetStatus?: () => FleetStatus,
 ) {
   const [segment, setSegment] = createSignal(account.segments[0] || "")
   const [library, setLibrary] = createSignal(empty())
   const [data, setData] = createSignal<Discovery>()
   const [id, setId] = createSignal("")
   const [group, setGroup] = createSignal("")
-  const [workerId, setWorkerId] = createSignal("")
+  // null means a draft lost its destination and requires an explicit choice.
+  const [workerId, setWorkerId] = createSignal<string | null>("")
   const [profile, setProfile] = createSignal("")
   const [target, setTarget] = createSignal("")
   const [history, setHistory] = createSignal(false)
@@ -130,11 +133,13 @@ export function createChat(
       setError("Connection interrupted. Check session history before sending again.")
     }
   }
+  const changedDestination = "The workspace or model changed. Confirm your selection before sending."
   function choose(worker: string, selector?: string) {
     setWorkerId(worker)
     setProfile(selector ?? workers().find((w) => w.worker === worker)?.models[0]?.selector ?? "")
     draftChoice = route()?.choice
     draftRoot = route()?.workspace_id
+    if (draftChoice && error() === changedDestination) setError("")
   }
   function select(item?: Session) {
     if (id() !== (item?.session || "")) clearChat()
@@ -142,8 +147,17 @@ export function createChat(
     if (item) {
       setGroup(item.collection || "")
       choose(item.worker, item.profile)
-    } else if (!workerId()) {
-      choose((workers().find((w) => w.online && w.models.length) || workers()[0])?.worker || "")
+    } else if (!worker() && workerId() !== null) {
+      // Retire a detached folder and its collection. Never redirect an
+      // unsent draft to another workspace during a discovery refresh.
+      setGroup("")
+      if (workerId() && (text() || files().length)) {
+        setWorkerId(null)
+        setProfile("")
+        setError(changedDestination)
+      } else {
+        choose((workers().find((w) => w.online && w.models.length) || workers()[0])?.worker || "")
+      }
     }
   }
   async function refreshReview(epoch: number) {
@@ -214,17 +228,17 @@ export function createChat(
       initial = false
       if (wanted && !item) {
         clearChat()
-        setText("")
-        setFiles([])
         setGroup("")
-        setWorkerId("")
-        setError("This session is no longer available.")
+        const hasDraft = text() || files().length
+        setWorkerId(hasDraft ? null : "")
+        setProfile("")
+        setError(hasDraft ? changedDestination : "This session is no longer available.")
       }
       select(item)
       if (!item) {
         if (route()?.choice !== draftChoice || route()?.workspace_id !== draftRoot) {
           setProfile("")
-          setError("The workspace or model changed. Confirm your selection before sending.")
+          setError(changedDestination)
         }
         setReady(true)
         setStatus("")
@@ -255,7 +269,7 @@ export function createChat(
       setGroup(collection)
       setId(item?.session || "")
       if (!item) {
-        const source = spaces().find((w) => w.id === collection)?.worker || worker || workerId()
+        const source = spaces().find((w) => w.id === collection)?.worker || worker || workerId() || ""
         choose(source, selector ?? (source === workerId() && model() ? profile() : undefined))
       }
       void reload(item?.session || "")
@@ -344,9 +358,9 @@ export function createChat(
   }
   createEffect(() => {
     const key = section(),
-      source = workerId()
+      source = workerId() || ""
     setReport("")
-    if (!ready() || !key || !id()) return
+    if (!ready() || !key || !id() || !source) return
     let stopped = false,
       timer: number
     async function poll() {
@@ -418,6 +432,7 @@ export function createChat(
   })
   return {
     account,
+    fleetStatus,
     segment,
     switchSegment,
     spaces,

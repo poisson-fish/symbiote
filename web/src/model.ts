@@ -30,6 +30,7 @@ export interface Worker {
 export interface ManagedProfile {
   id: string
   has_key: boolean
+  credential_error?: boolean
   workers: string[]
   version: string
   spec: {
@@ -49,6 +50,17 @@ export interface ManagedProfile {
     reply_tokens: number
   }
 }
+// Missing profiles are only shown to their owner, separately from selectable
+// models. A grant cannot repair an unreadable credential or an invalid profile.
+export function providerIssue(profile: ManagedProfile, worker: Worker) {
+  if (worker.models.some((model) => model.selector === profile.id)) return
+  if (profile.credential_error) return "credential"
+  if (profile.spec.share_fleet || profile.workers.includes(worker.workspace_id)) return "unavailable"
+  return "unassigned"
+}
+
+export type FleetStatus = "pending" | "failed" | "shared" | "local"
+
 export interface Discovery {
   hosting?: boolean
   provider_settings?: {

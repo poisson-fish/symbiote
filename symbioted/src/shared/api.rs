@@ -794,7 +794,7 @@ fn discovery_page(
     if after.is_none()
         && c.browser
         && app.cfg.browser_providers
-        && let Ok(mut settings) = browser_profiles::settings(db, c)
+        && let Ok(mut settings) = browser_profiles::settings(&app.dir, db, c)
     {
         settings["publications"] = json!(
             browser_profiles::publications(app, db, c)
