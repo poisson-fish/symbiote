@@ -78,6 +78,9 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
     collections,
     sessions: titles.map((title, i) => ({
       session: "sample-" + i,
+      owned: true,
+      generation: 0,
+      latest: "sample-run-" + i,
       approval: { version: 1, profile: "restricted" },
       title,
       collection: collections[i % 3].id,
@@ -123,7 +126,7 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
   for (const [i, s] of library.sessions.entries()) {
     const lines: Line[] = []
     function push(label: Line["label"], text: string) {
-      lines.push({ label, text, sequence: lines.length + 1 })
+      lines.push({ label, text, sequence: lines.length + 1, run: s.latest! })
     }
     push("Request", replies[i][0])
     lines[0].turn = { actor: account.actor, profile: "restricted" }
@@ -135,7 +138,7 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
         profile: "restricted",
         target: s.worker,
         call: "demo-test",
-        run: "demo-run",
+        run: s.latest!,
         tool: "test",
         requested: time,
         expires: time + 60000,
@@ -183,8 +186,13 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
   const cursors = new Map<string, number>()
   function add(id: string, label: Line["label"], text: string) {
     const lines = history.get(id)!
-    lines.push({ label, text, sequence: lines.length + 1 })
-    library.sessions.find((s) => s.session === id)!.active = label !== "Run"
+    const item = library.sessions.find((s) => s.session === id)!
+    const turn =
+      label === "Request" && item.approval
+        ? { actor: account.actor, profile: item.approval.profile }
+        : undefined
+    lines.push({ label, text, sequence: lines.length + 1, run: item.latest!, turn })
+    item.active = label !== "Run"
     listeners.forEach((fn) => fn())
   }
   const connect: Connect = (_, signal) => ({
@@ -196,7 +204,16 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
     },
     async open(route) {
       const session = crypto.randomUUID()
-      library.sessions.unshift({ ...route, session, manage: false, writable: true, active: false })
+      library.sessions.unshift({
+        ...route,
+        session,
+        manage: false,
+        writable: true,
+        active: false,
+        owned: true,
+        generation: 0,
+        latest: null,
+      })
       history.set(session, [])
       return session
     },
@@ -207,6 +224,13 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
         return { id }
       }
       if (change.op === "rename") collections.find((w) => w.id === change.id)!.label = change.label
+      if (change.op === "delete") {
+        const s = library.sessions.find((s) => s.session === change.session)
+        if (!s?.owned || s.active || s.latest !== change.latest) throw Error("Session changed.")
+        library.sessions.splice(library.sessions.indexOf(s), 1)
+        history.delete(s.session)
+        cursors.delete(s.session)
+      }
       if (change.op === "remove") {
         collections.splice(
           collections.findIndex((w) => w.id === change.id),
@@ -247,11 +271,28 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
       listeners.forEach((fn) => fn())
       return item.approval
     },
-    async send(id, text, _, image) {
+    async send(id, message, _, image) {
       const s = library.sessions.find((s) => s.session === id)!
+      if (s.active) throw Error("Session busy.")
+      let text: string
+      if (typeof message === "string") text = message
+      else {
+        const lines = history.get(id)!
+        const first = lines[message.sequence - 1]
+        if (first?.label !== "Request" || first.run !== message.run || s.latest !== message.latest)
+          throw Error("Session changed.")
+        text = message.text ?? first.text
+        const removed = lines.splice(message.sequence - 1)
+        for (const line of removed) {
+          if (line.change) lines.push({ ...line, sequence: lines.length + 1 })
+        }
+        if (!lines.some((line) => line.label === "Request")) delete s.preview
+        s.generation = (s.generation ?? 0) + 1
+      }
+      const run = crypto.randomUUID()
+      s.latest = run
       s.preview ||= text.split("\n")[0].slice(0, 64)
       add(id, "Request", text)
-      if (s.approval) history.get(id)!.at(-1)!.turn = { actor: account.actor, profile: s.approval.profile }
       const reply =
         "**Local demo** · " +
         (image ? "Image received in memory. " : "") +
@@ -259,9 +300,9 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
         text
       const chunks = reply.match(/[\s\S]{1,12}/g)!
       const timer = setInterval(() => {
-        if (!s.active || !chunks.length) {
+        if (!s.active || s.latest !== run || !chunks.length) {
           clearInterval(timer)
-          if (s.active) add(id, "Run", "Complete · 0 model calls · 1600 ms")
+          if (s.active && s.latest === run) add(id, "Run", "Complete · 0 model calls · 1600 ms")
         } else add(id, "Assistant", chunks.shift()!)
       }, 100)
     },
@@ -269,6 +310,7 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
       const id = session.session
       let cursor = reset ? 0 : cursors.get(id) || 0
       function emit() {
+        if (library.sessions.find((s) => s.session === id)?.generation !== session.generation) return
         for (const line of history.get(id)!.slice(cursor)) {
           receive({ ...line, active: line.label !== "Run" && line.label !== "Profile" })
           cursors.set(id, ++cursor)

@@ -62,6 +62,17 @@ pub enum Selection {
     Id(SessionId),
 }
 
+/// Both ends of the range the user saw. An omitted edit reuses the exact
+/// saved prompt, including any text escaped for display by the client.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnRevision {
+    pub sequence: u64,
+    pub run: RunId,
+    pub latest: RunId,
+    pub text: Option<String>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
@@ -82,6 +93,14 @@ pub enum Command {
         session: SessionId,
         request: RequestId,
         text: String,
+    },
+    Revise {
+        session: SessionId,
+        request: RequestId,
+        revision: TurnRevision,
+        approval_version: Option<i64>,
+        approval_timeout_seconds: Option<u32>,
+        tool_call_limit: Option<u32>,
     },
     Decide {
         session: SessionId,

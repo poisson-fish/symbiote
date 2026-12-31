@@ -401,13 +401,14 @@ impl Connection {
         }
         protocol::receive(&mut limited(res)?.as_slice())?.context("empty reply")
     }
-    fn events(&self, id: SessionId, after: u64) -> Result<Response> {
+    fn events(&self, id: SessionId, after: u64, generation: Option<u64>) -> Result<Response> {
         let res = self
             .http
             .get(format!(
                 "{}/v1/events?session={id}&after={after}",
                 self.origin
             ))
+            .query(&[("generation", generation)])
             .bearer_auth(&self.token)
             .timeout(Duration::from_secs(70))
             .send()?;
@@ -423,6 +424,11 @@ impl Connection {
     ) -> Result<()> {
         let (scope, _) = target(&response)?;
         let scope = scope.map(str::to_owned);
+        let generation = response
+            .headers()
+            .get("x-symbiote-generation")
+            .map(|value| value.to_str()?.parse().map_err(anyhow::Error::from))
+            .transpose()?;
         let mut cursor = 0;
         let mut ready = false;
         let mut last_call = None;
@@ -462,7 +468,7 @@ impl Connection {
                 }
                 protocol::send(out.lock().unwrap().as_ref().context("closed")?, &reply)?;
             }
-            response = self.events(id, cursor)?;
+            response = self.events(id, cursor, generation)?;
             let (current, destination) = target(&response)?;
             ensure!(current == scope, "session scope changed");
             protocol::send(
@@ -575,7 +581,7 @@ pub fn run(opts: Options) -> Result<()> {
     if let (Some(store), Some(host)) = (&store, &host) {
         store.remember(session, &host.id)?;
     }
-    let response = conn.events(session, 0)?;
+    let response = conn.events(session, 0, None)?;
     let ([actor, segment, worker], destination) = target(&response)?;
     let owner = format!("{actor} / {segment}");
     let worker = PathBuf::from(worker);

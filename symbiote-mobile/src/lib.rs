@@ -26,6 +26,7 @@ pub struct Mobile {
     session: Session,
     id: Option<SessionId>,
     after: u64,
+    generation: u64,
     active: bool,
     transcript: String,
     assistant: bool,
@@ -71,13 +72,21 @@ impl Mobile {
         if let Some(id) = self.id {
             return Ok(self.request(
                 "sync",
-                &format!("/v1/sync?session={id}&after={}", self.after),
+                &format!(
+                    "/v1/sync?session={id}&after={}&generation={}",
+                    self.after, self.generation
+                ),
                 Value::Null,
             ));
         }
         Ok(self.request("list", "/v1/sessions", Value::Null))
     }
     fn sync(&mut self, body: &Value) -> Result<Value> {
+        if body["reset"] == true {
+            self.open(self.id)?;
+            return self.poll();
+        }
+        self.generation = body["generation"].as_u64().unwrap_or(0);
         if let Some(label) = body["target"].as_str() {
             self.target = label.into()
         }
@@ -310,6 +319,7 @@ impl Mobile {
     fn open(&mut self, id: Option<SessionId>) -> Result<()> {
         self.id = id;
         self.after = 0;
+        self.generation = 0;
         self.proposal = None;
         self.transcript.clear();
         self.assistant = false;
@@ -400,6 +410,31 @@ mod tests {
             "expires_ms":now()+10000,"action":{"tool":"test","argv":["python3"]},
             "review":{"revision":"rev","policy":"fixture","detail":"review"}})),
         )
+    }
+
+    #[test]
+    fn changed_transcript_drops_old_cursor_and_review() {
+        let mut app = Mobile::default();
+        let review = active(&mut app);
+        assert_eq!(app.step(review)["review"]["call"], CALL);
+        let sync = app.step(json!({"op":"tick"}));
+        let reset = app.step(reply(&sync, json!({"reset":true})));
+        assert_eq!(reset["transcript"], "");
+        assert!(reset["review"].is_null());
+        assert!(
+            reset["request"]["url"]
+                .as_str()
+                .unwrap()
+                .contains("after=0")
+        );
+        app.step(reply(&reset, json!({"frames":[],"generation":3})));
+        let next = app.step(json!({"op":"tick"}));
+        assert!(
+            next["request"]["url"]
+                .as_str()
+                .unwrap()
+                .contains("generation=3")
+        );
     }
 
     #[test]

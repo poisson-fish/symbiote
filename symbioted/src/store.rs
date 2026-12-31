@@ -162,19 +162,14 @@ impl Store {
     }
 
     pub fn submit(&mut self, request: RequestId, text: String) -> Result<Submission> {
-        self.submit_checked(request, text, |_, _| Ok(()))
+        self.submit_checked(request, |_, _| Ok(text))
     }
 
     pub(crate) fn submit_checked(
         &mut self,
         request: RequestId,
-        text: String,
-        check: impl FnOnce(&Connection, RunId) -> Result<()>,
+        prepare: impl FnOnce(&Connection, RunId) -> Result<String>,
     ) -> Result<Submission> {
-        ensure!(
-            !text.trim().is_empty() && text.len() <= MAX_PROMPT,
-            "invalid prompt"
-        );
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -197,7 +192,11 @@ impl Store {
             "INSERT INTO runs(id,session,request) VALUES (?1,?2,?3)",
             params![run.to_string(), self.id.to_string(), request.to_string()],
         )?;
-        check(&tx, run)?;
+        let text = prepare(&tx, run)?;
+        ensure!(
+            !text.trim().is_empty() && text.len() <= MAX_PROMPT,
+            "invalid prompt"
+        );
         let event = insert(&tx, self.id, run, EventKind::User { request, text })?;
         tx.commit()?;
         Ok(Submission::Started(event))
@@ -306,9 +305,18 @@ impl Store {
     // completed after the immutable transcript stopped. Never read arguments
     // or worker results to fill the gap.
     pub(crate) fn recover_history(&self, history: &mut crate::agent::History) -> Result<()> {
+        Self::recover_history_on(&self.db, self.id, self._lock.is_none(), history)
+    }
+
+    pub(crate) fn recover_history_on(
+        db: &Connection,
+        session: SessionId,
+        shared: bool,
+        history: &mut crate::agent::History,
+    ) -> Result<()> {
         // Only shared stores have worker receipts. Bind each receipt to
         // the immutable workspace identity of the original session.
-        let sql = if self._lock.is_none() {
+        let sql = if shared {
             "SELECT CASE WHEN a.decision!='approved' THEN 'denied'
                          WHEN a.outcome='retrieved' THEN a.outcome ELSE c.status END
              FROM approvals a JOIN runs r ON r.id=a.run
@@ -322,11 +330,10 @@ impl Store {
              WHERE a.call=?1 AND a.run=?2 AND r.session=?3 AND r.finished=1"
         };
         history.recover(|run, call| {
-            let receipt = self
-                .db
+            let receipt = db
                 .query_row(
                     sql,
-                    params![call.to_string(), run.to_string(), self.id.to_string()],
+                    params![call.to_string(), run.to_string(), session.to_string()],
                     |row| row.get::<_, Option<String>>(0),
                 )
                 .optional()?;

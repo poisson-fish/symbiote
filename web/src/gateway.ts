@@ -124,12 +124,21 @@ export function chatConnection(
       async saveApprovals(settings, confirm_turbo) {
         return (await api("approval-settings", JSON.stringify({ settings, confirm_turbo }))).json()
       },
-      async send(session, text, choice, image, approval_version, approval_timeout_seconds, tool_call_limit) {
+      async send(
+        session,
+        message,
+        choice,
+        image,
+        approval_version,
+        approval_timeout_seconds,
+        tool_call_limit,
+      ) {
         const cmd = wire({
-          op: "submit",
+          ...(typeof message === "string"
+            ? { op: "submit", text: message }
+            : { op: "revise", revision: message }),
           session,
           request: crypto.randomUUID(),
-          text,
           approval_version,
           approval_timeout_seconds,
           tool_call_limit,
@@ -159,7 +168,12 @@ export function chatConnection(
           const started = performance.now()
           const audit = item.approval !== undefined
           const response = await api(
-            "events?session=" + id + "&after=" + cursor + (audit ? "&audit=" + auditCursor : ""),
+            "events?session=" +
+              id +
+              "&after=" +
+              cursor +
+              (audit ? "&audit=" + auditCursor : "") +
+              (item.generation !== undefined ? "&generation=" + item.generation : ""),
           )
           const target = response.headers.get("x-symbiote-target")
           const prefix = [account.actor, segment, item.worker, ""].join(" / ")

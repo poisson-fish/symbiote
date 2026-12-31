@@ -203,12 +203,17 @@ pub(super) struct TurnOptions {
     pub timeout_seconds: Option<u32>,
 }
 
+pub(super) enum Prompt {
+    New(String),
+    Revise(TurnRevision),
+}
+
 pub(super) fn submit(
     app: &Arc<App>,
     client: Client,
     id: SessionId,
     request: RequestId,
-    text: String,
+    prompt_input: Prompt,
     image: Option<(&str, &[u8])>,
     options: TurnOptions,
 ) -> Result<Reply> {
@@ -289,7 +294,7 @@ pub(super) fn submit(
     let mut approval_profile = None;
     let mut timeout = options.timeout_seconds;
     let mut tool_call_limit = options.tool_call_limit;
-    let event = match store.submit_checked(request, text.clone(), |db, run| {
+    let event = match store.submit_checked(request, |db, run| {
         Scope::load(db, &client, id, true)?;
         approval_profile = super::approvals::pin(db, &client, id, run, options.version)?;
         // Hosted clients supply the Nexus preference. Direct and terminal
@@ -332,11 +337,17 @@ pub(super) fn submit(
             "INSERT INTO turns VALUES(?,?,?,?,?)",
             params![run.to_string(), client.actor, client.id, scope.profile, day],
         )?;
-        Ok(())
+        match prompt_input {
+            Prompt::New(text) => Ok(text),
+            Prompt::Revise(revision) => super::chat::revise(db, &client, id, revision),
+        }
     })? {
         Submission::Busy => bail!("busy"),
         Submission::Duplicate(run) => return Ok(Reply::Duplicate { run }),
         Submission::Started(event) => event,
+    };
+    let EventKind::User { text, .. } = event.kind else {
+        unreachable!("submission always creates a user event")
     };
     let tool_call_limit = tool_call_limit.context("missing tool call limit")?;
     let run = Arc::new(Live {

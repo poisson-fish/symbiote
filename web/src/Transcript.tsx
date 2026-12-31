@@ -8,7 +8,7 @@ import {
   type Approval as ApprovalRecord,
   type ProfileChange,
 } from "./approvals"
-import { createEffect, createMemo, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, Index, on, onCleanup, onMount, Show } from "solid-js"
 import {
   ArrowDown,
   Brain,
@@ -18,6 +18,7 @@ import {
   CircleAlert,
   FileSearch,
   FolderSearch,
+  MessageSquarePlus,
   Pencil,
   RotateCcw,
   ShieldCheck,
@@ -26,7 +27,7 @@ import {
 } from "lucide-solid"
 import type { Chat } from "./chat"
 import { CopyButton, Markdown } from "./Markdown"
-import { turns, type Block, type Line, type Review } from "./model"
+import { bytes, limit, turns, type Block, type Line, type Review, type TurnRevision } from "./model"
 import mark from "./mark.png"
 
 function stepName(line: Line) {
@@ -299,6 +300,72 @@ function ProfileEvent(props: { entry: ProfileChange }) {
   )
 }
 
+function revisionWarning(c: Chat, target: TurnRevision) {
+  return [
+    target.run !== target.latest && "All later messages will be removed for everyone.",
+    !c.chatOnly() &&
+      c.model()?.outbound === "workspace" &&
+      "Tools may run again. Previous actions won’t be undone.",
+    c.images() && "Only saved text will be sent. Images aren’t stored.",
+  ]
+    .filter(Boolean)
+    .join(" ")
+}
+
+function EditMessage(props: { chat: Chat; target: TurnRevision; original: string; close: () => void }) {
+  const c = props.chat
+  const [text, setText] = createSignal(props.original)
+  const size = () => bytes(text())
+  const valid = () => !c.blocked() && !c.active() && !!text().trim() && size() <= limit
+  let field!: HTMLTextAreaElement
+  onMount(() => field.focus())
+  async function submit() {
+    if (valid() && (await c.send({ ...props.target, text: text() }))) props.close()
+  }
+  return (
+    <form
+      class="w-full rounded-2xl border border-edge bg-panel p-3 focus-within:border-lilac"
+      onSubmit={(e) => {
+        e.preventDefault()
+        void submit()
+      }}
+    >
+      <textarea
+        ref={field}
+        aria-label="Edit message"
+        class="block max-h-64 min-h-16 w-full field-sizing-content p-1 text-[15px] leading-relaxed"
+        value={text()}
+        disabled={c.sending()}
+        onInput={(e) => setText(e.currentTarget.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Escape") {
+            e.stopPropagation()
+            props.close()
+          }
+          if (e.key === "Enter" && (e.metaKey || e.ctrlKey) && !e.isComposing) {
+            e.preventDefault()
+            void submit()
+          }
+        }}
+      />
+      <p class="my-2 text-xs leading-5 text-muted">
+        This replaces the message and its reply. {revisionWarning(c, props.target)}
+      </p>
+      <div class="flex flex-wrap items-center justify-end gap-2">
+        <span class="mr-auto text-xs text-muted max-sm:w-full" classList={{ "text-rose-300": size() > limit }}>
+          {size()} / {limit} bytes
+        </span>
+        <button class="btn" type="button" disabled={c.sending()} onClick={props.close}>
+          Cancel
+        </button>
+        <button class="primary" disabled={!valid()}>
+          Save &amp; regenerate
+        </button>
+      </div>
+    </form>
+  )
+}
+
 const suggestions = [
   {
     icon: FolderSearch,
@@ -325,6 +392,13 @@ export function Transcript(props: { chat: Chat; draft: (text: string) => void; p
   const c = props.chat
   const list = createMemo(() => turns(c.lines(), c.active()))
   const [bottom, setBottom] = createSignal(true)
+  const [editing, setEditing] = createSignal<TurnRevision>()
+  const generation = createMemo(() => c.session()?.generation)
+  createEffect(on([c.id, generation], () => setEditing(undefined)))
+  function regenerate(target: TurnRevision) {
+    const warning = revisionWarning(c, target)
+    if (!warning || confirm("Replace this reply with a new one? " + warning)) void c.send(target)
+  }
   let scroll!: HTMLDivElement
   let anchor: { id: string; offset: number } | undefined
   function follow() {
@@ -423,6 +497,7 @@ export function Transcript(props: { chat: Chat; draft: (text: string) => void; p
                   }
                   const running = () => i === list().length - 1 && c.active()
                   const reuse = () => props.draft(turn().request?.text || "")
+                  const target = () => c.revision(turn().request)
                   const failed = () => turn().end && !turn().end?.text.startsWith("Complete")
                   return (
                     <Show
@@ -435,24 +510,41 @@ export function Transcript(props: { chat: Chat; draft: (text: string) => void; p
                                 data-kind="Request"
                                 class="group mb-7 flex items-center justify-end gap-2"
                               >
-                                <button
-                                  class="icon opacity-0 group-hover:opacity-100 focus-visible:opacity-100 max-sm:hidden"
-                                  disabled={c.blocked() || c.active()}
-                                  title="Edit in composer"
-                                  onClick={reuse}
-                                >
-                                  <Pencil size={14} />
-                                </button>
-                                <div class="min-w-0 max-w-[84%] max-sm:max-w-[94%]">
-                                  <Show when={request().turn}>
-                                    {(t) => (
-                                      <div class="mb-1.5 text-right text-xs text-muted">
-                                        {t().actor} · {revisionName(t().profile)}
+                                <Show
+                                  when={editing()?.run === request().run && editing()}
+                                  fallback={
+                                    <>
+                                      <Show when={target() && !editing()}>
+                                        <button
+                                          class="icon"
+                                          title="Edit message"
+                                          onClick={() => setEditing(target())}
+                                        >
+                                          <Pencil size={15} />
+                                        </button>
+                                      </Show>
+                                      <div class="min-w-0 max-w-[84%] max-sm:max-w-[94%]">
+                                        <Show when={request().turn}>
+                                          {(t) => (
+                                            <div class="mb-1.5 text-right text-xs text-muted">
+                                              {t().actor} · {revisionName(t().profile)}
+                                            </div>
+                                          )}
+                                        </Show>
+                                        <div class="bubble">{request().text}</div>
                                       </div>
-                                    )}
-                                  </Show>
-                                  <div class="bubble">{request().text}</div>
-                                </div>
+                                    </>
+                                  }
+                                >
+                                  {(selected) => (
+                                    <EditMessage
+                                      chat={c}
+                                      target={selected()}
+                                      original={request().text}
+                                      close={() => setEditing(undefined)}
+                                    />
+                                  )}
+                                </Show>
                               </article>
                             )}
                           </Show>
@@ -481,9 +573,20 @@ export function Transcript(props: { chat: Chat; draft: (text: string) => void; p
                                   <Show when={answer()}>
                                     <CopyButton text={answer()} />
                                   </Show>
-                                  <Show when={turn().request && !c.blocked() && !c.active()}>
+                                  <Show when={turn().request && !c.blocked() && !c.active() && !editing()}>
+                                    <Show when={target()}>
+                                      {(revision) => (
+                                        <button
+                                          class="icon"
+                                          title="Regenerate response"
+                                          onClick={() => regenerate(revision())}
+                                        >
+                                          <RotateCcw size={15} />
+                                        </button>
+                                      )}
+                                    </Show>
                                     <button class="icon" title="Reuse prompt in composer" onClick={reuse}>
-                                      <RotateCcw size={15} />
+                                      <MessageSquarePlus size={15} />
                                     </button>
                                   </Show>
                                   <span class="mx-1.5 h-3 w-px bg-edge" />

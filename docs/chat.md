@@ -47,10 +47,21 @@ The gateway root opens the most recent accessible, unarchived conversation unles
 - The paperclip, paste and drag-and-drop accept up to eight attachments. UTF-8 files become prompt text, including their names. The entire prompt must fit in 4,096 UTF-8 bytes. File text is stored in history and visible to authorized readers. This does not write files to the worker.
 - An [image-enabled enrolled provider and image grant](gateway.md#send-a-png-and-reuse-context) allow one PNG, JPEG or WebP per turn. The browser decodes one frame, flattens transparency onto white, scales down to the gateway dimensions if needed and strips metadata. Preview the converted image by clicking the chip. The input limit is 8 MiB and the resulting PNG must fit in 2 MiB. The provider receives it on every call in that turn. The image is absent from replay and downloads.
 - **Agent activity** groups consecutive tool calls and their results. Progress messages appear inline as they stream. Each message starts a new group for the calls that follow. If a message starts with a public `<think>` block, expand **Thinking** to read it. **Session details** shows usage and authorized worker inspection. The square button requests cancellation. A request for approval shows the live target, command or diff and keeps its deadline across browser reloads.
-- **Search sessions** searches the current segment’s recent titles, workspace names, model selectors and IDs. Use session options to rename, pin, archive, move between collections in a workspace or download the visible history. Sharing requires owner and manage access. Titles and collections stay private.
+- **Search sessions** searches the current segment’s recent titles, workspace names, model selectors and IDs. Use **Session options** to rename, pin, move between collections in a workspace or download the visible history. Sharing requires owner and manage access. Titles and collections stay private.
 - Assistant messages support Markdown, fenced code, tables and LaTeX with dollar or backslash delimiters. Marked supplies tokens to Solid components. KaTeX emits MathML in untrusted mode. Raw HTML, remote images, unsafe links and tool output stay inert.
 
 The gateway returns up to 256 recent sessions. The browser keeps the latest 200 activity entries after merging adjacent text fragments. Chat history stays on the gateway. Nexus keeps a non-exportable browser key and the approved gateway fingerprint in site storage. It also remembers the selected gateway in the tab. No action is queued or automatically resubmitted after a disconnect. If sending was interrupted, verify the session before trying again.
+
+## Manage sessions and revise replies
+
+Open **Session options** in the header or use the **…** beside a session in the sidebar.
+
+- **Archive session** hides it from your recent sessions. Open **Archived** to read it or use **Restore session** to bring it back. Other people keep their own lists.
+- **Delete session** permanently removes the conversation and access for everyone after confirmation. Only the session owner can delete it. Wait for any running turn to finish or cancel it first. The gateway retains usage, approval and tool execution records.
+
+On an updated gateway, use the pencil beside your message to **Edit message**, then **Save & regenerate**. Use **Regenerate response** below a reply to run the saved prompt again. Both replace the reply in this session and remove all later messages. In a shared chat you can only replace your own turns, and only when no one else has contributed a later turn. **Reuse prompt in composer** lets you send a separate follow-up instead.
+
+The new turn uses the session’s model, your current approval profile and the earlier conversation. Attached text is part of the prompt. Images are never saved for regeneration. Tools can run again and provider usage counts again. Editing, regenerating and deleting do not undo changes made to files or external services.
 
 ## Approval profiles
 

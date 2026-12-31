@@ -8,6 +8,7 @@ import {
   nextProfile,
   limit,
   prompt,
+  revisionTargets,
   routeFor,
   updateView,
   type Account,
@@ -22,6 +23,7 @@ import {
   type Line,
   type Review,
   type Session,
+  type TurnRevision,
 } from "./model"
 
 const empty = (): Library => ({ sessions: [], collections: [] })
@@ -112,6 +114,13 @@ export function createChat(
     !!text().trim() &&
     size() <= limit &&
     (images() || files().every((f) => !f.image))
+  const revisions = createMemo(() =>
+    !blocked() && !active() && session()?.generation !== undefined
+      ? revisionTargets(lines(), account.actor)
+      : new Map<string, TurnRevision>(),
+  )
+  const revision = (request?: Line) => (request?.run ? revisions().get(request.run) : undefined)
+  let streamGeneration: number | undefined
   let connection: Connection, controller: AbortController | undefined, retry: number | undefined
   let configuring = false
   let version = 0,
@@ -129,6 +138,7 @@ export function createChat(
   }
   function clearChat() {
     reset = true
+    streamGeneration = undefined
     clearReview()
     setActive(false)
     setHistory(false)
@@ -238,7 +248,9 @@ export function createChat(
         const preview = event.text.split("\n")[0].slice(0, 70)
         setLibrary((prev) => ({
           ...prev,
-          sessions: prev.sessions.map((s) => (s.session === id() && !s.preview ? { ...s, preview } : s)),
+          sessions: prev.sessions.map((s) =>
+            s.session === id() ? { ...s, latest: event.run, preview: s.preview || preview } : s,
+          ),
         }))
       }
     }
@@ -299,18 +311,24 @@ export function createChat(
         setStatus("")
         return
       }
+      // A replacement reuses event numbers. Never append the new reply to
+      // an old transcript, including when another tab made the edit.
+      if (!reset && item.generation !== streamGeneration) clearChat()
+      streamGeneration = item.generation
       const stream = connection.stream(item, reset, (e) => receive(e, epoch))
       reset = false
       await stream
     } catch {
-      if (epoch !== version) return
+      if (epoch !== version || sending()) return
       clearChat()
       setLibrary(empty())
       setData(undefined)
     }
-    if (epoch === version) {
+    // A successful revision or deletion can close the old stream before
+    // its POST returns. The sender will refresh after the response.
+    if (epoch === version && !sending()) {
       pause()
-      retry = window.setTimeout(() => void reload(wanted), 1000)
+      retry = window.setTimeout(() => void reload(), 1000)
     }
   }
   function open(item?: Session, collection = "", worker = "", selector?: string) {
@@ -348,6 +366,20 @@ export function createChat(
   async function change(change: Change) {
     if (!ready()) throw Error("Reconnect first.")
     const epoch = version
+    if (change.op === "delete" && change.session === id()) {
+      if (sending() || active()) throw Error("Wait for the turn to finish.")
+      setSending(true)
+      try {
+        await connection.change(change)
+        if (epoch === version) leaveSession()
+      } finally {
+        if (epoch === version) {
+          setSending(false)
+          void reload()
+        }
+      }
+      return
+    }
     const result = await connection.change(change)
     if (epoch !== version) return
     const list = await connection.list()
@@ -357,8 +389,20 @@ export function createChat(
     else if (!spaces().some((w) => w.id === group())) setGroup("")
     return result.id
   }
+  function leaveSession() {
+    // Keep any unsent draft, attachments, destination and approval policy.
+    const policy = text() || files().length ? approval() : undefined
+    clearChat()
+    setId("")
+    setDraftApproval(policy)
+    setError("")
+  }
   async function edit(item: Session, changes: Partial<Session>) {
     await change(updateView(item, changes))
+    if (changes.archived && id() === item.session && session()?.archived && !sending()) {
+      leaveSession()
+      void reload()
+    }
   }
   function updateSelection(selected: string, approval: Selection) {
     setLibrary((prev) => ({
@@ -406,12 +450,20 @@ export function createChat(
     setRecords(new AuditLog())
     void reload()
   }
-  async function send() {
+  async function send(replace?: TurnRevision) {
     const routeValue = route()
-    if (!sendable() || !routeValue) return
+    if (!routeValue) return
+    if (replace) {
+      const target = revisions().get(replace.run)
+      if (!target || target.latest !== replace.latest || target.sequence !== replace.sequence) {
+        setError("This conversation has changed. Check the latest messages before editing.")
+        return
+      }
+      if (replace.text !== undefined && (!replace.text.trim() || bytes(replace.text) > limit)) return
+    } else if (!sendable()) return
     const epoch = version
-    const message = content(),
-      image = files().find((f) => f.image)?.image
+    const message = replace ?? content(),
+      image = replace ? undefined : files().find((f) => f.image)?.image
     const desired = supportsProfiles() && !chatOnly() ? approval() : undefined
     // Only send Nexus account settings to agents that advertise support.
     const timeoutSeconds =
@@ -456,8 +508,11 @@ export function createChat(
         toolCallLimit,
       )
       if (epoch !== version) return
-      setText("")
-      setFiles([])
+      if (!replace) {
+        setText("")
+        setFiles([])
+      }
+      return true
     } catch (e) {
       if (epoch === version) setError((e as Error).message + " Check session history before resending.")
     } finally {
@@ -613,6 +668,7 @@ export function createChat(
     sendable,
     change,
     edit,
+    revision,
     send,
     action,
     open,

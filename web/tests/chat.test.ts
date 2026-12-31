@@ -10,6 +10,7 @@ import {
   prompt,
   chatTargets,
   nextProfile,
+  revisionTargets,
   routeFor,
   stripPng,
   titleOf,
@@ -146,6 +147,30 @@ test("coalesce only adjacent assistant deltas and bound retained activity", () =
   for (let i = 3; i < 300; i++) lines = append(lines, { label: "Notice", text: "next", sequence: i })
   assert.equal(lines.length, 200)
   assert.equal(lines[0].sequence, 100)
+})
+
+test("revisions target complete turns through the latest reply without crossing another author", () => {
+  const lines: Line[] = []
+  for (const [run, actor] of [
+    ["a", "ari"],
+    ["b", "sam"],
+    ["c", "ari"],
+    ["d", "ari"],
+  ]) {
+    const sequence = lines.length + 1
+    lines.push(
+      { label: "Request", sequence, run, text: "message", turn: { actor, profile: "restricted" } },
+      { label: "Assistant", sequence: sequence + 1, run, text: "reply" },
+      { label: "Run", sequence: sequence + 2, run, text: "Complete" },
+    )
+  }
+  assert.equal(revisionTargets(lines.slice(0, -1), "ari").size, 0)
+  lines.push({ label: "Profile", sequence: 12, text: "Changed profile" })
+  const targets = revisionTargets(lines, "ari")
+  assert.deepEqual([...targets.keys()], ["d", "c"])
+  assert.deepEqual(targets.get("c"), { sequence: 7, run: "c", latest: "d" })
+  assert.equal(revisionTargets(lines, "sam").size, 0)
+  assert.equal(revisionTargets(lines.slice(-3), "ari").size, 0)
 })
 
 test("only a leading public thinking block is separated from streamed text", () => {

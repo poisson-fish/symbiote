@@ -104,6 +104,9 @@ export interface Discovery {
 }
 export interface Session {
   approval?: Selection | null
+  owned?: boolean
+  latest?: string | null
+  generation?: number
   session: string
   worker: string
   profile: string
@@ -130,6 +133,7 @@ export type Change =
   | { op: "create"; worker: string; label: string }
   | { op: "rename"; id: string; label: string }
   | { op: "remove"; id: string }
+  | { op: "delete"; session: string; latest: string | null }
   | { op: "edit"; session: string; title?: string; pinned: boolean; archived: boolean; collection?: string }
 export interface Usage {
   reported_input_tokens?: number
@@ -151,6 +155,32 @@ export type Line = {
   usage?: Usage
   label: "Request" | "Assistant" | "Tool" | "Action" | "Result" | "Notice" | "Run" | "Approval" | "Profile"
   text: string
+}
+export interface TurnRevision {
+  sequence: number
+  run: string
+  latest: string
+  text?: string
+}
+
+// Only a finished suffix of the current user's turns can be replaced. Older
+// and chat-only runs can lack profile labels. The gateway checks every author.
+export function revisionTargets(lines: Line[], actor: string) {
+  const targets = new Map<string, TurnRevision>()
+  let latest: string | undefined
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]
+    if (line.label === "Profile") continue
+    if (!latest) {
+      if (line.label !== "Run" || !line.run) break
+      latest = line.run
+    }
+    if (line.label === "Request") {
+      if (!line.run || (line.turn && line.turn.actor !== actor)) break
+      targets.set(line.run, { sequence: line.sequence, run: line.run, latest })
+    }
+  }
+  return targets
 }
 export type Review = {
   tool: string
@@ -190,7 +220,7 @@ export interface Connection {
   saveApprovals(settings: ApprovalSettings, confirmTurbo: boolean): Promise<ApprovalSettings>
   send(
     session: string,
-    text: string,
+    message: string | TurnRevision,
     choice: string,
     image?: Blob,
     approvalVersion?: number,

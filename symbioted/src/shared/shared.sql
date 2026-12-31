@@ -64,7 +64,9 @@ CREATE TABLE IF NOT EXISTS scopes (
     profile TEXT NOT NULL, destination TEXT NOT NULL, outputs INTEGER NOT NULL DEFAULT 0,
     -- NULL for direct profiles. Keep this immutable enrollment identity even
     -- after unpairing. destination is the revision pinned at session creation.
-    provider_binding TEXT
+    provider_binding TEXT,
+    -- A cursor can resume only within the same version of the transcript.
+    generation INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS shares (
     session TEXT NOT NULL REFERENCES scopes(session), actor TEXT NOT NULL REFERENCES accounts(name),

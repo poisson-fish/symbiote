@@ -3,6 +3,7 @@ import { revisionName } from "./approvals"
 import { createSignal, For, onMount, Show, Switch, Match } from "solid-js"
 import {
   Archive,
+  ArchiveRestore,
   Check,
   Cpu,
   Download,
@@ -300,14 +301,26 @@ export function Dialog(props: {
               </label>
               <For each={results()} fallback={<p class="hint">No matching sessions.</p>}>
                 {(s) => (
-                  <button class="option" onClick={() => props.select(s)}>
-                    <div>
-                      <strong>{titleOf(s)}</strong>
-                      <p>
-                        {c.workspaceName(s.worker)} · {s.profile} {s.archived ? "· Archived" : ""}
-                      </p>
-                    </div>
-                  </button>
+                  <div class="flex items-center gap-2">
+                    <button class="option min-w-0 flex-1" onClick={() => props.select(s)}>
+                      <div>
+                        <strong>{titleOf(s)}</strong>
+                        <p>
+                          {c.workspaceName(s.worker)} · {s.profile} {s.archived ? "· Archived" : ""}
+                        </p>
+                      </div>
+                    </button>
+                    <Show when={s.archived}>
+                      <button
+                        class="icon"
+                        title="Restore session"
+                        aria-label={"Restore " + titleOf(s)}
+                        onClick={() => save(() => c.edit(s, { archived: false }))}
+                      >
+                        <ArchiveRestore size={17} />
+                      </button>
+                    </Show>
+                  </div>
                 )}
               </For>
             </Match>
@@ -420,6 +433,25 @@ export function Dialog(props: {
                 <button class="menu" onClick={download}>
                   <Download size={16} />
                   Download visible history as Markdown
+                </button>
+              </Show>
+              <Show when={item?.owned}>
+                <button
+                  class="menu text-rose-300"
+                  disabled={c.sending() || (item?.session === c.id() ? c.active() : item?.active)}
+                  onClick={() => {
+                    if (
+                      confirm(
+                        `Permanently delete “${titleOf(item!)}” for everyone? This removes all messages and cannot be undone. Workspace changes will remain.`,
+                      )
+                    )
+                      void save(() =>
+                        c.change({ op: "delete", session: item!.session, latest: item!.latest ?? null }),
+                      )
+                  }}
+                >
+                  <Trash2 size={16} class="text-rose-300" />
+                  Delete session
                 </button>
               </Show>
               <p class="hint">{item?.session}</p>

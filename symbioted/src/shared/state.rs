@@ -92,6 +92,12 @@ pub(super) fn init(dir: &Path) -> Result<Connection> {
         // The original destination digest and prompt scope remain valid.
         tx.execute("ALTER TABLE scopes ADD COLUMN provider_binding TEXT", [])?;
     }
+    if !tx.column_exists(None, "scopes", "generation")? {
+        tx.execute(
+            "ALTER TABLE scopes ADD COLUMN generation INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     tx.commit()?;
     Ok(db)
 }
@@ -499,6 +505,7 @@ pub(super) fn rights(db: &Connection, actor: &str, segment: &str, worker: &str) 
 #[derive(Clone)]
 pub(super) struct Scope {
     pub id: SessionId,
+    pub generation: i64,
     pub owner: String,
     pub worker: String,
     pub root: String,
@@ -537,7 +544,7 @@ impl Scope {
 
     pub fn load(db: &Connection, c: &Client, id: SessionId, write: bool) -> Result<Self> {
         let scope = db.query_row(
-            "SELECT owner,worker,root,profile,destination,outputs,provider_binding
+            "SELECT owner,worker,root,profile,destination,outputs,provider_binding,generation
              FROM scopes WHERE session=? AND segment=?",
             params![id.to_string(), c.segment],
             |r| {
@@ -550,6 +557,7 @@ impl Scope {
                     destination: r.get(4)?,
                     outputs: r.get(5)?,
                     provider_binding: r.get(6)?,
+                    generation: r.get(7)?,
                 })
             },
         )?;

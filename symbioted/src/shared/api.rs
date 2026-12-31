@@ -517,7 +517,9 @@ fn select(
         let latest: Option<String> = tx
             .query_row(
                 "SELECT session FROM scopes WHERE owner=? AND segment=? AND worker=? AND root=?
-             AND profile=? AND provider_binding IS ? AND destination=? ORDER BY rowid DESC LIMIT 1",
+             AND profile=? AND provider_binding IS ? AND destination=?
+             AND NOT EXISTS(SELECT 1 FROM chat_views v WHERE v.session=scopes.session AND v.actor=scopes.owner AND v.archived)
+             ORDER BY rowid DESC LIMIT 1",
                 params![
                     c.actor,
                     c.segment,
@@ -606,7 +608,27 @@ fn apply(
             c,
             session,
             request,
-            text,
+            runs::Prompt::New(text),
+            None,
+            runs::TurnOptions {
+                version: approval_version,
+                timeout_seconds: approval_timeout_seconds,
+                tool_call_limit,
+            },
+        ),
+        Command::Revise {
+            session,
+            request,
+            revision,
+            approval_version,
+            approval_timeout_seconds,
+            tool_call_limit,
+        } => runs::submit(
+            app,
+            c,
+            session,
+            request,
+            runs::Prompt::Revise(revision),
             None,
             runs::TurnOptions {
                 version: approval_version,
@@ -724,7 +746,7 @@ async fn image(State(app): State<Arc<App>>, req: Request) -> Response {
             c,
             session,
             request,
-            text,
+            runs::Prompt::New(text),
             Some((&choice, bytes)),
             runs::TurnOptions {
                 version: approval_version,
@@ -1045,16 +1067,22 @@ fn session_list(app: &App, db: &Connection, c: &Client) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
     let mut catalog = Catalog::new(app, &tx, c)?;
     let mut q = tx.prepare(
-        "SELECT s.session, EXISTS(SELECT 1 FROM runs r WHERE r.session=s.session AND r.finished=0) AS active
+        "SELECT s.session, EXISTS(SELECT 1 FROM runs r WHERE r.session=s.session AND r.finished=0) AS active,
+                (SELECT id FROM runs r WHERE r.session=s.session ORDER BY rowid DESC LIMIT 1)
          FROM scopes s LEFT JOIN shares x ON x.session=s.session AND x.actor=?1
          WHERE s.segment=?2 AND (s.owner=?1 OR x.actor IS NOT NULL)
+         AND (?3 OR NOT EXISTS(SELECT 1 FROM chat_views v WHERE v.session=s.session AND v.actor=?1 AND v.archived))
          ORDER BY active DESC, coalesce((SELECT max(rowid) FROM runs r WHERE r.session=s.session),0) DESC,s.rowid DESC LIMIT 256")?;
-    let rows = q.query_map(params![c.actor, c.segment], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+    let rows = q.query_map(params![c.actor, c.segment, c.browser], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, bool>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
     })?;
     let mut items = Vec::new();
     for row in rows {
-        let (id, active) = row?;
+        let (id, active, latest) = row?;
         let Ok(scope) = Scope::load(&tx, c, id.parse()?, false) else {
             continue;
         };
@@ -1064,6 +1092,9 @@ fn session_list(app: &App, db: &Connection, c: &Client) -> Result<Value> {
         let mut item =
             json!({"session":id,"worker":scope.worker,"active":active,"profile":profile});
         if c.browser {
+            item["owned"] = json!(scope.owner == c.actor);
+            item["latest"] = json!(latest);
+            item["generation"] = json!(scope.generation);
             item["approval"] = json!(super::approvals::current(&tx, c, scope.id)?);
             // Only derive a preview after all the replay checks above.
             let first = next_event(&tx, scope.id, 0)?.and_then(|e| match e.kind {
@@ -1219,11 +1250,20 @@ struct Cursor {
     // Opt-in metadata has a separate cursor. Legacy v1 clients see the
     // original contiguous sequence, including on reconnect and export.
     audit: Option<i64>,
+    generation: Option<i64>,
     session: SessionId,
     #[serde(default)]
     after: u64,
     #[serde(default)]
     export: bool,
+}
+impl Cursor {
+    fn matches(&self, scope: &Scope) -> bool {
+        self.generation
+            .map_or(self.after == 0 || scope.generation == 0, |g| {
+                g == scope.generation
+            })
+    }
 }
 struct Feed {
     app: Arc<App>,
@@ -1249,7 +1289,8 @@ impl Feed {
         else {
             return Ok(None);
         };
-        Scope::load(&tx, &self.client, self.cursor.session, false)?;
+        let scope = Scope::load(&tx, &self.client, self.cursor.session, false)?;
+        ensure!(self.cursor.matches(&scope), "transcript changed");
         tx.commit()?;
         self.cursor.audit = Some(cursor);
         Ok(Some(
@@ -1260,6 +1301,7 @@ impl Feed {
         let id = self.cursor.session;
         let tx = self.db.unchecked_transaction()?;
         let scope = Scope::load(&tx, &self.client, id, false)?;
+        ensure!(self.cursor.matches(&scope), "transcript changed");
         let event = next_event(&tx, id, self.cursor.after)?;
         tx.commit()?;
         if let Some(event) = event {
@@ -1317,6 +1359,10 @@ async fn events(
     let Ok(scope) = Scope::load(&db, &c, cursor.session, false) else {
         return StatusCode::FORBIDDEN.into_response();
     };
+    if !cursor.matches(&scope) {
+        return StatusCode::CONFLICT.into_response();
+    }
+    cursor.generation = Some(scope.generation);
     let (target, history_only, problem) = target_label(&app, &db, &c, &scope);
     let feed = Feed {
         app,
@@ -1359,6 +1405,9 @@ async fn events(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     response.headers_mut().insert("x-symbiote-target", target);
+    response
+        .headers_mut()
+        .insert("x-symbiote-generation", scope.generation.into());
     if history_only {
         response.headers_mut().insert(
             "x-symbiote-history-only",
@@ -1424,6 +1473,10 @@ async fn sync(
 fn sync_page(app: &App, db: &Connection, c: &Client, mut cursor: Cursor) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
     let scope = Scope::load(&tx, c, cursor.session, false)?;
+    if cursor.after > 0 && !cursor.matches(&scope) {
+        ensure!(cursor.generation.is_some(), "transcript changed");
+        return Ok(json!({"reset":true}));
+    }
     let first = cursor.after == 0;
     let mut frames = vec![];
     let mut size = 0;
@@ -1460,8 +1513,7 @@ fn sync_page(app: &App, db: &Connection, c: &Client, mut cursor: Cursor) -> Resu
     }
     let target = first.then(|| target_label(app, db, c, &scope));
     let status = target.as_ref().and_then(|(_, _, p)| p.map(Problem::code));
-    let mut page =
-        json!({"target":target.map(|t|t.0),"frames":frames,"more":more,"pending":pending});
+    let mut page = json!({"target":target.map(|t|t.0),"frames":frames,"more":more,"pending":pending,"generation":scope.generation});
     if let Some(status) = status {
         page["provider_status"] = json!(status);
     }
