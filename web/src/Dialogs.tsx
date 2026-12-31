@@ -1,3 +1,5 @@
+import { ApprovalEditor } from "./ApprovalSettings"
+import { revisionName } from "./approvals"
 import { createSignal, For, onMount, Show, Switch, Match } from "solid-js"
 import {
   Archive,
@@ -80,7 +82,14 @@ export function Dialog(props: {
   function download() {
     const body = c
       .lines()
-      .map((l) => "## " + l.label + "\n\n" + l.text)
+      .map(
+        (l) =>
+          "## " +
+          l.label +
+          (l.turn ? " · " + l.turn.actor + " · " + revisionName(l.turn.profile) : "") +
+          "\n\n" +
+          l.text,
+      )
       .join("\n\n")
     const a = document.createElement("a")
     a.href = URL.createObjectURL(new Blob([body], { type: "text/markdown" }))
@@ -468,6 +477,9 @@ export function Dialog(props: {
                   </For>
                 </select>
               </label>
+              <Show when={c.supportsProfiles() && !props.hosted}>
+                <ApprovalEditor settings={c.approvalSettings()} save={c.saveApprovals} />
+              </Show>
               <button class="menu" onClick={() => props.select()}>
                 <SquarePen size={16} />
                 New ungrouped session

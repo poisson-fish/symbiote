@@ -44,13 +44,13 @@ struct Proposal {
     call: CallId,
     request: ToolRequest,
     review: Review,
-    expires: Instant,
+    expires: Option<Instant>,
     reply: mpsc::Sender<Option<Permit>>,
 }
 
 impl Proposal {
     fn resolve(self, store: &Store, decision: &str) -> Result<()> {
-        let choice = if Instant::now() >= self.expires {
+        let choice = if self.expires.is_some_and(|end| Instant::now() >= end) {
             "expired"
         } else {
             decision
@@ -60,7 +60,7 @@ impl Proposal {
             Some(Permit {
                 request: self.request,
                 review: self.review,
-                expires: self.expires,
+                expires: Instant::now() + Duration::from_secs(60),
             })
         } else {
             None
@@ -85,6 +85,7 @@ enum Message {
 }
 
 struct Turn {
+    approval_timeout_seconds: u32,
     run: RunId,
     cancel: Arc<AtomicBool>,
     provider: Arc<dyn Provider>,
@@ -99,7 +100,6 @@ impl Turn {
         call: CallId,
         request: ToolRequest,
         decision: Decision,
-        deadline: Instant,
     ) -> Result<Option<Permit>> {
         let review = match decision {
             Decision::Approval(review) => review,
@@ -114,7 +114,8 @@ impl Turn {
             }
         };
         let (reply, decision) = mpsc::channel();
-        let expires = deadline.min(Instant::now() + Duration::from_secs(60));
+        let expires = (self.approval_timeout_seconds != 0)
+            .then(|| Instant::now() + Duration::from_secs(self.approval_timeout_seconds.into()));
         self.progress.send(Message::Propose(Proposal {
             run: self.run,
             call,
@@ -148,9 +149,7 @@ impl Turn {
                         let report = self.tools.endpoint.inspect(&query)?;
                         agent::WorkerContext::new(query, &report)
                     },
-                    |call, request, decision, deadline| {
-                        self.request(call, request, decision, deadline)
-                    },
+                    |call, request, decision, _| self.request(call, request, decision),
                 )
             }));
             let reason = match result {
@@ -275,17 +274,21 @@ pub fn serve(
     let mut pending: Option<Proposal> = None;
     while connected || active.is_some() {
         let message = if let Some(proposal) = pending.as_ref() {
-            if !connected || Instant::now() >= proposal.expires {
+            if !connected || proposal.expires.is_some_and(|end| Instant::now() >= end) {
                 pending
                     .take()
                     .unwrap()
                     .resolve(&store, if connected { "expired" } else { "disconnected" })?;
                 continue;
             }
-            match rx.recv_timeout(proposal.expires.saturating_duration_since(Instant::now())) {
-                Ok(message) => message,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(e) => return Err(e.into()),
+            if let Some(end) = proposal.expires {
+                match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                    Ok(message) => message,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(e) => return Err(e.into()),
+                }
+            } else {
+                rx.recv()?
             }
         } else {
             rx.recv()?
@@ -301,11 +304,12 @@ pub fn serve(
                 continue;
             }
             Message::Propose(proposal) => {
-                let expires_ms = crate::store::now_ms()
-                    + proposal
-                        .expires
-                        .saturating_duration_since(Instant::now())
-                        .as_millis() as u64;
+                let expires_ms = proposal
+                    .expires
+                    .map_or(protocol::NO_APPROVAL_DEADLINE, |end| {
+                        crate::store::now_ms()
+                            + end.saturating_duration_since(Instant::now()).as_millis() as u64
+                    });
                 store.propose(
                     proposal.run,
                     proposal.call,
@@ -374,6 +378,8 @@ pub fn serve(
                 reply
             }
             Message::Command(Command::Submit {
+                approval_version: None,
+                approval_timeout_seconds,
                 session,
                 request,
                 text,
@@ -393,6 +399,9 @@ pub fn serve(
                         let cancel = Arc::new(AtomicBool::new(false));
                         active = Some((event.run, cancel.clone()));
                         Turn {
+                            approval_timeout_seconds: approval_timeout_seconds.unwrap_or_else(
+                                crate::shared::approval_profiles::default_approval_seconds,
+                            ),
                             run: event.run,
                             cancel,
                             provider: provider.clone(),

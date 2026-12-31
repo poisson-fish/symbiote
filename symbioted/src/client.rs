@@ -128,7 +128,10 @@ impl Session {
                         Tool::Create { path, .. } | Tool::Patch { path, .. } => {
                             (plain(path), plain(&review.detail))
                         }
-                        Tool::WebSearch { .. } | Tool::FetchPage { .. } | Tool::Browser { .. } => (
+                        Tool::WebSearch { .. }
+                        | Tool::FetchPage { .. }
+                        | Tool::Browser { .. }
+                        | Tool::EditPrompt { .. } => (
                             plain(&review.detail),
                             plain(&serde_json::to_string_pretty(&action)?),
                         ),
@@ -182,6 +185,12 @@ impl Session {
                     return Ok(json!({}));
                 }
                 ensure!(event.sequence == self.after + 1, "gap");
+                let call = match &event.kind {
+                    EventKind::Action { call, .. } | EventKind::ToolFinished { call, .. } => {
+                        Some(*call)
+                    }
+                    _ => None,
+                };
                 let mut metrics = None;
                 let (label, text) = match event.kind {
                     EventKind::User { text, .. } => {
@@ -222,7 +231,7 @@ impl Session {
                     }
                 };
                 self.after = event.sequence;
-                let mut row = json!({"sequence":self.after,"label":label,"text":plain(&text),
+                let mut row = json!({"sequence":self.after,"run":event.run,"call":call,"label":label,"text":plain(&text),
                     "active":self.run.is_some(),"clearReview":self.pending.is_none()});
                 if let Some(usage) = metrics {
                     row["usage"] = json!(usage);

@@ -6,6 +6,10 @@ use uuid::Uuid;
 use super::{Effect, Review, Tool, ToolResult, Usage};
 use crate::metadata::{Report, WorkerQuery};
 
+/// v1 uses a numeric timestamp. Keep unlimited reviews comparable on older
+/// clients and exactly representable by SQLite and JavaScript.
+pub const NO_APPROVAL_DEADLINE: u64 = (1 << 53) - 1;
+
 macro_rules! id {
     ($name:ident) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +73,10 @@ pub enum Command {
         after: u64,
     },
     Submit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_version: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_timeout_seconds: Option<u32>,
         session: SessionId,
         request: RequestId,
         text: String,

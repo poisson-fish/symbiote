@@ -1,3 +1,4 @@
+import { defaults, changeText, approvalText, type Approval, type ProfileChange } from "./approvals"
 // A separate in-memory session library per demo gateway.
 import type { Account, Connect, Discovery, Library, Line, Model } from "./model"
 
@@ -73,9 +74,11 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
     "Update the README",
   ]
   const library: Library = {
+    approval_settings: defaults(),
     collections,
     sessions: titles.map((title, i) => ({
       session: "sample-" + i,
+      approval: { version: 1, profile: "restricted" },
       title,
       collection: collections[i % 3].id,
       worker: collections[i % 3].worker,
@@ -123,6 +126,28 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
       lines.push({ label, text, sequence: lines.length + 1 })
     }
     push("Request", replies[i][0])
+    lines[0].turn = { actor: account.actor, profile: "restricted" }
+    if (i === 3) {
+      const time = Date.now() - 3600000
+      const approval: Approval = {
+        kind: "approval",
+        actor: account.actor,
+        profile: "restricted",
+        target: s.worker,
+        call: "demo-test",
+        run: "demo-run",
+        tool: "test",
+        requested: time,
+        expires: time + 60000,
+        decision: "approved",
+        automatic: false,
+        task: false,
+        decided: time + 9000,
+        finished: time + 17000,
+        outcome: "nonzero exit",
+      }
+      lines.push({ label: "Approval", sequence: 2, approval, text: approvalText(approval) })
+    }
     if (i === 0) {
       push("Tool", '{"tool":"search","path":"src","query":"listSessions"}')
       push("Result", "src/store/sessions.ts:18")
@@ -196,10 +221,35 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
         )
       return {}
     },
+    async saveApprovals(settings) {
+      return (library.approval_settings = { ...settings, version: settings.version + 1 })
+    },
+    async chooseApproval(id, expected, profile) {
+      const item = library.sessions.find((s) => s.session === id)!
+      const lines = history.get(id)!
+      const change: ProfileChange = {
+        kind: "profile",
+        actor: account.actor,
+        previous: item.approval?.profile,
+        profile,
+        time: Date.now(),
+        after: lines.length,
+      }
+      item.approval = { version: expected + 1, profile }
+      lines.push({
+        label: "Profile",
+        change,
+        sequence: lines.length + 1,
+        text: changeText(change) + " · " + new Date(change.time).toISOString(),
+      })
+      listeners.forEach((fn) => fn())
+      return item.approval
+    },
     async send(id, text, _, image) {
       const s = library.sessions.find((s) => s.session === id)!
       s.preview ||= text.split("\n")[0].slice(0, 64)
       add(id, "Request", text)
+      if (s.approval) history.get(id)!.at(-1)!.turn = { actor: account.actor, profile: s.approval.profile }
       const reply =
         "**Local demo** · " +
         (image ? "Image received in memory. " : "") +
@@ -218,7 +268,7 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
       let cursor = reset ? 0 : cursors.get(id) || 0
       function emit() {
         for (const line of history.get(id)!.slice(cursor)) {
-          receive({ ...line, active: line.label !== "Run" })
+          receive({ ...line, active: line.label !== "Run" && line.label !== "Profile" })
           cursors.set(id, ++cursor)
         }
       }

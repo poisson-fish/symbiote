@@ -78,6 +78,8 @@ impl Client {
         send(
             self.socket.get_ref(),
             &Command::Submit {
+                approval_version: None,
+                approval_timeout_seconds: None,
                 session: self.id,
                 request,
                 text: "Find the failing test".into(),

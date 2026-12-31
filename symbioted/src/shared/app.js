@@ -128,7 +128,7 @@ export async function start(account, expired) {
       const tick = () => {
         const left = Math.ceil((result.expires - Date.now()) / 1000)
         if (!current(signal) || left <= 0) return stopReview()
-        show('expiry',left + 's left')
+        show('expiry',result.expires === Number.MAX_SAFE_INTEGER ? 'No limit' : left + 's left')
       }
       get('review').querySelector('details').open = false
       get('review').hidden = get('allow').disabled = get('deny').disabled = false

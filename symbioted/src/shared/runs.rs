@@ -2,6 +2,8 @@
 //! see a turn does not confer the ability to initiate or approve its actions.
 use super::{
     api::App,
+    approval_profiles::Rule,
+    approvals::{Preset, Profile as ApprovalProfile},
     hub::{self, Peer},
     provider::Problem,
     state::{Client, Rights, Scope, open},
@@ -15,7 +17,7 @@ use crate::{
 use rusqlite::{Connection, params};
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -112,11 +114,15 @@ pub(super) struct Live {
     prompt: super::prompts::Pin,
     cancel: AtomicBool,
     pending: Mutex<Option<Pending>>,
+    approval_changed: Condvar,
+    approval_timeout_seconds: u32,
     task_approved: AtomicBool,
     rights: Rights,
     peer: Option<Peer>,
     remote: Option<Arc<super::provider::Remote>>,
     automatic_tools: bool,
+    approval_profile: ApprovalProfile,
+    profiled: bool,
     provider_approval: ApprovalMode,
     browser_version: Option<String>,
     tools: tool_policy::Policy,
@@ -125,7 +131,9 @@ pub(super) struct Live {
 }
 impl Tools for Live {
     fn allows_tool(&self, name: &str) -> bool {
-        self.tools.allows(name) && (self.file_tool(name) || self.gateway_tool(name))
+        self.approval_profile.rule(name) != Rule::Block
+            && self.tools.allows(name)
+            && (self.file_tool(name) || self.gateway_tool(name))
     }
     fn execute(&self, _: &ToolRequest) -> ToolResult {
         ToolResult::Denied
@@ -189,6 +197,11 @@ impl Tools for Live {
     }
 }
 
+pub(super) struct ReviewOptions {
+    pub version: Option<i64>,
+    pub timeout_seconds: Option<u32>,
+}
+
 pub(super) fn submit(
     app: &Arc<App>,
     client: Client,
@@ -196,6 +209,7 @@ pub(super) fn submit(
     request: RequestId,
     text: String,
     image: Option<(&str, &[u8])>,
+    approval: ReviewOptions,
 ) -> Result<Reply> {
     let db = open(&app.dir)?;
     let scope = Scope::load(&db, &client, id, true)?;
@@ -271,8 +285,16 @@ pub(super) fn submit(
     let mut live = app.live.lock().unwrap();
     ensure!(live.len() < 32, "busy");
     let mut prompt = None;
+    let mut approval_profile = None;
+    let mut timeout = approval.timeout_seconds;
     let event = match store.submit_checked(request, text.clone(), |db, run| {
         Scope::load(db, &client, id, true)?;
+        approval_profile = super::approvals::pin(db, &client, id, run, approval.version)?;
+        // Hosted clients supply the Nexus preference. Direct and terminal
+        // clients inherit the account setting on the gateway.
+        if timeout.is_none() {
+            timeout = Some(super::approvals::settings(db, &client)?.approval_timeout_seconds);
+        }
         prompt = Some(super::prompts::pin(db, &scope, &client, run)?);
         let day = now() as i64 / 86_400_000;
         if let Some(remote) = &remote {
@@ -319,11 +341,15 @@ pub(super) fn submit(
         prompt: prompt.context("missing prompt pin")?,
         cancel: AtomicBool::default(),
         pending: Mutex::default(),
+        approval_changed: Condvar::new(),
+        approval_timeout_seconds: timeout.context("missing review timeout")?,
         task_approved: AtomicBool::default(),
         rights,
         peer,
         remote,
         automatic_tools,
+        profiled: approval_profile.is_some(),
+        approval_profile: approval_profile.unwrap_or(ApprovalProfile::Preset(Preset::Unrestricted)),
         provider_approval,
         browser_version,
         tools,
@@ -521,7 +547,8 @@ impl Live {
     }
 
     pub fn stop(&self) {
-        self.cancel.store(true, Ordering::Release)
+        self.cancel.store(true, Ordering::Release);
+        self.approval_changed.notify_all();
     }
     fn access(&self, tool: Option<&Tool>) -> Result<Rights> {
         let db = open(&self.dir)?;
@@ -578,6 +605,10 @@ impl Live {
         let current = self.access(tool)?;
         if let Some(t) = tool {
             let peer = self.peer.as_ref().context("No workspace")?;
+            if matches!(t, Tool::EditPrompt { .. }) {
+                ensure!(self.gateway_tool(t.name()), "preferences unavailable");
+                return Ok(current);
+            }
             if t.effect() == Effect::Disclose {
                 ensure!(self.gateway_tool(t.name()), "web action unavailable");
             } else {
@@ -618,6 +649,13 @@ impl Live {
         }
         Ok(current)
     }
+    fn can_review(&self, rights: &Rights, tool: &Tool) -> bool {
+        if matches!(tool, Tool::EditPrompt { .. }) {
+            self.prompt.enabled() && self.allows_tool("edit_prompt")
+        } else {
+            tool_policy::can_approve(rights, tool.name())
+        }
+    }
     pub fn pending(&self, db: &Connection, c: &Client) -> Option<Reply> {
         let p = self.pending.lock().unwrap();
         let p = p.as_ref()?;
@@ -625,10 +663,7 @@ impl Live {
             || p.expires <= now()
             || self.client.actor != c.actor
             || self.check(Some(&p.action.tool)).is_err()
-            || !tool_policy::can_approve(
-                &c.rights(db, &self.scope.worker).ok()?,
-                p.action.tool.name(),
-            )
+            || !self.can_review(&c.rights(db, &self.scope.worker).ok()?, &p.action.tool)
         {
             return None;
         }
@@ -647,7 +682,7 @@ impl Live {
         let Some(Reply::Approval { call, review, .. }) = self.pending(db, c) else {
             bail!("unavailable")
         };
-        let action = self
+        let mut action = self
             .pending
             .lock()
             .unwrap()
@@ -657,6 +692,16 @@ impl Live {
             .action
             .clone();
         self.check(Some(&action.tool))?;
+        if matches!(action.tool, Tool::EditPrompt { .. }) {
+            ensure!(
+                self.prompt.review(db, &action.tool)? == review,
+                "preferences changed"
+            );
+            return self
+                .pending(db, c)
+                .filter(|p| matches!(p,Reply::Approval{call:id,..} if *id==call))
+                .context("stale");
+        }
         if action.tool.effect() == Effect::Disclose {
             ensure!(
                 self.web.review(&action.tool)? == review,
@@ -667,8 +712,9 @@ impl Live {
                 .filter(|p| matches!(p, Reply::Approval {call:id,..} if *id==call))
                 .context("stale");
         }
-        let deadline =
-            Instant::now() + Duration::from_millis(action.expires.saturating_sub(now()).min(5000));
+        // Revalidate the same inputs under a fresh, short worker lease.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        action.expires = now() + 5_000;
         let run = self.clone();
         let tool = action.tool.clone();
         let current = self.peer.as_ref().context("No workspace")?.call(
@@ -694,10 +740,7 @@ impl Live {
             self.client.actor == c.actor
                 && p.call == call
                 && p.expires > now()
-                && tool_policy::can_approve(
-                    &c.rights(&db, &self.scope.worker)?,
-                    p.action.tool.name()
-                ),
+                && self.can_review(&c.rights(&db, &self.scope.worker)?, &p.action.tool),
             "approval denied"
         );
         self.check(Some(&p.action.tool))?;
@@ -710,89 +753,114 @@ impl Live {
             self.task_approved.store(true, Ordering::Release);
         }
         guard.take();
+        self.approval_changed.notify_all();
         ensure!(granted == approve, "expired");
         Ok(())
     }
-    fn wait(&self, a: &Action, call: CallId, review: &Review, deadline: Instant) -> Result<bool> {
+    fn wait(
+        &self,
+        a: &mut Action,
+        call: CallId,
+        review: &Review,
+        run_deadline: &mut Instant,
+        deadline: &mut Instant,
+    ) -> Result<bool> {
         let db = open(&self.dir)?;
         ensure!(
-            tool_policy::can_approve(&self.check(Some(&a.tool))?, a.tool.name()),
+            self.can_review(&self.check(Some(&a.tool))?, &a.tool),
             "no approval grant"
         );
-        let automatic = a.approval == ApprovalMode::Unattended
+        let automatic = self.approval_profile.rule(a.tool.name()) == Rule::Auto
+            || (matches!(a.tool, Tool::EditPrompt { .. })
+                && self.prompt.automatic()
+                && self.approval_profile.rule("edit_prompt") == Rule::Configured)
+            || a.approval == ApprovalMode::Unattended
             || (a.approval == ApprovalMode::Task && self.task_approved.load(Ordering::Acquire));
         let source = if automatic { "-automatic" } else { "" };
-        db.execute(
+        // Publish an automatic decision atomically. A browser must never
+        // see a reviewable pending proposal for an unattended action.
+        let tx = db.unchecked_transaction()?;
+        let proposed = now();
+        let start = Instant::now();
+        ensure!(start < *deadline, "review preparation timed out");
+        let expires = match self.approval_timeout_seconds {
+            0 => NO_APPROVAL_DEADLINE,
+            seconds => proposed + u64::from(seconds) * 1000,
+        };
+        tx.execute(
             "INSERT INTO approvals(call,run,actor,target,tool,args_sha256,revision,policy,proposed_ms,expires_ms)
              VALUES(?,?,?,?,?,?,?,?,?,?)",
             params![
                 call.to_string(),self.run.to_string(),a.actor,a.worker,a.tool.name(),
                 digest(serde_json::to_vec(a)?),review.revision,format!("{}-{}{source}",a.policy,review.policy),
-                now() as i64,a.expires as i64
+                proposed as i64,expires as i64
             ])?;
         if automatic {
-            return Store::shared(db, self.scope.id).decide(self.run, call, "approved");
+            let approved = Store::decide_on(&tx, self.scope.id, self.run, call, "approved")?;
+            tx.commit()?;
+            return Ok(approved);
         }
-        *self.pending.lock().unwrap() = Some(Pending {
+        tx.commit()?;
+        let mut guard = self.pending.lock().unwrap();
+        *guard = Some(Pending {
             call,
             action: a.clone(),
             review: review.clone(),
-            expires: a.expires,
+            expires,
         });
-        loop {
-            if Instant::now() >= deadline
-                || now() >= a.expires
+        while guard.is_some() {
+            let remaining = expires.saturating_sub(now());
+            if remaining == 0
                 || !self
                     .check(Some(&a.tool))
-                    .is_ok_and(|r| tool_policy::can_approve(&r, a.tool.name()))
+                    .is_ok_and(|r| self.can_review(&r, &a.tool))
             {
-                let mut guard = self.pending.lock().unwrap();
-                if guard.take().is_some() {
-                    Store::shared(db, self.scope.id).decide(self.run, call, "cancelled")?;
-                }
-                return Ok(false);
+                guard.take();
+                Store::decide_on(&db, self.scope.id, self.run, call, "cancelled")?;
+                break;
             }
-            if self.pending.lock().unwrap().is_none() {
-                return Ok(db.query_row(
-                    "SELECT decision='approved' FROM approvals WHERE call=?",
-                    [call.to_string()],
-                    |r| r.get(0),
-                )?);
-            }
-            std::thread::sleep(Duration::from_millis(25));
+            (guard, _) = self
+                .approval_changed
+                .wait_timeout(guard, Duration::from_millis(remaining.min(1000)))
+                .unwrap();
         }
+        drop(guard);
+        let approved = db.query_row(
+            "SELECT decision='approved' FROM approvals WHERE call=?",
+            [call.to_string()],
+            |r| r.get(0),
+        )?;
+        // Only time spent awaiting the user is free. Preparation, execution
+        // and subsequent model calls all consume their original budgets.
+        let waited = start.elapsed();
+        *deadline += waited;
+        *run_deadline += waited;
+        a.expires = now()
+            + deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as u64;
+        Ok(approved)
     }
     fn dispatch(
         self: &Arc<Self>,
         call: CallId,
         tool: Tool,
-        deadline: Instant,
+        run_deadline: &mut Instant,
         progress: &mut ToolProgress,
     ) -> Result<ToolResult> {
         let Some(peer) = &self.peer else {
             return Ok(ToolResult::Denied);
         };
-        if matches!(tool, Tool::EditPrompt { .. }) {
-            self.check(None)?;
-            if !self.allows_tool(tool.name()) {
-                return Ok(ToolResult::Denied);
-            }
-            return Ok(self
-                .prompt
-                .edit(
-                    &mut open(&self.dir)?,
-                    &self.client,
-                    self.scope.id,
-                    &tool,
-                    || !self.cancel.load(Ordering::Acquire) && Instant::now() < deadline,
-                )
-                .unwrap_or(ToolResult::Denied));
-        }
         if self.check(Some(&tool)).is_err() {
             return Ok(ToolResult::Denied);
         }
-        let deadline = deadline.min(Instant::now() + Duration::from_secs(60));
-        let action = Action {
+        let mut deadline = (*run_deadline).min(Instant::now() + Duration::from_secs(60));
+        let rule = self.approval_profile.rule(tool.name());
+        let mut action = Action {
+            no_prompt: matches!(
+                self.approval_profile,
+                ApprovalProfile::Preset(Preset::Turbo)
+            ) || (rule == Rule::Auto && tool.effect() != Effect::Read),
             actor: self.client.actor.clone(),
             client: self.client.id.clone(),
             segment: self.client.segment.clone(),
@@ -807,16 +875,42 @@ impl Live {
                 self.provider_approval,
                 state::command_access(&self.rights, tool.name(), &self.scope.profile),
                 self.automatic_tools,
-            ),
+            )
+            .min(match rule {
+                Rule::Ask => ApprovalMode::Ask,
+                Rule::Task => ApprovalMode::Task,
+                _ => ApprovalMode::Unattended,
+            }),
             policy: peer.policy.clone(),
             expires: now()
                 + deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis() as u64,
         };
+        if matches!(tool, Tool::EditPrompt { .. }) {
+            let mut db = open(&self.dir)?;
+            if self.profiled {
+                let review = self.prompt.review(&db, &tool)?;
+                if !self.wait(&mut action, call, &review, run_deadline, &mut deadline)? {
+                    return Ok(ToolResult::Denied);
+                }
+                self.check(Some(&tool))?;
+            }
+            return Ok(self
+                .prompt
+                .edit(
+                    &mut db,
+                    &self.client,
+                    self.scope.id,
+                    &tool,
+                    self.profiled,
+                    || !self.cancel.load(Ordering::Acquire) && Instant::now() < deadline,
+                )
+                .unwrap_or(ToolResult::Denied));
+        }
         if tool.effect() == Effect::Disclose {
             let review = self.web.review(&tool)?;
-            if !self.wait(&action, call, &review, deadline)? {
+            if !self.wait(&mut action, call, &review, run_deadline, &mut deadline)? {
                 return Ok(ToolResult::Denied);
             }
             self.check(Some(&tool))?;
@@ -833,7 +927,7 @@ impl Live {
             // outcome unknown on error and stop without a retry.
             return result;
         }
-        let rpc = |job| {
+        let rpc = |job, deadline| {
             let run = self.clone();
             let tool = tool.clone();
             peer.call(job, deadline, move || {
@@ -848,9 +942,12 @@ impl Live {
             if !self.check(Some(&tool))?.contains("approve") {
                 return Ok(ToolResult::Denied);
             }
-            let Answer::Review { review } = rpc(Job::Review {
-                action: action.clone(),
-            })?
+            let Answer::Review { review } = rpc(
+                Job::Review {
+                    action: action.clone(),
+                },
+                deadline,
+            )?
             else {
                 return Ok(ToolResult::Denied);
             };
@@ -861,7 +958,7 @@ impl Live {
                     && review.policy.len() <= 128,
                 "invalid review"
             );
-            if !self.wait(&action, call, &review, deadline)? {
+            if !self.wait(&mut action, call, &review, run_deadline, &mut deadline)? {
                 return Ok(ToolResult::Denied);
             }
             db.execute(
@@ -886,7 +983,7 @@ impl Live {
         } else {
             ToolProgress::Worker(call)
         };
-        let mut answer = rpc(Job::Execute { action, review }).unwrap_or(Answer::Unknown);
+        let mut answer = rpc(Job::Execute { action, review }, deadline).unwrap_or(Answer::Unknown);
         // A lookup is read-only and cannot execute the accepted action again.
         // Use the same pinned peer, live grants and original deadline. A lost
         // connection is reconciled separately when the worker reconnects.
@@ -895,8 +992,9 @@ impl Live {
             && Instant::now() + LEASE < deadline
             && self.check(Some(&tool)).is_ok()
         {
-            answer =
-                hub::receipt(rpc(Job::Lookup { call: call.into() }).unwrap_or(Answer::Unknown));
+            answer = hub::receipt(
+                rpc(Job::Lookup { call: call.into() }, deadline).unwrap_or(Answer::Unknown),
+            );
         }
         if matches!(&answer, Answer::Result { result } if !result.matches(&tool)) {
             answer = Answer::Unknown;

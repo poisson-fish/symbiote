@@ -1,3 +1,4 @@
+import type { ApprovalSettings } from "./approvals"
 import { type JSX, createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show } from "solid-js"
 import { render } from "solid-js/web"
 import {
@@ -327,6 +328,7 @@ export function App(props: {
   gatewayName?: string
   disconnected?: boolean
   initialDraft?: string
+  approvals?: () => ApprovalSettings | undefined
 }) {
   const c = createChat(
     props.account,
@@ -334,6 +336,7 @@ export function App(props: {
     () => !!props.disconnected,
     props.initialDraft,
     props.host?.fleetStatus,
+    props.approvals,
   )
   const { open: sidebar, setOpen: setSidebar, closeMobile } = props.host?.sidebar ?? createSidebar()
   const [details, setDetails] = createSignal(false)

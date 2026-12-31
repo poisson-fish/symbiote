@@ -113,9 +113,13 @@ impl Chat {
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?
                     .as_millis() as u64;
-                let seconds = expires_ms.saturating_sub(now).div_ceil(1000);
+                let window = if expires_ms == symbioted::protocol::NO_APPROVAL_DEADLINE {
+                    "no time limit".to_owned()
+                } else {
+                    format!("{}s", expires_ms.saturating_sub(now).div_ceil(1000))
+                };
                 let details = format!(
-                    "{}  /  {}\n{target}\n{}  ·  review window {seconds}s\nInput {}\n\n{}",
+                    "{}  /  {}\n{target}\n{}  ·  review window {window}\nInput {}\n\n{}",
                     literal(&self.owner),
                     literal(&self.workspace),
                     literal(&review.policy),
@@ -524,6 +528,8 @@ impl Chat {
                     protocol::send(
                         socket,
                         &Command::Submit {
+                            approval_version: None,
+                            approval_timeout_seconds: None,
                             session: self.session,
                             request: uuid::Uuid::new_v4().into(),
                             text: std::mem::take(&mut self.input),

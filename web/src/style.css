@@ -210,7 +210,7 @@
     margin-inline: auto;
   }
   .bubble {
-    @apply max-w-[84%] rounded-[18px] rounded-br-md border border-[#363045] bg-[#262231] px-4 py-3 text-[15px] leading-[1.6] whitespace-pre-wrap text-[#f3f2f9];
+    @apply ml-auto w-fit max-w-full rounded-[18px] rounded-br-md border border-[#363045] bg-[#262231] px-4 py-3 text-[15px] leading-[1.6] whitespace-pre-wrap text-[#f3f2f9];
   }
   .agent-logo {
     @apply flex size-8 items-center justify-center rounded-[10px] border border-[#393048] bg-[#211c31];
@@ -472,9 +472,6 @@
   }
   .code-block pre {
     font-size: 12px;
-  }
-  .bubble {
-    max-width: 94%;
   }
   .composer .icon,
   .send {

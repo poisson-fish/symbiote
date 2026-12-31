@@ -4,6 +4,10 @@ mod accounts;
 #[cfg(feature = "gateway")]
 mod api;
 #[cfg(feature = "gateway")]
+pub(crate) mod approval_profiles;
+#[cfg(feature = "gateway")]
+mod approvals;
+#[cfg(feature = "gateway")]
 mod browser;
 #[cfg(feature = "gateway")]
 mod browser_profiles;
@@ -292,6 +296,8 @@ struct Action {
     run: Uuid,
     call: Uuid,
     tool: Tool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    no_prompt: bool,
     #[serde(default, skip_serializing_if = "ApprovalMode::ask")]
     approval: ApprovalMode,
     policy: String,

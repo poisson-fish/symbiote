@@ -513,10 +513,10 @@ def permissions(personal):
     print("PASS  section limits, per-user key, quota, sharing, source revocation and live cancellation", flush=True)
 
 
-def propose(who, worker="alpha", tool=None, profile="fixture"):
+def propose(who, worker="alpha", tool=None, profile="fixture", **options):
     s = chat(who, worker, profile)
     replies.put(tool or ("patch", dict(path="example", before="original", after="changed")))
-    submit(who, s)
+    command(who, "submit", session=s, request=str(uuid.uuid4()), text="investigate", **options)
     found = collect(who, s, stop="approval")
     assert found[-1]["action"]["tool"] == (tool[0] if tool else "patch")
     return found[-1]

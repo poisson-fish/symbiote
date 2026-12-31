@@ -334,8 +334,12 @@ impl Node {
         read(&self.dir.join("worker.json")).is_ok_and(|data| digest(data) == self.revision)
     }
     fn request(&self, a: &Action) -> Result<ToolRequest> {
+        // Only Windows workers require independent consent for reads.
+        let needs_consent =
+            self.policy.independent && (cfg!(windows) || a.tool.effect() != Effect::Read);
         ensure!(
-            a.worker == self.policy.worker
+            !(a.no_prompt && needs_consent)
+                && a.worker == self.policy.worker
                 && a.policy == self.revision
                 && a.expires > now()
                 && a.expires <= now() + 610_000
@@ -378,7 +382,7 @@ impl Node {
             let data = self.worker.sandbox_input(&runner.script, &runner.image)?;
             let review = Review {
                 policy: "test-runner".into(),
-                revision: digest(serde_json::to_vec(&(a, &self.root, digest(data.bytes())))?),
+                revision: self.review_revision(a, data.bytes())?,
                 detail: format!(
                     "Run test {id} once in disposable Docker image {}. Filtered copy, no external network or host mounts. Up to 60 seconds and 64 KiB output.\n/bin/sh\n{}",
                     runner.image, runner.script
@@ -392,6 +396,20 @@ impl Node {
             return Ok(Some((data, review)));
         }
         Ok(None)
+    }
+    fn review_revision(&self, a: &Action, snapshot: &[u8]) -> Result<String> {
+        // Renewing a short RPC lease must not change what the user reviewed.
+        // request() checks the live lease separately on review AND execution.
+        // Bind every other field, including call, policy, identity and inputs.
+        let reviewed = Action {
+            expires: 0,
+            ..a.clone()
+        };
+        Ok(digest(serde_json::to_vec(&(
+            reviewed,
+            &self.root,
+            digest(snapshot),
+        ))?))
     }
     fn command_review(&self, a: &Action, snapshot: &[u8]) -> Result<Review> {
         let scope = if a.tool.name() == "sandbox" {
@@ -407,7 +425,7 @@ impl Node {
             ApprovalMode::Unattended => "Unattended command grant.",
         };
         Ok(Review {
-            revision: digest(serde_json::to_vec(&(a, &self.root, digest(snapshot)))?),
+            revision: self.review_revision(a, snapshot)?,
             policy: a.approval.policy().into(),
             detail: format!(
                 "{scope} {approval} Up to 60 seconds and 64 KiB of output per command."
@@ -1115,6 +1133,7 @@ mod tests {
             script: "echo done > result\nprintf 'hello 世界'".into(),
         };
         let action = Action {
+            no_prompt: false,
             worker: "desk".into(),
             actor: "ari".into(),
             client: "local".into(),
@@ -1195,6 +1214,11 @@ mod tests {
             action,
             review: Some(review.clone()),
         };
+        let mut edited = action.clone();
+        edited.expires = now() - 1;
+        assert!(run(job(edited)).is_err());
+        let mut action = action;
+        action.expires = now() + 5_000;
         let mut edited = action.clone();
         edited.approval = ApprovalMode::Ask;
         assert!(run(job(edited)).is_err());
@@ -1390,6 +1414,7 @@ mod tests {
         )?;
         let node = Arc::new(Node::load(&state, None)?);
         let action = Action {
+            no_prompt: false,
             approval: ApprovalMode::Ask,
             worker: "desk".into(),
             actor: "ari".into(),
@@ -1406,6 +1431,9 @@ mod tests {
             policy: node.revision.clone(),
             expires: now() + 30_000,
         };
+        let mut turbo = action.clone();
+        turbo.no_prompt = true;
+        assert!(node.request(&turbo).is_err());
         let Decision::Approval(review) = node.worker.decide(&node.request(&action)?) else {
             bail!("expected a local review")
         };

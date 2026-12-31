@@ -1,3 +1,12 @@
+import type {
+  Approval,
+  Audit,
+  ApprovalSettings,
+  Profile,
+  ProfileChange,
+  ProfileLabel,
+  Selection,
+} from "./approvals.ts"
 export interface Account {
   actor: string
   segments: string[]
@@ -93,6 +102,7 @@ export interface Discovery {
   providers: { provider: string; choices: Record<string, string> }[]
 }
 export interface Session {
+  approval?: Selection | null
   session: string
   worker: string
   profile: string
@@ -111,6 +121,7 @@ export interface Collection {
   worker: string
 }
 export interface Library {
+  approval_settings?: ApprovalSettings
   sessions: Session[]
   collections: Collection[]
 }
@@ -130,9 +141,14 @@ export interface Usage {
   tool_bytes: number
 }
 export type Line = {
+  call?: string
+  run?: string
+  approval?: Approval
+  change?: ProfileChange
+  turn?: { actor: string; profile: ProfileLabel }
   sequence: number
   usage?: Usage
-  label: "Request" | "Assistant" | "Tool" | "Action" | "Result" | "Notice" | "Run"
+  label: "Request" | "Assistant" | "Tool" | "Action" | "Result" | "Notice" | "Run" | "Approval" | "Profile"
   text: string
 }
 export type Review = {
@@ -146,6 +162,7 @@ export type Review = {
   arguments: string
 }
 export type Frame = Partial<Line> & {
+  audit?: Audit
   ready?: boolean
   active?: boolean
   clearReview?: boolean
@@ -168,7 +185,16 @@ export interface Connection {
   change(change: Change): Promise<{ id?: string }>
   share(session: string, actor: string, role: string): Promise<void>
   open(route: Route): Promise<string>
-  send(session: string, text: string, choice: string, image?: Blob): Promise<void>
+  chooseApproval(session: string, expected: number, profile: Profile): Promise<Selection>
+  saveApprovals(settings: ApprovalSettings, confirmTurbo: boolean): Promise<ApprovalSettings>
+  send(
+    session: string,
+    text: string,
+    choice: string,
+    image?: Blob,
+    approvalVersion?: number,
+    approvalTimeoutSeconds?: number,
+  ): Promise<void>
   stream(session: Session, reset: boolean, receive: (frame: Frame) => void): Promise<void>
   inspect(worker: string, section: string): Promise<string>
   review(session: string): Promise<Review>
@@ -212,12 +238,12 @@ export function updateView(item: Session, changes: Partial<Session>): Change {
   const { session, title, pinned, archived, collection } = { ...item, ...changes }
   return { op: "edit", session, title, pinned: !!pinned, archived: !!archived, collection }
 }
-export function append(lines: Line[], next: Line): Line[] {
+export function append(lines: Line[], next: Line, cap = 200): Line[] {
   const last = lines.at(-1)
   if (next.label === "Assistant" && last?.label === "Assistant") {
     return [...lines.slice(0, -1), { ...last, text: last.text + next.text }]
   }
-  return [...lines.slice(-199), next]
+  return [...lines.slice(1 - cap), next]
 }
 // Some providers explicitly include a thinking block in their public text.
 // Treat it as inert message content, never as a tool or approval event.

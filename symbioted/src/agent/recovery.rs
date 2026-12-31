@@ -81,7 +81,7 @@ mod tests {
         }];
         let mut usage = Usage::default();
         let mut executions = 0;
-        let mut dispatch = |_: CallId, _: ToolRequest, _: Instant| {
+        let mut dispatch = |_: CallId, _: ToolRequest, _: &mut Instant| {
             executions += 1;
             Ok(ToolResult::Output {
                 status: "unknown".into(),

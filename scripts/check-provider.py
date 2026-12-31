@@ -257,8 +257,8 @@ class TestProvider(Fixture):
         while self.receive()["type"] != "ready":
             pass
 
-    def submit(self, prompt="go"):
-        self.send("submit", session=self.session, request=str(uuid.uuid4()), text=prompt)
+    def submit(self, prompt="go", **options):
+        self.send("submit", session=self.session, request=str(uuid.uuid4()), text=prompt, **options)
         start = self.receive()
         self.assertEqual(start["kind"]["type"], "user")
         return start["run"]
@@ -680,7 +680,7 @@ class TestProvider(Fixture):
         for mode in ["deny", "modified", "moved", "link", "timeout", "cancel", "approve"]:
             path.write_bytes(before)
             self.server.replies.put(response)
-            run = self.submit()
+            run = self.submit(approval_timeout_seconds=2)
             while True:
                 reply = self.receive()
                 if reply["type"] == "approval":

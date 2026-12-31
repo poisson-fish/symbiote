@@ -302,6 +302,8 @@ async fn serve_inner(
     let router = super::web::routes()
         .route("/v1/sessions", get(sessions))
         .route("/v1/providers", post(browser_profiles::change))
+        .route("/v1/approval-profile", post(super::approvals::choose))
+        .route("/v1/approval-settings", post(super::approvals::save))
         .route("/v1/organize", post(super::chat::change))
         .route("/v1/pending", get(pending))
         .route("/auth", post(accounts::auth))
@@ -593,10 +595,23 @@ fn apply(
             session: select(app, &db, &c, session, target)?,
         }),
         Command::Submit {
+            approval_version,
+            approval_timeout_seconds,
             session,
             request,
             text,
-        } => runs::submit(app, c, session, request, text, None),
+        } => runs::submit(
+            app,
+            c,
+            session,
+            request,
+            text,
+            None,
+            runs::ReviewOptions {
+                version: approval_version,
+                timeout_seconds: approval_timeout_seconds,
+            },
+        ),
         Command::Decide {
             session,
             run,
@@ -692,6 +707,8 @@ async fn image(State(app): State<Arc<App>>, req: Request) -> Response {
         let _slot = slot;
         let mut bytes = body.as_ref();
         let Some(Command::Submit {
+            approval_version,
+            approval_timeout_seconds,
             session,
             request,
             text,
@@ -699,7 +716,18 @@ async fn image(State(app): State<Arc<App>>, req: Request) -> Response {
         else {
             bail!("expected submit");
         };
-        let reply = runs::submit(&app, c, session, request, text, Some((&choice, bytes)))?;
+        let reply = runs::submit(
+            &app,
+            c,
+            session,
+            request,
+            text,
+            Some((&choice, bytes)),
+            runs::ReviewOptions {
+                version: approval_version,
+                timeout_seconds: approval_timeout_seconds,
+            },
+        )?;
         let mut data = Vec::new();
         protocol::send(&mut data, &reply)?;
         Ok(data)
@@ -1032,6 +1060,7 @@ fn session_list(app: &App, db: &Connection, c: &Client) -> Result<Value> {
         let mut item =
             json!({"session":id,"worker":scope.worker,"active":active,"profile":profile});
         if c.browser {
+            item["approval"] = json!(super::approvals::current(&tx, c, scope.id)?);
             // Only derive a preview after all the replay checks above.
             let first = next_event(&tx, scope.id, 0)?.and_then(|e| match e.kind {
                 EventKind::User { text, .. } => Some(
@@ -1060,6 +1089,7 @@ fn session_list(app: &App, db: &Connection, c: &Client) -> Result<Value> {
     }
     let mut response = json!({"actor":c.actor,"segment":c.segment,"sessions":items});
     if c.browser {
+        super::approvals::add_settings(&tx, c, &mut response)?;
         response["collections"] = json!(super::chat::list(&tx, c)?);
     }
     Ok(response)
@@ -1182,6 +1212,9 @@ async fn artifact(
 }
 #[derive(Deserialize)]
 struct Cursor {
+    // Opt-in metadata has a separate cursor. Legacy v1 clients see the
+    // original contiguous sequence, including on reconnect and export.
+    audit: Option<i64>,
     session: SessionId,
     #[serde(default)]
     after: u64,
@@ -1199,6 +1232,26 @@ struct Feed {
     started: Instant,
 }
 impl Feed {
+    fn audit(&mut self) -> Result<Option<sse::Event>> {
+        let Some(after) = self.cursor.audit else {
+            return Ok(None);
+        };
+        if self.cursor.export || !self.client.browser {
+            return Ok(None);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let Some((cursor, record)) =
+            super::approvals::next(&tx, &self.client, self.cursor.session, after)?
+        else {
+            return Ok(None);
+        };
+        Scope::load(&tx, &self.client, self.cursor.session, false)?;
+        tx.commit()?;
+        self.cursor.audit = Some(cursor);
+        Ok(Some(
+            sse::Event::default().event("audit").json_data(record)?,
+        ))
+    }
     fn poll(&mut self) -> Result<Option<Reply>> {
         let id = self.cursor.session;
         let tx = self.db.unchecked_transaction()?;
@@ -1275,6 +1328,9 @@ async fn events(
         loop {
             if f.started.elapsed() > Duration::from_secs(60) {
                 return None;
+            }
+            if let Some(record) = f.audit().ok()? {
+                return Some((Ok::<_, Infallible>(record), f));
             }
             match f.poll() {
                 Err(_) => return None,

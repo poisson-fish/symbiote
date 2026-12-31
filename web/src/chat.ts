@@ -1,3 +1,4 @@
+import { AuditLog, byId, defaults, type Selection, type Profile, type ApprovalSettings } from "./approvals"
 import { batch, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js"
 import {
   append,
@@ -32,6 +33,7 @@ export function createChat(
   disconnected: () => boolean = () => false,
   draft = "",
   fleetStatus?: () => FleetStatus,
+  preferences?: () => ApprovalSettings | undefined,
 ) {
   const [segment, setSegment] = createSignal(account.segments[0] || "")
   const [library, setLibrary] = createSignal(empty())
@@ -43,7 +45,15 @@ export function createChat(
   const [profile, setProfile] = createSignal("")
   const [target, setTarget] = createSignal("")
   const [history, setHistory] = createSignal(false)
-  const [lines, setLines] = createSignal<Line[]>([])
+  const [rawLines, setLines] = createSignal<Line[]>([])
+  const [records, setRecords] = createSignal(new AuditLog(), { equals: false })
+  const lines = createMemo(() => records().merge(rawLines()))
+  const [windowSize, setWindowSize] = createSignal(200)
+  const [draftApproval, setDraftApproval] = createSignal<Profile>()
+  const [savingProfile, setSavingProfile] = createSignal(false)
+  const approvalSettings = () => preferences?.() ?? library().approval_settings ?? defaults()
+  const supportsProfiles = () => !!library().approval_settings
+
   const [review, setReview] = createSignal<Review>()
   const [active, setActive] = createSignal(false)
   const [ready, setReady] = createSignal(false)
@@ -58,6 +68,10 @@ export function createChat(
   const sessions = () => library().sessions
   const spaces = () => library().collections
   const session = createMemo(() => sessions().find((s) => s.session === id()))
+  const approval = createMemo<Profile>(
+    () =>
+      session()?.approval?.profile ?? (id() ? "restricted" : (draftApproval() ?? byId(approvalSettings()))),
+  )
   const targets = createMemo(() => chatTargets(data()))
   const workers = createMemo(() => targets().filter((w) => w !== data()?.chat_only))
   const chatOnly = () => !!worker() && worker() === data()?.chat_only
@@ -90,7 +104,8 @@ export function createChat(
   const images = () => canSeeImages(worker(), model())
   const content = createMemo(() => prompt(text(), files()))
   const size = () => bytes(content())
-  const blocked = () => !ready() || sending() || history() || !route() || (!!id() && !session()?.writable)
+  const blocked = () =>
+    !ready() || sending() || savingProfile() || history() || !route() || (!!id() && !session()?.writable)
   const sendable = () =>
     !blocked() &&
     !active() &&
@@ -118,6 +133,9 @@ export function createChat(
     setActive(false)
     setHistory(false)
     setLines([])
+    setRecords(new AuditLog())
+    setWindowSize(200)
+    setDraftApproval(undefined)
     setTarget("")
     setSection("")
     setReport("")
@@ -129,6 +147,7 @@ export function createChat(
     setReady(false)
     clearReview()
     setBusy(false)
+    setSavingProfile(false)
     setSection("")
     setReport("")
     setStatus(navigator.onLine ? "Reconnecting…" : "Offline. Reconnect to continue.")
@@ -177,7 +196,14 @@ export function createChat(
     const token = reviewId
     try {
       const result = await connection.review(id())
-      if (epoch === version && reviewId === token && ready()) setReview(result)
+      const recorded = records().calls.get(result.call)
+      if (
+        epoch === version &&
+        reviewId === token &&
+        ready() &&
+        (!recorded || recorded.decision === "pending")
+      )
+        setReview(result)
     } catch {
       if (epoch === version && reviewId === token)
         setError("The action is unavailable or its inputs changed. Refresh to check again.")
@@ -185,12 +211,29 @@ export function createChat(
   }
   function receive(event: Frame, epoch: number) {
     if (epoch !== version) return
+    if (event.audit) {
+      const entry = event.audit
+      if (entry.session !== id()) return
+      if (entry.record.kind === "profile" && entry.record.selection)
+        updateSelection(id(), entry.record.selection)
+      setRecords((log) => {
+        log.add(entry)
+        return log
+      })
+      if (
+        entry.record.kind === "approval" &&
+        entry.record.call === review()?.call &&
+        entry.record.decision !== "pending"
+      )
+        clearReview()
+      return
+    }
     if (event.target) {
       setTarget(event.target)
       setHistory(!!event.history)
     }
     if (event.sequence && event.label && event.text !== undefined) {
-      setLines((prev) => append(prev, event as Line))
+      setLines((prev) => append(prev, event as Line, windowSize()))
       if (event.label === "Request") {
         const preview = event.text.split("\n")[0].slice(0, 70)
         setLibrary((prev) => ({
@@ -317,12 +360,65 @@ export function createChat(
   async function edit(item: Session, changes: Partial<Session>) {
     await change(updateView(item, changes))
   }
+  function updateSelection(selected: string, approval: Selection) {
+    setLibrary((prev) => ({
+      ...prev,
+      sessions: prev.sessions.map((item) =>
+        item.session === selected && (item.approval?.version ?? 0) < approval.version
+          ? { ...item, approval }
+          : item,
+      ),
+    }))
+  }
+  async function chooseApproval(next: Profile) {
+    if (!supportsProfiles() || blocked() || active() || chatOnly()) return
+    if (!id()) {
+      setDraftApproval(next)
+      return
+    }
+    const epoch = version
+    const selected = id()
+    setSavingProfile(true)
+    setError("")
+    try {
+      const approval = await connection.chooseApproval(selected, session()?.approval?.version ?? 0, next)
+      if (version === epoch) updateSelection(selected, approval)
+    } catch (e) {
+      if (version === epoch) {
+        setError((e as Error).message)
+        void reload()
+      }
+    } finally {
+      if (version === epoch) setSavingProfile(false)
+    }
+  }
+  async function saveApprovals(settings: ApprovalSettings, confirm: boolean) {
+    const epoch = version
+    const updated = await connection.saveApprovals(settings, confirm)
+    if (epoch !== version) throw Error("Connection changed. Check your settings.")
+    setLibrary((prev) => ({ ...prev, approval_settings: updated }))
+  }
+  function loadEarlier() {
+    if (!ready() || !id() || sending() || active()) return
+    setWindowSize((n) => n + 200)
+    reset = true
+    setLines([])
+    setRecords(new AuditLog())
+    void reload()
+  }
   async function send() {
     const routeValue = route()
     if (!sendable() || !routeValue) return
     const epoch = version
     const message = content(),
       image = files().find((f) => f.image)?.image
+    const desired = supportsProfiles() && !chatOnly() ? approval() : undefined
+    // Only send Nexus account settings to agents that advertise support.
+    const timeoutSeconds =
+      desired && library().approval_settings?.approval_timeout_seconds !== undefined
+        ? preferences?.()?.approval_timeout_seconds
+        : undefined
+    let approvalVersion = session()?.approval?.version
     let selected = id()
     setError("")
     setSending(true)
@@ -341,7 +437,12 @@ export function createChat(
           })
       }
       if (epoch !== version) return
-      await connection.send(selected, message, routeValue.choice, image)
+      if (desired && approvalVersion === undefined) {
+        const saved = await connection.chooseApproval(selected, 0, desired)
+        if (epoch !== version) return
+        approvalVersion = saved.version
+      }
+      await connection.send(selected, message, routeValue.choice, image, approvalVersion, timeoutSeconds)
       if (epoch !== version) return
       setText("")
       setFiles([])
@@ -474,6 +575,13 @@ export function createChat(
     review,
     clearReview,
     lines,
+    loadEarlier,
+    hasEarlier: () => rawLines().length >= windowSize() && (rawLines()[0]?.sequence ?? 0) > 1,
+    approval,
+    approvalSettings,
+    supportsProfiles,
+    chooseApproval,
+    saveApprovals,
     async inspect(worker: string, key: string) {
       const source = workers().find((w) => w.worker === worker)
       if (!ready() || !id() || !source?.online || !source.sections.includes(key))

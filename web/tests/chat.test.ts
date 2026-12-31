@@ -232,3 +232,73 @@ test("workspace discovery combines bounded pages from the same host", async (t) 
     ["binding", "other"],
   )
 })
+
+import { AuditLog, defaults, rulesFor, timeLeft, type Approval } from "../src/approvals.ts"
+
+test("approval replay replaces pending in place, preserves turn order and exports safe status", () => {
+  const log = new AuditLog()
+  const session = "one"
+  const lines: Line[] = [
+    { sequence: 1, run: "a", label: "Request", text: "Make a change" },
+    { sequence: 2, run: "a", call: "x", label: "Action", text: "patch" },
+    { sequence: 3, run: "a", label: "Run", text: "Complete" },
+    { sequence: 4, run: "b", label: "Request", text: "Check this" },
+  ]
+  const pending: Approval = {
+    kind: "approval",
+    actor: "ari",
+    run: "a",
+    call: "x",
+    tool: "patch",
+    target: "alpha",
+    requested: 1000,
+    expires: 60000,
+    decision: "pending",
+    outcome: "pending",
+    automatic: false,
+    task: false,
+    profile: "restricted",
+  }
+  log.add({ session, cursor: 1, record: { kind: "turn", actor: "ari", run: "a", profile: "restricted" } })
+  log.add({ session, cursor: 2, record: pending })
+  assert.match(log.merge(lines)[1].text, /Awaiting approval/)
+  log.add({ session, cursor: 3, record: { ...pending, decision: "denied", decided: 2000 } })
+  log.add({
+    session,
+    cursor: 4,
+    record: {
+      kind: "profile",
+      actor: "sam",
+      previous: "restricted",
+      profile: { name: "Build", revision: 2 },
+      time: 3000,
+      after: 3,
+    },
+  })
+  log.add({ session, cursor: 2, record: pending })
+  const merged = log.merge(lines)
+  assert.deepEqual(
+    merged.map((l) => l.label),
+    ["Request", "Approval", "Run", "Profile", "Request"],
+  )
+  assert.equal(merged[0].turn?.actor, "ari")
+  assert.match(merged[1].text, /Denied 1970-01-01T00:00:02.000Z · Did not run/)
+  assert.match(merged[3].text, /sam switched from Restricted to Build · v2/)
+  assert.equal(log.merge([{ ...lines[1], run: "another" }])[0].label, "Action")
+})
+
+test("duplicating a preset preserves the intended policy for every category", () => {
+  assert.equal(rulesFor("read_only").reads, "auto")
+  assert.equal(rulesFor("read_only").preferences, "block")
+  assert.equal(rulesFor("restricted").files, "ask")
+  assert.equal(rulesFor("unrestricted").sandbox, "configured")
+  assert.ok(Object.values(rulesFor("turbo")).every((r) => r === "auto"))
+})
+
+test("review timeout defaults to five minutes and formats the time remaining", () => {
+  assert.equal(defaults().approval_timeout_seconds, 300)
+  assert.equal(timeLeft(300), "5m 00s left")
+  assert.equal(timeLeft(61), "1m 01s left")
+  assert.equal(timeLeft(30), "30s left")
+  assert.equal(timeLeft(3600), "1h 0m left")
+})

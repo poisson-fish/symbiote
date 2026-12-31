@@ -497,6 +497,10 @@ export function ProviderEditor(p: { chat: Chat }) {
                     Allow recursive text search across workspace files
                   </label>
                 </Show>
+                <p class="text-xs leading-5 text-muted">
+                  Turbo and custom approval profiles can approve enabled actions automatically, including
+                  commands set to ask every time.
+                </p>
                 <label class="flex items-center gap-2">
                   <input
                     class="!m-0 !size-4 shrink-0"
@@ -505,12 +509,12 @@ export function ProviderEditor(p: { chat: Chat }) {
                     checked={patchOn()}
                     onChange={(e) => setPatchOn(e.currentTarget.checked)}
                   />
-                  Allow reviewed file edits
+                  Allow file edits
                 </label>
                 <Show when={settings()?.file_tools && patchOn()}>
                   <label class="ml-6 flex items-center gap-2">
                     <input class="!m-0 !size-4 shrink-0" name="create" type="checkbox" checked={spec?.create} />
-                    Allow reviewed creation of new files
+                    Allow creation of new files
                   </label>
                 </Show>
                 <label class="flex items-center gap-2">
@@ -575,7 +579,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                       {machineWide()
                         ? "Also enable access in the workspace’s tool settings."
                         : "Requires gateway configuration and workspace grants."}{" "}
-                      Review each request before sending.
+                      Turbo and custom profiles can send requests automatically.
                     </p>
                     <Show when={webTools().includes("web_search") || spec?.web_search}>
                       <label class="flex items-center gap-2">

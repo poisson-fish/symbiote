@@ -249,6 +249,8 @@ impl Mobile {
                     "invalid message"
                 );
                 self.command(Command::Submit {
+                    approval_version: None,
+                    approval_timeout_seconds: None,
                     session: self.id.context("session")?,
                     request: Uuid::new_v4().into(),
                     text: text.into(),

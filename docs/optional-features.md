@@ -22,7 +22,9 @@ symbiote prompt --client "$C" --session "$S" review
 
 Ask the model to remember a style preference such as “Use concise replies.” The edit tool can replace the addendum with up to six distinct [supported sentences](../symbioted/src/protocol.rs). The separate reason is limited to 256 UTF-8 bytes and stays out of future system instructions. The owner profile accepts up to 1,024 UTF-8 bytes. Never put secrets in either layer. Both are sent to the selected model and could influence replies visible to collaborators.
 
-In review mode the run can finish while a proposal awaits a decision. Inspect the reason and diff, then use the proposal UUID from `show` to accept or reject once.
+With a selected [chat approval profile](chat.md#approval-profiles), enabled edits use the session approval flow. Restricted asks inline, Read Only blocks edits and Turbo approves without prompting. The mode must still permit editing.
+
+Without a selected profile, in review mode the run can finish while a proposal awaits a decision. Inspect the reason and diff, then use the proposal UUID from `show` to accept or reject once.
 
 ```sh
 symbiote prompt --client "$C" --session "$S" show

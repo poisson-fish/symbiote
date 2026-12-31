@@ -1,3 +1,4 @@
+import type { Audit } from "./approvals.ts"
 import type { Account, Connect, Discovery, Frame, Review, Route } from "./model"
 
 interface Wasm {
@@ -38,7 +39,8 @@ export function chatConnection(
   client: <T>(input: object) => T,
   request: (url: string, options: RequestInit) => Promise<Response>,
 ): Connect {
-  let currentId = ""
+  let currentId = "",
+    auditCursor = 0
   return (segment, signal) => {
     const check = () => {
       signal.throwIfAborted()
@@ -64,6 +66,8 @@ export function chatConnection(
       check()
       if (response.status === 401) expired()
       if (!response.ok) {
+        if (path.startsWith("approval-"))
+          throw Error("Could not save the approval profile. Refresh to check access and recent changes.")
         if (path === "providers" && response.status === 400)
           throw Error(
             "Could not save the provider. Check the profile name, endpoint and credentials. Refresh if another browser changed it.",
@@ -114,8 +118,21 @@ export function chatConnection(
           throw Error("Could not open session")
         return body.session
       },
-      async send(session, text, choice, image) {
-        const cmd = wire({ op: "submit", session, request: crypto.randomUUID(), text })
+      async chooseApproval(session, expected, profile) {
+        return (await api("approval-profile", JSON.stringify({ session, expected, profile }))).json()
+      },
+      async saveApprovals(settings, confirm_turbo) {
+        return (await api("approval-settings", JSON.stringify({ settings, confirm_turbo }))).json()
+      },
+      async send(session, text, choice, image, approval_version, approval_timeout_seconds) {
+        const cmd = wire({
+          op: "submit",
+          session,
+          request: crypto.randomUUID(),
+          text,
+          approval_version,
+          approval_timeout_seconds,
+        })
         const response = image
           ? await api("image", new Blob([cmd, image]), {
               "Content-Type": "application/octet-stream",
@@ -129,14 +146,20 @@ export function chatConnection(
       async stream(item, reset, receive) {
         const id = item.session
         const resume = !reset && currentId === id
-        if (!resume) client({ op: "open", id })
+        if (!resume) {
+          client({ op: "open", id })
+          auditCursor = 0
+        }
         currentId = id
         let cursor = resume ? after : 0
         // The gateway rotates SSE feeds every minute. Renew only the read
         // stream, never the session, submission or an approval.
         while (true) {
           const started = performance.now()
-          const response = await api("events?session=" + id + "&after=" + cursor)
+          const audit = item.approval !== undefined
+          const response = await api(
+            "events?session=" + id + "&after=" + cursor + (audit ? "&audit=" + auditCursor : ""),
+          )
           const target = response.headers.get("x-symbiote-target")
           const prefix = [account.actor, segment, item.worker, ""].join(" / ")
           if (!target?.startsWith(prefix)) throw Error("Session target changed")
@@ -145,7 +168,8 @@ export function chatConnection(
             history: response.headers.get("x-symbiote-history-only") === "1",
           })
           const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
-          let buffer = ""
+          let buffer = "",
+            eventType = ""
           try {
             while (true) {
               let stalled = false
@@ -163,8 +187,21 @@ export function chatConnection(
               buffer = lines.pop()!
               if (buffer.length > 65536) throw Error("Oversize event")
               for (const line of lines) {
-                if (line.startsWith("data:"))
-                  receive(client<Frame>({ op: "event", data: line.slice(5).trim() + "\n" }))
+                if (!line) eventType = ""
+                if (line.startsWith("event:")) eventType = line.slice(6).trim()
+                if (!line.startsWith("data:")) continue
+                const data = line.slice(5).trim()
+                if (eventType === "audit" && audit) {
+                  const entry = JSON.parse(data) as Audit
+                  if (
+                    entry.session !== id ||
+                    !Number.isSafeInteger(entry.cursor) ||
+                    entry.cursor <= auditCursor
+                  )
+                    throw Error("Invalid approval record")
+                  receive({ audit: entry })
+                  auditCursor = entry.cursor
+                } else receive(client<Frame>({ op: "event", data: data + "\n" }))
               }
             }
           } finally {

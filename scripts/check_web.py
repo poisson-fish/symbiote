@@ -264,7 +264,7 @@ def exercise(h, context, page, playwright):
     h.decide(h.ari, patch, False)
     evidence(h, patch, "denied", 0)
     h.admin("grant", "ari", "lab", "alpha", "model-short")
-    expired = h.propose(h.ari, tool=tool, profile="short")
+    expired = h.propose(h.ari, tool=tool, profile="short", approval_timeout_seconds=2)
     select(expired)
     context.set_offline(True)
     evidence(h, expired, "expired", 0)

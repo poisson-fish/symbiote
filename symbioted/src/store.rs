@@ -240,13 +240,23 @@ impl Store {
     }
 
     pub(crate) fn decide(&self, run: RunId, call: CallId, decision: &str) -> Result<bool> {
+        Self::decide_on(&self.db, self.id, run, call, decision)
+    }
+
+    pub(crate) fn decide_on(
+        db: &Connection,
+        id: SessionId,
+        run: RunId,
+        call: CallId,
+        decision: &str,
+    ) -> Result<bool> {
         let now = now_ms() as i64;
-        let changed=self.db.execute("UPDATE approvals SET decision=CASE WHEN expires_ms<=?1 THEN 'expired' ELSE ?2 END, decided_ms=?1
+        let changed=db.execute("UPDATE approvals SET decision=CASE WHEN expires_ms<=?1 THEN 'expired' ELSE ?2 END, decided_ms=?1
             WHERE call=?3 AND run=?4 AND decision='pending' AND EXISTS
             (SELECT 1 FROM runs WHERE id=?4 AND session=?5 AND finished=0)",
-            params![now,decision,call.to_string(),run.to_string(),self.id.to_string()])?;
+            params![now,decision,call.to_string(),run.to_string(),id.to_string()])?;
         ensure!(changed == 1, "invalid or consumed approval");
-        Ok(self.db.query_row(
+        Ok(db.query_row(
             "SELECT decision='approved' FROM approvals WHERE call=?1",
             [call.to_string()],
             |r| r.get(0),
@@ -267,7 +277,7 @@ impl Store {
                 ToolResult::UntrustedSearch { .. } | ToolResult::UntrustedPage { .. } => {
                     "retrieved"
                 }
-                ToolResult::Applied => "applied",
+                ToolResult::Applied | ToolResult::PromptEdit { pending: false } => "applied",
                 ToolResult::Output { status, .. }
                     if crate::agent::history::execution_uncertain(status) =>
                 {

@@ -170,3 +170,43 @@ CREATE TABLE IF NOT EXISTS managed_members (
     uid TEXT PRIMARY KEY REFERENCES accounts(uid) ON DELETE CASCADE,
     account TEXT UNIQUE NOT NULL
 );
+
+-- Immutable selections. A new account UID cannot inherit a previous user's
+-- automation. Turns keep their exact selection, even after a template changes.
+CREATE TABLE IF NOT EXISTS approval_settings (
+    uid TEXT PRIMARY KEY, settings TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS session_profiles (
+    id INTEGER PRIMARY KEY, session TEXT NOT NULL REFERENCES scopes(session) ON DELETE CASCADE,
+    uid TEXT NOT NULL, actor TEXT NOT NULL, profile TEXT NOT NULL, previous TEXT,
+    time_ms INTEGER NOT NULL, after_seq INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS session_profile_lookup ON session_profiles(session,uid,id);
+CREATE TABLE IF NOT EXISTS run_profiles (
+    run TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE, profile TEXT NOT NULL
+);
+-- A cursor over display records only. Replacing a reference gives it a newer
+-- cursor without copying the approval, its arguments or any tool output.
+CREATE TABLE IF NOT EXISTS approval_feed (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    call TEXT UNIQUE REFERENCES approvals(call) ON DELETE CASCADE,
+    change_id INTEGER UNIQUE REFERENCES session_profiles(id) ON DELETE CASCADE,
+    turn TEXT UNIQUE REFERENCES run_profiles(run) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS approval_cursor ON approval_feed(session,id);
+CREATE TRIGGER IF NOT EXISTS publish_proposal AFTER INSERT ON approvals BEGIN
+    INSERT INTO approval_feed(session,call) SELECT session,NEW.call FROM runs WHERE id=NEW.run;
+END;
+CREATE TRIGGER IF NOT EXISTS publish_decision AFTER UPDATE OF decision,outcome,finished_ms ON approvals BEGIN
+    DELETE FROM approval_feed WHERE call=NEW.call;
+    INSERT INTO approval_feed(session,call) SELECT session,NEW.call FROM runs WHERE id=NEW.run;
+END;
+CREATE TRIGGER IF NOT EXISTS publish_selection AFTER INSERT ON session_profiles BEGIN
+    INSERT INTO approval_feed(session,change_id) VALUES(NEW.session,NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS publish_turn_profile AFTER INSERT ON run_profiles BEGIN
+    INSERT INTO approval_feed(session,turn) SELECT session,NEW.run FROM runs WHERE id=NEW.run;
+END;
+INSERT INTO approval_feed(session,call)
+    SELECT r.session,a.call FROM approvals a JOIN runs r ON r.id=a.run
+    WHERE NOT EXISTS (SELECT 1 FROM approval_feed f WHERE f.call=a.call);

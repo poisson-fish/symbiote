@@ -102,12 +102,32 @@ impl Pin {
         )?;
         Ok(())
     }
+    pub fn review(&self, db: &Connection, tool: &Tool) -> Result<Review> {
+        let current = load(db, self.key.clone(), None)?;
+        ensure!(
+            self.enabled() && current.revision == self.revision,
+            "preferences changed"
+        );
+        tool.validate()?;
+        Ok(Review {
+            revision: digest(serde_json::to_vec(&(tool, &self.key, self.revision))?),
+            policy: "preferences".into(),
+            detail:
+                "Replace your saved reply preferences for future turns in this workspace and model."
+                    .into(),
+        })
+    }
+    pub fn automatic(&self) -> bool {
+        self.mode == "auto"
+    }
+
     pub fn edit(
         &self,
         db: &mut Connection,
         c: &Client,
         session: SessionId,
         tool: &Tool,
+        reviewed: bool,
         live: impl Fn() -> bool,
     ) -> Result<ToolResult> {
         let Tool::EditPrompt {
@@ -132,7 +152,7 @@ impl Pin {
         );
         let addendum = preferences.join("\n");
         ensure!(current.addendum != addendum && live(), "stale");
-        let pending = current.mode == "review";
+        let pending = current.mode == "review" && !reviewed;
         if pending {
             let count: i64 = tx.query_row(
                 "SELECT count(*) FROM prompt_reviews WHERE scope=? AND decision='pending'",
@@ -153,7 +173,12 @@ impl Pin {
             )?;
         } else {
             current.addendum = addendum;
-            current.save(&tx, &format!("Automatic edit · {reason}"))?;
+            let source = if reviewed {
+                "Chat approval"
+            } else {
+                "Automatic edit"
+            };
+            current.save(&tx, &format!("{source} · {reason}"))?;
         }
         tx.commit()?;
         Ok(ToolResult::PromptEdit { pending })

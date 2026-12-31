@@ -476,8 +476,11 @@ impl Run<'_> {
                 Ok(match worker.decide(&req) {
                     Decision::Allow if effect == Effect::Read => worker.execute(&req),
                     decision if effect != Effect::Read => {
-                        if let Some(permit) = consent(call, req, decision, deadline)? {
-                            worker.approved(permit, cancel, deadline)
+                        let start = Instant::now();
+                        let permit = consent(call, req, decision, *deadline)?;
+                        *deadline += start.elapsed();
+                        if let Some(permit) = permit {
+                            worker.approved(permit, cancel, *deadline)
                         } else {
                             ToolResult::Denied
                         }
@@ -494,12 +497,12 @@ impl Run<'_> {
         mut emit: impl FnMut(EventKind) -> Result<()>,
         sample: impl FnOnce(&[crate::metadata::Section], Instant) -> Option<WorkerContext>,
         mut authorize: impl FnMut(Option<&crate::metadata::WorkerQuery>) -> Result<()>,
-        mut dispatch: impl FnMut(CallId, ToolRequest, Instant) -> Result<ToolResult>,
+        mut dispatch: impl FnMut(CallId, ToolRequest, &mut Instant) -> Result<ToolResult>,
     ) -> Result<Finish> {
         let scoped = self.provider.for_run();
         let provider = scoped.as_deref().unwrap_or(self.provider);
         let limits = provider.limits();
-        let control = Control::new(self.cancel, limits);
+        let mut control = Control::new(self.cancel, limits);
         let mut tools = provider.tools(self.worker);
         tools.retain(|name| self.worker.allows_tool(name));
         let workspace = !tools.is_empty();
@@ -680,7 +683,8 @@ impl Run<'_> {
             if control.stopped() {
                 return pause(&mut emit, "Run time limit reached.");
             }
-            let result = dispatch(call, req, control.deadline)?;
+            // The dispatcher pauses this budget only for human review.
+            let result = dispatch(call, req, &mut control.deadline)?;
             let size = serde_json::to_vec(&result)?.len();
             ensure!(size <= MAX_PREVIEW, "oversized tool response");
             usage.tool_bytes += size as u64;

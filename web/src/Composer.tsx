@@ -1,6 +1,9 @@
+import { descriptions, profiles, revisionName, type Profile } from "./approvals"
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js"
 import {
   ArrowUp,
+  ShieldCheck,
+  Zap,
   ChevronDown,
   Cpu,
   FileText,
@@ -52,6 +55,51 @@ function Chip(props: { file: Attachment; remove: () => void; disabled: boolean }
         </dialog>
       </Show>
     </>
+  )
+}
+function ProfilePicker(props: { chat: Chat }) {
+  const c = props.chat
+  const title = (p: Profile) => (typeof p === "string" ? descriptions[p] : revisionName(p))
+  const key = (p: Profile) => (typeof p === "string" ? revisionName(p) : p.id + ":" + p.revision)
+  // An older revision can still be pinned after the template was edited or removed.
+  const choices = () => {
+    const current = c.approval(),
+      items = profiles(c.approvalSettings())
+    if (!items.some((p) => key(p) === key(current))) items.push(current)
+    return items
+  }
+  return (
+    <label
+      class="choice relative max-w-[36%] focus-within:ring-1 focus-within:ring-lilac"
+      title={title(c.approval())}
+      classList={{ "bg-amber-400/10 !text-amber-200": c.approval() === "turbo" }}
+    >
+      <Show when={c.approval() === "turbo"} fallback={<ShieldCheck size={16} />}>
+        <Zap size={16} />
+      </Show>
+      <span class="truncate">{revisionName(c.approval())}</span>
+      <ChevronDown size={13} />
+      <select
+        aria-label="Approval profile"
+        class="absolute inset-0 !m-0 !h-full !w-full opacity-0"
+        disabled={c.active() || c.blocked()}
+        value={key(c.approval())}
+        onChange={(e) => {
+          const selected = choices().find((p) => key(p) === e.currentTarget.value)
+          e.currentTarget.value = key(c.approval())
+          if (selected) void c.chooseApproval(selected)
+        }}
+      >
+        <For each={choices()}>
+          {(p) => (
+            <option value={key(p)} selected={key(p) === key(c.approval())}>
+              {revisionName(p)}
+              {p === "turbo" ? " — No prompts" : ""}
+            </option>
+          )}
+        </For>
+      </select>
+    </label>
   )
 }
 export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") => void }) {
@@ -213,6 +261,9 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
                 <span class="truncate">{c.workspaceName(c.worker()?.worker)}</span>
                 <ChevronDown size={13} />
               </button>
+              <Show when={c.supportsProfiles() && c.worker() && !c.chatOnly()}>
+                <ProfilePicker chat={c} />
+              </Show>
               <div class="ml-auto" />
               <Show
                 when={c.active() && c.ready()}

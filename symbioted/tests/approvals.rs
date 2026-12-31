@@ -137,6 +137,8 @@ fn consent_is_one_use_and_fails_closed() -> Result<()> {
         send(
             reader.get_ref(),
             &Command::Submit {
+                approval_version: None,
+                approval_timeout_seconds: (mode == Mode::Timeout).then_some(1),
                 session,
                 request: RequestId::random(),
                 text: "run".into(),
