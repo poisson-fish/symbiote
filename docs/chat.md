@@ -50,4 +50,20 @@ The gateway root opens the most recent accessible, unarchived conversation unles
 
 The gateway returns up to 256 recent sessions. The browser keeps the latest 200 activity entries after merging adjacent text fragments. Chat history stays on the gateway. Nexus keeps a non-exportable browser key and the approved gateway fingerprint in site storage. It also remembers the selected gateway in the tab. No action is queued or automatically resubmitted after a disconnect. If sending was interrupted, verify the session before trying again.
 
+## Workspace tools and model responses
+
+The agent offers a tool only when the connected worker, workspace policy, user grants and model profile permit it. A prompt-only profile or **No workspace** sends no tools.
+
+| Worker tools | Availability |
+| --- | --- |
+| `list`, `read`, `search` | Enable file reads for the provider. List a directory, read up to 32 lines or find the first literal match in a file. |
+| `patch` | Reviewed replacement of one exact match in an existing file on macOS or Linux. |
+| `test` | Reviewed Python unit tests on a Linux worker that passes the isolation checks. |
+| `shell`, `powershell`, `sandbox` | Select one [command mode](gateway.md#agent-commands). Host mode uses the worker account's Unix shell or Windows PowerShell. Sandbox mode uses a disposable Docker container. |
+| `range` | Read up to 300 more bytes when a command or test returns an output handle in this turn. |
+
+Providers saved in the browser can stream a progress message before requesting one tool. Open **Agent activity** to see the message, call and result. Only a complete, validated structured request can run. A missing stream terminator stops the call. An unknown action outcome includes the call ID so you can check it before repeating the action.
+
+The model server controls reasoning. The provider editor sends no reasoning switch or effort level. Separate `reasoning` and `reasoning_content` fields are ignored. Leading `<think>` text sent as ordinary message content is part of the transcript.
+
 See the [isolated browser rehearsal](windows-and-wsl.md#browser-checks) for Chromium and WebKit checks and [licenses](../web/licenses.txt) for the bundled assets.

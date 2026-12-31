@@ -8,30 +8,30 @@ Run a unified Symbiote agent on your own machines. Every agent can host chats, s
 
 ## Download
 
-[Private alpha 0.1.0-alpha.11](https://github.com/poisson-fish/symbiote/releases/tag/v0.1.0-alpha.11) · [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.11/SHA256SUMS) · [Signature](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.11/SHA256SUMS.minisig) · [Public key](https://symbiote.nexus/.well-known/symbiote.pub) · [All releases](https://github.com/poisson-fish/symbiote/releases)
+[Private alpha 0.1.0-alpha.12](https://github.com/poisson-fish/symbiote/releases/tag/v0.1.0-alpha.12) · [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.12/SHA256SUMS) · [Signature](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.12/SHA256SUMS.minisig) · [Public key](https://symbiote.nexus/.well-known/symbiote.pub) · [All releases](https://github.com/poisson-fish/symbiote/releases)
 
 Sign in to GitHub with repository access. Choose the machine that will run the software. On Unix, `uname -m` prints the CPU. Skip the “Source code” downloads unless you plan to build from source.
 
 **Verified download from a trusted checkout** · With Python 3.10+, [Minisign](https://jedisct1.github.io/minisign/) and GitHub CLI signed in, run the following from the repository root. It downloads the native full package and checks the release signature, version, platform and SHA-256 before saving it. For static workers or another machine, add `--target` with a target such as `aarch64-unknown-linux-musl`.
 
 ```sh
-python3 scripts/download-release.py v0.1.0-alpha.11
+python3 scripts/download-release.py v0.1.0-alpha.12
 ```
 
 **Browser download** · Pick one archive and [verify it](#verify-a-browser-download) before extraction.
 
 | Machine | Download | Includes |
 | --- | --- | --- |
-| macOS | [Apple silicon](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.11/symbiote-0.1.0-alpha.11-aarch64-apple-darwin.tar.gz) · [Intel](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.11/symbiote-0.1.0-alpha.11-x86_64-apple-darwin.tar.gz) | Unified agent and terminal |
-| Linux with glibc or WSL 2 | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.11/symbiote-0.1.0-alpha.11-x86_64-unknown-linux-gnu.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.11/symbiote-0.1.0-alpha.11-aarch64-unknown-linux-gnu.tar.gz) | Unified agent and terminal |
-| Windows x64 | [Windows ZIP](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.11/symbiote-0.1.0-alpha.11-x86_64-pc-windows-msvc.zip) · [MinGW alternative](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.11/symbiote-0.1.0-alpha.11-x86_64-pc-windows-gnu.zip) | Native unified agent and terminal |
-| Linux static | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.11/worker-0.1.0-alpha.11-x86_64-unknown-linux-musl.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.11/worker-0.1.0-alpha.11-aarch64-unknown-linux-musl.tar.gz) · [ARMv7 hard float](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.11/worker-0.1.0-alpha.11-armv7-unknown-linux-musleabihf.tar.gz) · [RISC-V 64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.11/worker-0.1.0-alpha.11-riscv64gc-unknown-linux-musl.tar.gz) | Static worker only |
+| macOS | [Apple silicon](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.12/symbiote-0.1.0-alpha.12-aarch64-apple-darwin.tar.gz) · [Intel](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.12/symbiote-0.1.0-alpha.12-x86_64-apple-darwin.tar.gz) | Unified agent and terminal |
+| Linux with glibc or WSL 2 | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.12/symbiote-0.1.0-alpha.12-x86_64-unknown-linux-gnu.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.12/symbiote-0.1.0-alpha.12-aarch64-unknown-linux-gnu.tar.gz) | Unified agent and terminal |
+| Windows x64 | [Windows ZIP](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.12/symbiote-0.1.0-alpha.12-x86_64-pc-windows-msvc.zip) · [MinGW alternative](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.12/symbiote-0.1.0-alpha.12-x86_64-pc-windows-gnu.zip) | Native unified agent and terminal |
+| Linux static | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.12/worker-0.1.0-alpha.12-x86_64-unknown-linux-musl.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.12/worker-0.1.0-alpha.12-aarch64-unknown-linux-musl.tar.gz) · [ARMv7 hard float](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.12/worker-0.1.0-alpha.12-armv7-unknown-linux-musleabihf.tar.gz) · [RISC-V 64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.12/worker-0.1.0-alpha.12-riscv64gc-unknown-linux-musl.tar.gz) | Static worker only |
 
 Both Windows ZIPs include the [native agent](docs/windows-and-wsl.md#host-a-native-gateway). Use the MSVC build by default. Host PowerShell works without WSL. The optional disposable sandbox requires Docker with Linux containers.
 
 ### Verify a browser download
 
-1. Save [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.11/SHA256SUMS) and [SHA256SUMS.minisig](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.11/SHA256SUMS.minisig) next to your archive. Save the [independently hosted public key](https://symbiote.nexus/.well-known/symbiote.pub) as `symbiote.pub`. Keep this key for upgrades.
+1. Save [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.12/SHA256SUMS) and [SHA256SUMS.minisig](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.12/SHA256SUMS.minisig) next to your archive. Save the [independently hosted public key](https://symbiote.nexus/.well-known/symbiote.pub) as `symbiote.pub`. Keep this key for upgrades.
 2. In that folder, run `minisign -V -p symbiote.pub -m SHA256SUMS`. Stop on any error.
 3. Run `shasum -a 256 FILE` on macOS, `sha256sum FILE` on Linux or `Get-FileHash FILE -Algorithm SHA256` in PowerShell. Replace `FILE` with the archive name. Extract only when the digest matches the entry for the exact version and platform.
 
@@ -144,7 +144,7 @@ For bearer authentication add `"secret_file": "/absolute/path/to/key"` to the se
 
 - `prompt_only` sends the system instructions, prompts and conversation context for this profile. Use an empty feature list for text-only servers. Add `usage` if the server supports `stream_options.include_usage`.
 - `workspace` permits selected tools and their results to reach the model. Enable `read` for list, search and range reads, `patch` for reviewed replacements and `test` for isolated Python tests. Test output can include source text. The worker dashboard stays out of model requests.
-- The adapter accepts one choice with text or a single structured tool call. It requires a matching finish reason and `[DONE]`. A malformed, incomplete, mixed or parallel call cannot execute. It never treats prose as a command.
+- The adapter accepts one choice and at most one structured tool call. Providers saved in the browser, including fleet providers, may stream progress text before the call. Standalone file profiles and paired providers still require separate text and tool responses. Calls require a matching finish reason and `[DONE]`. Interleaved text, malformed arguments, incomplete streams and parallel calls cannot trigger execution. Prose never becomes a command.
 - The example shows the default limits. The gateway reserves the reply allowance before each call and pauses if the request cannot fit. Estimates use one token per four serialized bytes, rounded up. Provider counts appear separately when supplied. The larger of each count and estimate is charged after a call. The estimate cannot guarantee an exact provider token ceiling.
 - The gateway keeps recent exchanges and reconstructs an extractive checkpoint of older turns from saved events. Label important lines with `Decision`, `Constraint` or `Pending` to preserve them. Other details may be shortened. Source numbers refer to event sequences. Checkpointing makes no extra model call. If the checkpoint and recent exchange cannot fit, start a new session with a shorter prompt.
 

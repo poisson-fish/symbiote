@@ -57,6 +57,7 @@ pub struct Decoder {
     name: String,
     arguments: String,
     text: bool,
+    tool_started: bool,
     usage: bool,
     key: Option<String>,
     tail: String,
@@ -136,9 +137,7 @@ impl Decoder {
             let data = std::mem::take(&mut self.data);
             if data.trim() == "[DONE]" {
                 match self.finish.as_deref() {
-                    Some("tool_calls")
-                        if !self.text && self.id.is_some() && !self.name.is_empty() =>
-                    {
+                    Some("tool_calls") if self.id.is_some() && !self.name.is_empty() => {
                         let args = self
                             .arguments
                             .trim()
@@ -158,14 +157,13 @@ impl Decoder {
                                 "invalid echo"
                             );
                         }
+                        // A provider may narrate before its structured call. Finish
+                        // the public text (including any held credential prefix)
+                        // before handing the call to the completion policy.
+                        self.flush(true)?;
                         self.ready.push_back(Chunk::ToolJson(raw));
                     }
-                    Some("stop")
-                        if self.text
-                            && self.name.is_empty()
-                            && self.id.is_none()
-                            && self.arguments.is_empty() =>
-                    {
+                    Some("stop") if self.text && !self.tool_started => {
                         self.flush(true)?;
                     }
                     Some("length") => self.ready.push_back(Chunk::Length),
@@ -190,10 +188,7 @@ impl Decoder {
                         "unsupported choice"
                     );
                     if let Some(content) = delta.content.filter(|s| !s.is_empty()) {
-                        ensure!(
-                            self.id.is_none() && self.name.is_empty() && self.arguments.is_empty(),
-                            "mixed stream"
-                        );
+                        ensure!(!self.tool_started, "text after tool fragment");
                         self.text = true;
                         self.tail.push_str(&content);
                         self.flush(false)?;
@@ -202,11 +197,11 @@ impl Decoder {
                     ensure!(calls.len() <= 1, "parallel calls disabled");
                     for call in calls {
                         ensure!(
-                            !self.text
-                                && call.index == 0
+                            call.index == 0
                                 && call.r#type.as_deref().is_none_or(|v| v == "function"),
                             "invalid call"
                         );
+                        self.tool_started = true;
                         if let Some(id) = call.id.filter(|v| !v.is_empty()) {
                             ensure!(self.id.is_none() && id.len() <= 256, "duplicate call");
                             self.id = Some(id);
@@ -265,6 +260,66 @@ impl Decoder {
 #[cfg(test)]
 mod responses_tests {
     use super::*;
+    use serde_json::{Value, json};
+
+    fn delta(decoder: &mut Decoder, delta: Value, finish: Option<&str>) -> Result<()> {
+        let frame = json!({"choices":[{"index":0, "delta":delta, "finish_reason":finish}]});
+        decoder.line(&format!("data: {frame}"))?;
+        decoder.line("")
+    }
+
+    #[test]
+    fn preamble_and_tool_stay_separate_until_the_terminator() -> Result<()> {
+        let mut d = Decoder::new(Some("secret".into()));
+        delta(
+            &mut d,
+            json!({"reasoning":"ignored","reasoning_content":"ignored"}),
+            None,
+        )?;
+        assert!(d.ready.is_empty());
+        delta(&mut d, json!({"content":"Checking sources"}), None)?;
+        assert!(matches!(d.ready.pop_front(), Some(Chunk::Text(t)) if t=="Checking source"));
+        let call = json!({"index":0,"id":"abc","type":"function",
+            "function":{"name":"list","arguments":r#"{"path":"."}"#}});
+        delta(&mut d, json!({"tool_calls":[call]}), Some("tool_calls"))?;
+        assert!(d.ready.is_empty());
+        d.line("data: [DONE]")?;
+        d.line("")?;
+        assert!(matches!(d.ready.pop_front(), Some(Chunk::Text(t)) if t=="s"));
+        assert!(
+            matches!(d.ready.pop_front(), Some(Chunk::ToolJson(t)) if t==r#"{"tool":"list","path":"."}"#)
+        );
+        assert!(matches!(d.ready.pop_front(), Some(Chunk::Stop)));
+        Ok(())
+    }
+
+    #[test]
+    fn preamble_cannot_authorize_interleaved_parallel_or_unfinished_calls() -> Result<()> {
+        let call = json!({"index":0,"id":"abc","type":"function",
+            "function":{"name":"list","arguments":r#"{"path":"."}"#}});
+        for invalid in [
+            json!({"content":"extra"}),
+            json!({"tool_calls":[call]}),
+            json!({"tool_calls":[call,call]}),
+            json!({"tool_calls":[{"index":1,"function":{}}]}),
+        ] {
+            let mut d = Decoder::default();
+            delta(&mut d, json!({"content":"Checking"}), None)?;
+            delta(&mut d, json!({"tool_calls":[call]}), None)?;
+            assert!(delta(&mut d, invalid, Some("tool_calls")).is_err());
+            assert!(d.ready.iter().all(|c| matches!(c, Chunk::Text(_))));
+        }
+        let mut d = Decoder::default();
+        delta(
+            &mut d,
+            json!({"content":"Checking","tool_calls":[call]}),
+            Some("stop"),
+        )?;
+        d.line("data: [DONE]")?;
+        assert!(d.line("").is_err());
+        assert!(d.ready.iter().all(|c| matches!(c, Chunk::Text(_))));
+        Ok(())
+    }
 
     #[test]
     fn responses_need_completed_and_protect_split_token_echoes() -> Result<()> {

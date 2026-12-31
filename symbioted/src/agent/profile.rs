@@ -49,6 +49,7 @@ pub struct ChatCompletions {
     scope: String,
     key: Option<String>,
     client: Client,
+    managed: bool,
     #[cfg(feature = "gateway")]
     plan: Option<(PathBuf, String)>,
 }
@@ -161,6 +162,7 @@ impl ChatCompletions {
             scope: serde_json::to_string(&profile)?,
             profile,
             key: None,
+            managed: false,
             plan: Some((dir.into(), uid.into())),
             client: http(Client::builder())?,
         })
@@ -168,7 +170,9 @@ impl ChatCompletions {
 
     #[cfg(feature = "gateway")]
     pub(crate) fn managed(name: &str, config: Value) -> Result<Self> {
-        Self::configured(serde_json::from_value(config)?, name, None, None)
+        let mut model = Self::configured(serde_json::from_value(config)?, name, None, None)?;
+        model.managed = true;
+        Ok(model)
     }
 
     pub fn load(path: &Path, name: &str, workspace: &Path) -> Result<Self> {
@@ -375,6 +379,7 @@ impl ChatCompletions {
             scope,
             key,
             client,
+            managed: false,
             #[cfg(feature = "gateway")]
             plan: None,
         })
@@ -629,6 +634,9 @@ impl Provider for ChatCompletions {
     }
     fn tools(&self, worker: &dyn crate::protocol::Tools) -> Vec<&'static str> {
         self.profile.tools(Some(worker))
+    }
+    fn allows_tool_preamble(&self) -> bool {
+        self.managed
     }
 
     fn stream(&self, request: &ModelRequest) -> Result<Stream> {

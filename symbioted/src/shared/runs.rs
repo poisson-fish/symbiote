@@ -65,6 +65,46 @@ struct Pending {
     review: Review,
     expires: u64,
 }
+
+// Only the execution boundary can introduce an uncertain side effect.
+// Keep raw provider errors, arguments and worker paths out of shared history.
+enum ToolProgress {
+    None,
+    Preparing,
+    Reading,
+    Worker(CallId),
+    Web(CallId),
+    Returned,
+}
+
+impl ToolProgress {
+    fn failure_notice(&self, usage: &Usage) -> String {
+        match self {
+            Self::None if usage.model_calls == 0 => {
+                "The turn stopped before contacting the model. No tool ran.".into()
+            }
+            Self::None => {
+                "The model response failed or was incomplete. No tool ran. Check the provider's streaming and tool-call support.".into()
+            }
+            Self::Preparing => {
+                "The gateway could not prepare or review the requested tool. This call did not run.".into()
+            }
+            Self::Reading => {
+                "The workspace read did not return a usable result. Check the worker connection.".into()
+            }
+            Self::Worker(call) => format!(
+                "The outcome of worker action {call} is unknown. Check the worker and gateway outcomes before retrying."
+            ),
+            Self::Web(call) => format!(
+                "The outcome of web request {call} is unknown. Check the destination before retrying."
+            ),
+            Self::Returned => {
+                "The turn stopped after a tool returned a result. Check the result before repeating the action.".into()
+            }
+        }
+    }
+}
+
 pub(super) struct Live {
     pub run: RunId,
     pub client: Client,
@@ -268,6 +308,7 @@ pub(super) fn submit(
     std::thread::spawn(move || {
         let start = Instant::now();
         let mut usage = Usage::default();
+        let mut progress = ToolProgress::None;
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Finish> {
                 let mut history = agent::History::default();
@@ -293,7 +334,12 @@ pub(super) fn submit(
                         Ok(())
                     },
                     || run.check(None).map(|_| ()),
-                    |call, req, deadline| run.dispatch(call, req.action, deadline),
+                    |call, req, deadline| {
+                        progress = ToolProgress::Preparing;
+                        let result = run.dispatch(call, req.action, deadline, &mut progress)?;
+                        progress = ToolProgress::Returned;
+                        Ok(result)
+                    },
                 )
             }));
         let mut live = app.live.lock().unwrap();
@@ -337,9 +383,12 @@ pub(super) fn submit(
         };
         usage.elapsed_ms = start.elapsed().as_millis() as u64;
         if reason == Finish::Failed && problem.is_none() {
-            let _=store.append(run.run,EventKind::Notice{
-                message:"Shared turn stopped. A disconnected action may have an unknown outcome. Check the worker and gateway outcomes before retrying.".into()
-            });
+            let _ = store.append(
+                run.run,
+                EventKind::Notice {
+                    message: progress.failure_notice(&usage),
+                },
+            );
         }
         if store
             .append(run.run, EventKind::Finished { reason, usage })
@@ -572,6 +621,7 @@ impl Live {
         call: CallId,
         tool: Tool,
         deadline: Instant,
+        progress: &mut ToolProgress,
     ) -> Result<ToolResult> {
         let Some(peer) = &self.peer else {
             return Ok(ToolResult::Denied);
@@ -625,6 +675,7 @@ impl Live {
                 "UPDATE scopes SET outputs=1 WHERE session=?",
                 [self.scope.id.to_string()],
             )?;
+            *progress = ToolProgress::Web(call);
             let result = self.web.execute(&tool, deadline, || {
                 now() < action.expires && self.check(Some(&tool)).is_ok()
             });
@@ -681,8 +732,16 @@ impl Live {
                 now() as i64
             ],
         )?;
+        *progress = if tool.effect() == Effect::Read {
+            ToolProgress::Reading
+        } else {
+            ToolProgress::Worker(call)
+        };
         let answer = rpc(Job::Execute { action, review }).unwrap_or(Answer::Unknown);
         hub::record(&db, call.into(), &answer)?;
+        if matches!(answer, Answer::Result { .. } | Answer::Denied) {
+            *progress = ToolProgress::Returned;
+        }
         self.check(Some(&tool))?;
         match answer {
             Answer::Result { result } => {

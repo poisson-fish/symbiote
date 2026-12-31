@@ -71,6 +71,13 @@ impl History {
                     turn.answer.push_str(text);
                 }
             }
+            EventKind::ToolStarted { .. } | EventKind::Action { .. } => {
+                // The text leading up to a tool is progress. Keep the final
+                // answer separate when building future model context.
+                if let Some(turn) = self.recent.back_mut() {
+                    turn.answer.clear();
+                }
+            }
             _ => {}
         }
     }

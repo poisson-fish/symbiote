@@ -18,21 +18,30 @@ import { CopyButton, Markdown } from "./Markdown"
 import { splitAnswer, type Line, type Review } from "./model"
 import mark from "./mark.png"
 
-type Turn = { request?: Line; steps: Line[]; answer?: Line; end?: Line }
+type Step = Line | { label: "Progress"; text: string }
+type Turn = { request?: Line; steps: Step[]; notices: Line[]; answer?: Line; end?: Line }
 function turns(lines: Line[]) {
   const list: Turn[] = []
   for (const l of lines) {
-    if (!list.length || l.label === "Request") list.push({ steps: [] })
+    if (!list.length || l.label === "Request") list.push({ steps: [], notices: [] })
     const turn = list.at(-1)!
     if (l.label === "Request") turn.request = l
     else if (l.label === "Assistant")
       turn.answer = turn.answer ? { ...l, text: turn.answer.text + l.text } : l
     else if (l.label === "Run") turn.end = l
-    else turn.steps.push(l)
+    else if (l.label === "Notice") turn.notices.push(l)
+    else {
+      // The next event identifies the preceding text as a tool preamble.
+      if ((l.label === "Tool" || l.label === "Action") && turn.answer) {
+        turn.steps.push({ label: "Progress", text: turn.answer.text })
+        turn.answer = undefined
+      }
+      turn.steps.push(l)
+    }
   }
   return list
 }
-function stepName(line: Line) {
+function stepName(line: Step) {
   if (line.label === "Tool") {
     try {
       const input = JSON.parse(line.text)
@@ -284,7 +293,7 @@ export function Transcript(props: { chat: Chat; draft: (text: string) => void; p
                             </details>
                           )}
                         </Show>
-                        <For each={turn().steps.filter((s) => s.label === "Notice")}>
+                        <For each={turn().notices}>
                           {(s) => <p class="my-2 text-sm text-amber-200">{s.text}</p>}
                         </For>
                         <Show when={output().answer}>

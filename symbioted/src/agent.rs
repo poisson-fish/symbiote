@@ -1,5 +1,5 @@
-//! The model can emit text or request one complete JSON tool call. Only the
-//! gateway supplies the workspace and call ID.
+//! The model can emit text and request at most one complete JSON tool call.
+//! Only the gateway supplies the workspace and call ID.
 #[cfg(feature = "gateway")]
 mod history;
 pub mod profile;
@@ -158,6 +158,11 @@ pub trait Provider: Send + Sync {
     fn tools(&self, _: &dyn Tools) -> Vec<&'static str> {
         vec!["search", "read"]
     }
+    // Managed chat supports a progress message before one structured call.
+    // Standalone profiles and the paired provider protocol remain text OR tool.
+    fn allows_tool_preamble(&self) -> bool {
+        false
+    }
     fn limits(&self) -> Limits {
         Limits::default()
     }
@@ -308,7 +313,14 @@ impl Completion {
             if control.stopped() {
                 break;
             }
-            self.push(item?, request, remaining, usage, &mut emit)?;
+            let chunk = item?;
+            if matches!(chunk, Chunk::ToolJson(_)) && self.bytes != 0 {
+                ensure!(
+                    provider.allows_tool_preamble(),
+                    "unexpected tool after text"
+                );
+            }
+            self.push(chunk, request, remaining, usage, &mut emit)?;
             if self.length {
                 break;
             }
@@ -331,8 +343,11 @@ impl Completion {
         ensure!(!self.stopped, "unexpected chunk after stop");
         match chunk {
             Chunk::ToolJson(raw) => {
-                ensure!(self.bytes == 0 && raw.len() <= 4096, "invalid tool stream");
-                self.bytes = raw.len();
+                ensure!(
+                    self.pending.is_none() && raw.len() <= 4096,
+                    "invalid tool stream"
+                );
+                self.bytes += raw.len();
                 let tool: Tool = serde_json::from_str(&raw)?;
                 request.validate_call(&tool, &request.observations)?;
                 self.pending = Some(tool);

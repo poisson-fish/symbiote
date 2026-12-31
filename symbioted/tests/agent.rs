@@ -107,6 +107,48 @@ impl Tools for Never {
 }
 
 #[test]
+fn progress_and_call_share_a_budget_and_cannot_trigger_two_dispatches() -> anyhow::Result<()> {
+    const CALL: &str = r#"{"tool":"search","path":"x","query":"y"}"#;
+    struct Narrated(bool);
+    impl Provider for Narrated {
+        fn allows_tool_preamble(&self) -> bool {
+            true
+        }
+        fn limits(&self) -> agent::Limits {
+            agent::Limits {
+                output_bytes: if self.0 { 1024 } else { CALL.len() + 1 },
+                ..Default::default()
+            }
+        }
+        fn stream(&self, _: &ModelRequest) -> anyhow::Result<Stream> {
+            let mut items = vec![Chunk::Text("Looking".into()), Chunk::ToolJson(CALL.into())];
+            if self.0 {
+                items.push(Chunk::ToolJson(CALL.into()));
+            }
+            items.push(Chunk::Stop);
+            Ok(Box::new(items.into_iter().map(Ok)))
+        }
+    }
+    let run = |double| {
+        agent::run(
+            "test".into(),
+            &Narrated(double),
+            &Never,
+            &AtomicBool::new(false),
+            |_| Ok(()),
+        )
+    };
+    let (finish, usage) = run(false)?;
+    assert_eq!(finish, Finish::Paused);
+    assert_eq!(
+        usage.estimated_output_tokens,
+        (CALL.len() + 7).div_ceil(4) as u64
+    );
+    assert!(run(true).is_err());
+    Ok(())
+}
+
+#[test]
 fn invalid_or_incomplete_calls_never_dispatch() {
     for provider in [
         Invalid(r#"{"tool":"edit_prompt","path":"x"}"#, true),

@@ -639,6 +639,10 @@ impl Provider for FleetProvider {
         self.profile.tools(Some(worker))
     }
 
+    fn allows_tool_preamble(&self) -> bool {
+        true
+    }
+
     fn controlled<'a>(
         &self,
         request: &ModelRequest,
