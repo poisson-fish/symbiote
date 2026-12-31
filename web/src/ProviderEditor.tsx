@@ -1,93 +1,14 @@
 import { createMemo, createSignal, For, Show } from "solid-js"
 import { Pencil, Plus, Trash2 } from "lucide-solid"
 import type { Chat } from "./chat"
-import { providerIssue, type ManagedProfile, type Worker } from "./model"
+import type { ManagedProfile } from "./model"
 
 const keyWarning = "The machine can’t read the saved API key. Edit this provider to replace it."
-
-// Show saved profiles that aren't usable here alongside the real model
-// choices, even when the built-in demo model makes the list nonempty.
-export function WorkspaceProviders(p: { chat: Chat; worker: Worker; compact?: boolean }) {
-  const [busy, setBusy] = createSignal(false)
-  const [error, setError] = createSignal("")
-  const name = () => p.chat.workspaceName(p.worker.worker)
-  const missing = createMemo(() =>
-    p.chat.data()?.provider_settings?.profiles.filter((item) => providerIssue(item, p.worker)),
-  )
-  async function allow(item: ManagedProfile) {
-    if (busy() || providerIssue(item, p.worker) !== "unassigned") return
-    const { id, spec, version } = item
-    const permissions = [
-      spec.read && "read files",
-      spec.patch && "propose edits",
-      spec.test && "run tests",
-      spec.sandbox && "run sandbox commands",
-      spec.host && "run host commands",
-    ].filter(Boolean)
-    const access = permissions.length
-      ? "Subject to workspace permissions, this model can " + permissions.join(", ") + " and receive results."
-      : "This model will receive your messages and attachments."
-    const approval =
-      spec.host || spec.sandbox ? "\nCommand approval mode is " + (spec.command_approval ?? "ask") + "." : ""
-    if (!confirm(`Allow ${id} (${spec.model}) in ${name()}?\n${spec.endpoint}\n${access}${approval}`)) return
-    setError("")
-    setBusy(true)
-    try {
-      await p.chat.configure({ id, spec, version, workers: [...item.workers, p.worker.workspace_id] })
-    } catch (err) {
-      setError((err as Error).message)
-    } finally {
-      setBusy(false)
-    }
-  }
-  return (
-    <Show when={missing()?.length}>
-      <details open={!p.compact} class="rounded-xl border border-edge p-3 text-[13px]">
-        <summary class="cursor-pointer font-medium text-lilac">
-          Saved providers needing setup in {name()} ({missing()?.length})
-        </summary>
-        <For each={missing()}>
-          {(item) => (
-            <div class="mt-3 flex flex-wrap items-center gap-2 border-t border-edge pt-3">
-              <div class="min-w-0 flex-1">
-                <strong class="block break-all">{item.spec.model}</strong>
-                <span class="break-all text-muted">{item.id}</span>
-              </div>
-              <Show
-                when={providerIssue(item, p.worker) === "unassigned"}
-                fallback={
-                  <p class="w-full text-amber-200">
-                    {item.credential_error
-                      ? keyWarning
-                      : "Assigned but unavailable. Check the agent log and review the profile in Manage providers."}
-                  </p>
-                }
-              >
-                <button
-                  type="button"
-                  class="btn max-w-full truncate"
-                  disabled={!p.chat.ready() || p.chat.sending() || busy()}
-                  onClick={() => void allow(item)}
-                >
-                  Allow in {name()}
-                </button>
-              </Show>
-            </div>
-          )}
-        </For>
-        <Show when={error()}>
-          <p role="alert" class="mt-2 text-amber-200">
-            {error()}
-          </p>
-        </Show>
-      </details>
-    </Show>
-  )
-}
 
 export function ProviderEditor(p: { chat: Chat }) {
   const c = p.chat
   const settings = () => c.data()?.provider_settings
+  const machineWide = () => settings()?.machine_wide === true
   const fleet = () => c.fleetStatus?.()
   const labels = createMemo(
     () => new Map(c.workers().map((w) => [w.workspace_id, c.workspaceName(w.worker)])),
@@ -113,19 +34,7 @@ export function ProviderEditor(p: { chat: Chat }) {
     try {
       await c.configure(input)
       edit()
-      const spec = input.spec as { share_fleet?: boolean } | undefined
-      const assigned = Array.isArray(input.workers) ? input.workers.length : 0
-      setNotice(
-        input.remove
-          ? "Provider removed."
-          : spec?.share_fleet
-            ? "Saved for all your workspaces on this machine. Local chats require an attached folder."
-            : bindings().length === 0
-              ? "Saved without workspace access. Attach a folder, then open its saved providers and choose “Allow in…”"
-              : assigned === 0
-                ? "Saved without workspace access. Choose a folder in the model picker or edit this provider to allow it in a workspace."
-                : "Saved. Choose the profile in a new session to use it.",
-      )
+      setNotice(input.remove ? "Provider removed." : "Saved. Choose the model in a new chat.")
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -137,7 +46,9 @@ export function ProviderEditor(p: { chat: Chat }) {
   return (
     <div class="space-y-3 text-[13px]">
       <p class="leading-5 text-muted">
-        Managed by {c.account.actor} in {c.segment()}. Keys stay in private files on this machine.
+        {machineWide()
+          ? "Use these providers with or without a workspace. Keys stay on this machine."
+          : "This agent uses folder permissions. Choose folders when you edit a provider."}
       </p>
       <Show when={fleet() === "pending"}>
         <p role="status" class="text-muted">
@@ -218,7 +129,10 @@ export function ProviderEditor(p: { chat: Chat }) {
                           Fleet
                         </span>
                       </Show>
-                      <Show when={!item.spec.share_fleet && item.workers.length === 0}>
+                      <Show when={machineWide() && !item.spec.share_fleet}>
+                        <span class="shrink-0 text-xs text-muted">This machine</span>
+                      </Show>
+                      <Show when={!machineWide() && !item.spec.share_fleet && item.workers.length === 0}>
                         <span class="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-normal text-amber-200">
                           {bindings().length === 0 ? "No workspaces yet" : "Unassigned"}
                         </span>
@@ -228,9 +142,9 @@ export function ProviderEditor(p: { chat: Chat }) {
                       {item.spec.model} · {item.spec.daily_runs} runs/day
                       {item.spec.share_fleet
                         ? fleet() === "shared" && !item.credential_error
-                          ? " · All workspaces & fleet"
+                          ? " · Shared across fleet"
                           : " · Fleet sharing requested"
-                        : item.workers.length > 0
+                        : !machineWide() && item.workers.length > 0
                           ? ` · ${item.workers.length} ${item.workers.length === 1 ? "workspace" : "workspaces"}`
                           : ""}
                     </div>
@@ -324,7 +238,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                 void update({
                   id,
                   version: current?.version,
-                  workers,
+                  ...(machineWide() ? {} : { workers }),
                   key: token || undefined,
                   spec: {
                     model: String(data.get("model")).trim(),
@@ -508,7 +422,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                     type="checkbox"
                     checked={current ? spec?.read : true}
                   />
-                  Allow workspace reads and send results to this model
+                  Allow file reads and send results to this model when a workspace is selected
                 </label>
                 <label class="flex items-center gap-2">
                   <input class="!m-0 !size-4 shrink-0" name="patch" type="checkbox" checked={spec?.patch} />
@@ -559,48 +473,53 @@ export function ProviderEditor(p: { chat: Chat }) {
                   <span>
                     <strong class="font-medium">Share across fleet</strong>
                     <span class="mt-0.5 block text-xs text-muted">
-                      Make this model available across all your workspaces on this machine and your other
-                      connected machines. Credentials and local endpoints stay on this machine.
+                      Make this model available to other connected machines in your team. Credentials and
+                      local endpoints stay on this machine.
                     </span>
                   </span>
                 </label>
-                <fieldset class="space-y-2 border-t border-edge pt-2">
-                  <legend class="pr-2 font-medium">Allow in workspaces</legend>
-                  <Show when={bindings().length > 0 && shareFleetOn()}>
-                    <p class="text-xs text-muted">
-                      This enables all your local workspaces. Other machines need Nexus to confirm sharing.
-                    </p>
-                  </Show>
-                  <Show
-                    when={bindings().length > 0 && !shareFleetOn() && current && current.workers.length === 0}
-                  >
-                    <p class="text-xs text-amber-200">
-                      Select at least one workspace below (or enable Share across fleet) so this provider
-                      appears for inference.
-                    </p>
-                  </Show>
-                  <For
-                    each={bindings()}
-                    fallback={
+                <Show when={!machineWide()}>
+                  <fieldset class="space-y-2 border-t border-edge pt-2">
+                    <legend class="pr-2 font-medium">Allow in workspaces</legend>
+                    <Show when={bindings().length > 0 && shareFleetOn()}>
                       <p class="text-xs text-muted">
-                        No folders attached. For local chat, add a folder and then allow this provider in it.
+                        This enables all your local workspaces. Other machines need Nexus to confirm sharing.
                       </p>
-                    }
-                  >
-                    {(binding) => (
-                      <label class="flex items-center gap-2">
-                        <input
-                          class="!m-0 !size-4 shrink-0"
-                          name="workers"
-                          type="checkbox"
-                          value={binding}
-                          checked={selectedWorkers.includes(binding)}
-                        />
-                        {labels().get(binding)}
-                      </label>
-                    )}
-                  </For>
-                </fieldset>
+                    </Show>
+                    <Show
+                      when={
+                        bindings().length > 0 && !shareFleetOn() && current && current.workers.length === 0
+                      }
+                    >
+                      <p class="text-xs text-amber-200">
+                        Select at least one workspace below (or enable Share across fleet) so this provider
+                        appears for inference.
+                      </p>
+                    </Show>
+                    <For
+                      each={bindings()}
+                      fallback={
+                        <p class="text-xs text-muted">
+                          No folders attached. For local chat, add a folder and then allow this provider in
+                          it.
+                        </p>
+                      }
+                    >
+                      {(binding) => (
+                        <label class="flex items-center gap-2">
+                          <input
+                            class="!m-0 !size-4 shrink-0"
+                            name="workers"
+                            type="checkbox"
+                            value={binding}
+                            checked={selectedWorkers.includes(binding)}
+                          />
+                          {labels().get(binding)}
+                        </label>
+                      )}
+                    </For>
+                  </fieldset>
+                </Show>
                 <Show when={error()}>
                   <p role="alert" class="text-amber-200">
                     {error()}

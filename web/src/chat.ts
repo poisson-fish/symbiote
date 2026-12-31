@@ -3,6 +3,8 @@ import {
   append,
   bytes,
   canSeeImages,
+  chatTargets,
+  nextProfile,
   limit,
   prompt,
   routeFor,
@@ -56,9 +58,11 @@ export function createChat(
   const sessions = () => library().sessions
   const spaces = () => library().collections
   const session = createMemo(() => sessions().find((s) => s.session === id()))
-  const workers = createMemo(() => data()?.workers.filter((w) => !w.tools.includes("phone-file")) || [])
+  const targets = createMemo(() => chatTargets(data()))
+  const workers = createMemo(() => targets().filter((w) => w !== data()?.chat_only))
+  const chatOnly = () => !!worker() && worker() === data()?.chat_only
   const names = createMemo(() => {
-    const entries = workers().map((w) => {
+    const entries = targets().map((w) => {
       const label = w.label || w.worker
       const source = w.machine !== label ? w.machine : undefined
       return { w, source, name: source ? label + " · " + source : label }
@@ -80,7 +84,7 @@ export function createChat(
   })
   const workspaceName = (id?: string) => names().get(id || "")?.name || "Workspace"
   const workspaceSource = (id: string) => names().get(id)?.source
-  const worker = createMemo(() => workers().find((w) => w.worker === workerId()))
+  const worker = createMemo(() => targets().find((w) => w.worker === workerId()))
   const model = createMemo(() => worker()?.models.find((m) => m.selector === profile()))
   const route = createMemo(() => routeFor(data(), worker(), model()))
   const images = () => canSeeImages(worker(), model())
@@ -135,18 +139,23 @@ export function createChat(
   }
   const changedDestination = "The workspace or model changed. Confirm your selection before sending."
   function choose(worker: string, selector?: string) {
+    const next = targets().find((w) => w.worker === worker)
+    const selected =
+      selector ??
+      (!data()?.chat_only && !profile() ? (next?.models[0]?.selector ?? "") : nextProfile(next, profile()))
+    if (worker !== workerId()) setGroup("")
     setWorkerId(worker)
-    setProfile(selector ?? workers().find((w) => w.worker === worker)?.models[0]?.selector ?? "")
+    setProfile(selected)
     draftChoice = route()?.choice
     draftRoot = route()?.workspace_id
-    if (draftChoice && error() === changedDestination) setError("")
+    if (next && error() === changedDestination) setError("")
   }
   function select(item?: Session) {
     if (id() !== (item?.session || "")) clearChat()
     setId(item?.session || "")
     if (item) {
-      setGroup(item.collection || "")
       choose(item.worker, item.profile)
+      setGroup(item.collection || "")
     } else if (!worker() && workerId() !== null) {
       // Retire a detached folder and its collection. Never redirect an
       // unsent draft to another workspace during a discovery refresh.
@@ -156,7 +165,10 @@ export function createChat(
         setProfile("")
         setError(changedDestination)
       } else {
-        choose((workers().find((w) => w.online && w.models.length) || workers()[0])?.worker || "")
+        choose(
+          (data()?.chat_only || workers().find((w) => w.online && w.models.length) || workers()[0])?.worker ||
+            "",
+        )
       }
     }
   }
@@ -266,12 +278,12 @@ export function createChat(
       setText("")
       setFiles([])
       clearChat()
-      setGroup(collection)
       setId(item?.session || "")
       if (!item) {
         const source = spaces().find((w) => w.id === collection)?.worker || worker || workerId() || ""
         choose(source, selector ?? (source === workerId() && model() ? profile() : undefined))
       }
+      setGroup(collection)
       void reload(item?.session || "")
     })
     return true
@@ -439,6 +451,8 @@ export function createChat(
     sessions,
     session,
     workers,
+    targets,
+    chatOnly,
     workspaceName,
     workspaceSource,
     worker,

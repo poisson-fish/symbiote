@@ -491,19 +491,26 @@ fn select(
             Problem::Revoked
         );
     }
-    let peer = app.hub.peer(&worker)?;
+    let root = if worker == state::CHAT_ONLY {
+        // The reserved route is authorized by Client::rights, never by a
+        // physical peer. A missing folder cannot fall back to this route.
+        state::CHAT_ONLY.to_owned()
+    } else {
+        let peer = app.hub.peer(&worker)?;
+        tx.query_row(
+            "SELECT 1 FROM available_workspaces WHERE name=? AND binding=? AND enabled",
+            params![worker, peer.root],
+            |_| Ok(()),
+        )?;
+        peer.root
+    };
     ensure!(
         target
             .workspace_id
             .as_ref()
-            .map_or(!c.browser, |id| id == &peer.root),
+            .map_or(!c.browser, |id| id == &root),
         "workspace changed"
     );
-    tx.query_row(
-        "SELECT 1 FROM available_workspaces WHERE name=? AND binding=? AND enabled",
-        params![worker, peer.root],
-        |_| Ok(()),
-    )?;
     if matches!(selection, Selection::Latest) {
         let latest: Option<String> = tx
             .query_row(
@@ -513,7 +520,7 @@ fn select(
                     c.actor,
                     c.segment,
                     worker,
-                    peer.root,
+                    root,
                     profile,
                     model.binding,
                     model.revision
@@ -540,7 +547,7 @@ fn select(
             c.actor,
             c.segment,
             worker,
-            peer.root,
+            root,
             profile,
             model.revision,
             model.binding
@@ -796,18 +803,49 @@ fn discovery_page(
         && app.cfg.browser_providers
         && let Ok(mut settings) = browser_profiles::settings(&app.dir, db, c)
     {
-        settings["publications"] = json!(
-            browser_profiles::publications(app, db, c)
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        );
+        if !app.manager.managed {
+            settings["publications"] = json!(
+                browser_profiles::publications(app, db, c)
+                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            );
+        }
         body["provider_settings"] = settings;
+    }
+    let automatic = catalog.owner_selectors().clone();
+    if after.is_none() && c.chat_only(db) {
+        let rights = c
+            .rights(db, state::CHAT_ONLY)
+            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        let models = automatic
+            .iter()
+            .filter_map(|id| catalog.get(&rights, id))
+            .collect::<Vec<_>>();
+        for model in &models {
+            providers
+                .entry((model.provider.clone(), model.binding.is_none()))
+                .or_default()
+                .insert(model.selector.clone(), model.choice(&agent));
+        }
+        // Separate from workers so clients never offer permissions, tools,
+        // folder management or collections for this destination.
+        body["chat_only"] = json!({"worker":state::CHAT_ONLY,"workspace_id":state::CHAT_ONLY,
+            "online":true, "label":"No workspace","tools":[],"sections":[],"models":models});
     }
     let mut workers = vec![];
     if after.is_none() {
         app.phones.discover(db, c, &mut workers);
     }
-    let mut remaining =
-        MAX_FRAME.saturating_sub(body.to_string().len() + json!(workers).to_string().len() + 96);
+    let mut remaining = MAX_FRAME.saturating_sub(
+        body.to_string().len()
+            + json!(workers).to_string().len()
+            + providers
+                .iter()
+                .map(|((name, _), choices)| {
+                    json!(name).to_string().len() + json!(choices).to_string().len() + 64
+                })
+                .sum::<usize>()
+            + 96,
+    );
     let mut last = String::new();
     let mut next = None;
     for (name, binding, label, enabled, machine) in q
@@ -833,15 +871,12 @@ fn discovery_page(
                 .iter()
                 .filter_map(|p| p.strip_prefix("model-").map(str::to_owned))
                 .collect();
-            for fleet_id in catalog.fleet_selectors() {
-                selectors.insert(fleet_id);
-            }
+            selectors.extend(automatic.iter().cloned());
             let models = selectors
                 .iter()
                 .filter_map(|id| catalog.get(&rights, id))
                 .collect::<Vec<_>>();
             let profiles = models.iter().map(|m| &m.selector).collect::<Vec<_>>();
-            let fleet_owner = fleet::is_owner(db, c);
             let tools = peer
                 .iter()
                 .flat_map(|p| p.tools.iter())
@@ -856,11 +891,11 @@ fn discovery_page(
                                     .iter()
                                     .filter_map(|p| p.strip_prefix("model-"))
                                     .any(|model| state::command_access(&rights, t, model).is_some())
-                                    || (fleet_owner
-                                        && rights.contains("approve")
+                                    || (rights.contains("approve")
                                         && rights.contains("output")
                                         && models.iter().any(|m| {
-                                            (m.is_fleet() || catalog.is_local_fleet(&m.selector))
+                                            (m.is_fleet() || m.binding.is_none())
+                                                && automatic.contains(&m.selector)
                                                 && m.allows_command(t)
                                         }))
                             }
@@ -1250,7 +1285,7 @@ fn target_label(
     // Only the owner gets a diagnosis when the target is hidden.
     let problem = if history_only && c.actor == scope.owner && scope.provider_binding.is_some() {
         if c.rights(db, &scope.worker)
-            .is_ok_and(|r| r.contains(&format!("model-{}", scope.profile)))
+            .is_ok_and(|r| scope.permits_model(db, c, &r))
         {
             app.hub
                 .providers

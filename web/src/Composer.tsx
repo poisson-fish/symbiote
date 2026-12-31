@@ -153,7 +153,9 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
                     ? "Write a draft…"
                     : c.route()
                       ? "Message Symbiote…"
-                      : "Select a workspace and model…"
+                      : c.worker()
+                        ? "Choose a model…"
+                        : "Select a workspace and model…"
               }
               onPaste={(e) => {
                 if (e.clipboardData?.files.length) {
@@ -268,14 +270,16 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
                 : c.worker() && !c.worker()?.online
                   ? "Workspace offline"
                   : !c.worker()
-                    ? c.workers().length
+                    ? c.targets().length
                       ? "Choose a workspace"
                       : "No workspaces available"
                     : !c.route()
                       ? "Select an available provider"
                       : c.model()?.origin +
                         " · " +
-                        (c.model()?.outbound === "workspace" ? "Workspace access" : "Prompt only"))}
+                        (!c.chatOnly() && c.model()?.outbound === "workspace"
+                          ? "Workspace access"
+                          : "Prompt only"))}
         </span>
         <Show
           when={c.size() > 3000 || c.files().length}

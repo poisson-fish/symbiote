@@ -158,7 +158,12 @@ const suggestions = [
     prompt: "Review the following code for correctness, edge cases and test coverage:\n",
   },
 ]
-export function Transcript(props: { chat: Chat; draft: (text: string) => void }) {
+const chatSuggestions = [
+  { icon: Brain, title: "Explain a concept", prompt: "Help me understand " },
+  { icon: FileSearch, title: "Summarize text", prompt: "Summarize the key points in this text.\n" },
+  suggestions[2],
+]
+export function Transcript(props: { chat: Chat; draft: (text: string) => void; pick: () => void }) {
   const c = props.chat
   const list = createMemo(() => turns(c.lines()))
   const [bottom, setBottom] = createSignal(true)
@@ -195,20 +200,41 @@ export function Transcript(props: { chat: Chat; draft: (text: string) => void })
                     ? "You can write a draft while chat opens."
                     : c.history()
                       ? "This session is read-only."
-                      : c.route()
-                        ? "Send a message or choose a starting point."
-                        : "Choose an online worker and a gateway provider to begin."}
+                      : c.chatOnly()
+                        ? "Chat without file or command access. Choose a folder when you need one."
+                        : c.route()
+                          ? "Send a message or choose a starting point."
+                          : "Choose a workspace and an available model to begin."}
                 </p>
-                <div class="mt-8 grid gap-3 sm:grid-cols-3">
-                  <For each={suggestions}>
-                    {(s) => (
-                      <button class="suggestion" disabled={c.blocked()} onClick={() => props.draft(s.prompt)}>
-                        <s.icon class="text-lilac" size={20} />
-                        {s.title}
-                      </button>
-                    )}
-                  </For>
-                </div>
+                <Show
+                  when={
+                    c.ready() && !c.id() && !c.route() && c.worker()?.online && c.data()?.hosting !== false
+                  }
+                >
+                  <button class="primary mx-auto mt-6" onClick={props.pick}>
+                    Choose a model
+                  </button>
+                </Show>
+                <Show when={c.route()}>
+                  <div class="mt-8 grid gap-3 sm:grid-cols-3">
+                    <For
+                      each={
+                        c.chatOnly() || c.model()?.outbound === "prompt_only" ? chatSuggestions : suggestions
+                      }
+                    >
+                      {(s) => (
+                        <button
+                          class="suggestion"
+                          disabled={c.blocked()}
+                          onClick={() => props.draft(s.prompt)}
+                        >
+                          <s.icon class="text-lilac" size={20} />
+                          {s.title}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </Show>
               </div>
             </Show>
             <div id="timeline" class="space-y-10 py-8 md:py-10" aria-label="Conversation">

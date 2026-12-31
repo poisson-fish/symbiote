@@ -71,12 +71,17 @@ struct Advertised {
     limits: Limits,
     revision: String,
     daily_runs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    command_approval: Option<ApprovalMode>,
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum FleetRequest {
-    Describe,
+    Describe {
+        #[serde(default)]
+        include_approval: bool,
+    },
     Infer {
         profile: String,
         revision: String,
@@ -105,6 +110,7 @@ struct CachedModel {
     profile: PublicProfile,
     limits: Limits,
     model: Model,
+    command_approval: ApprovalMode,
 }
 
 #[derive(Clone)]
@@ -171,6 +177,7 @@ impl Fleet {
             peer_cert: entry.peer_cert,
             profile_id: entry.profile_id,
             remote_revision: entry.remote_revision,
+            command_approval: entry.command_approval,
             profile: entry.profile,
             limits: Limits {
                 context_tokens: entry.model.context_tokens(),
@@ -232,6 +239,8 @@ impl Fleet {
                     peer_cert: cert.clone(),
                     profile_id: item.id,
                     remote_revision: item.revision,
+                    // Older publishers do not supply a limit. Always ask in that case.
+                    command_approval: item.command_approval.unwrap_or_default(),
                     profile: item.profile,
                     limits: item.limits,
                     model,
@@ -244,13 +253,25 @@ impl Fleet {
             .retain(|id, _| active_peers.contains(id));
         next.sort_by(|a, b| a.model.selector.cmp(&b.model.selector));
         let mut guard = self.models.lock().unwrap();
-        let old_sig: Vec<(&str, &str)> = guard
+        let old_sig: Vec<(&str, &str, ApprovalMode)> = guard
             .iter()
-            .map(|m| (m.model.selector.as_str(), m.model.revision.as_str()))
+            .map(|m| {
+                (
+                    m.model.selector.as_str(),
+                    m.model.revision.as_str(),
+                    m.command_approval,
+                )
+            })
             .collect();
-        let new_sig: Vec<(&str, &str)> = next
+        let new_sig: Vec<(&str, &str, ApprovalMode)> = next
             .iter()
-            .map(|m| (m.model.selector.as_str(), m.model.revision.as_str()))
+            .map(|m| {
+                (
+                    m.model.selector.as_str(),
+                    m.model.revision.as_str(),
+                    m.command_approval,
+                )
+            })
             .collect();
         let changed = old_sig != new_sig;
         if changed {
@@ -298,7 +319,9 @@ async fn fetch_catalog(
     timeout(CALL_TIMEOUT, async {
         let stream = link.dial_peer(peer_id, cert).await?;
         let (input, mut out) = tokio::io::split(stream);
-        let mut req = serde_json::to_vec(&FleetRequest::Describe)?;
+        let mut req = serde_json::to_vec(&FleetRequest::Describe {
+            include_approval: true,
+        })?;
         req.push(b'\n');
         out.write_all(&req).await?;
         out.flush().await?;
@@ -379,7 +402,7 @@ pub(super) async fn serve(app: Arc<App>, io: DuplexStream, claimed_pin: String) 
         .context("closed")??;
     let request: FleetRequest = serde_json::from_str(&raw)?;
     match request {
-        FleetRequest::Describe => {
+        FleetRequest::Describe { include_approval } => {
             let db = state::open(&app.dir)?;
             let shared = browser_profiles::shared_for_fleet(&app.dir, &db)?;
             let profiles = shared
@@ -390,6 +413,7 @@ pub(super) async fn serve(app: Arc<App>, io: DuplexStream, claimed_pin: String) 
                     limits: s.limits,
                     revision: s.revision,
                     daily_runs: s.daily_runs,
+                    command_approval: include_approval.then_some(s.command_approval),
                 })
                 .collect();
             let mut bytes = serde_json::to_vec(&FleetFrame::Catalog { profiles })?;
@@ -525,6 +549,7 @@ async fn write_frame<W: AsyncWrite + Unpin>(out: &mut W, frame: &FleetFrame) -> 
 }
 
 pub(super) struct FleetProvider {
+    pub command_approval: ApprovalMode,
     dir: PathBuf,
     handle: tokio::runtime::Handle,
     peer_id: Uuid,
@@ -732,6 +757,26 @@ fn reserve_fleet_turn(
 mod tests {
     use super::*;
     use crate::agent::profile::ChatCompletions;
+
+    #[test]
+    fn approval_metadata_is_negotiated_with_older_agents() -> Result<()> {
+        #[derive(Deserialize)]
+        #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+        enum Legacy {
+            Describe,
+        }
+        let request = serde_json::to_string(&FleetRequest::Describe {
+            include_approval: true,
+        })?;
+        let _: Legacy = serde_json::from_str(&request)?;
+        assert!(matches!(
+            serde_json::from_str::<FleetRequest>(r#"{"op":"describe"}"#)?,
+            FleetRequest::Describe {
+                include_approval: false
+            }
+        ));
+        Ok(())
+    }
 
     #[test]
     fn fleet_quota_enforces_daily_runs_and_request_bounds() -> Result<()> {

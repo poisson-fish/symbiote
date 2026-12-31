@@ -66,7 +66,7 @@ export function chatConnection(
       if (!response.ok) {
         if (path === "providers" && response.status === 400)
           throw Error(
-            "Could not save the provider. Check the profile name, endpoint and workspace permissions. Refresh if another browser changed it.",
+            "Could not save the provider. Check the profile name, endpoint and credentials. Refresh if another browser changed it.",
           )
         const reason = response.headers.get("x-symbiote-provider-status")
         throw Error(

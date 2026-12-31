@@ -389,7 +389,8 @@ impl PublicProfile {
             return vec![];
         }
         let mut names = vec![];
-        if self.features.contains(&Feature::Read) {
+        if self.features.contains(&Feature::Read) && worker.is_none_or(|w| w.supports(Effect::Read))
+        {
             names.extend(["list", "read", "search"]);
         }
         if worker.is_none_or(|w| w.gateway_tool("edit_prompt")) {

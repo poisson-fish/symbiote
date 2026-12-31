@@ -50,12 +50,12 @@ Optionally pass a custom state directory or folder-browsing root (`./symbioted u
 
 On first launch, `symbioted up` initializes private state in `~/.symbiote`, starts the headless agent, and prints a one-use registration link (`https://symbiote.nexus/#connect=...`). Click that link in your browser to link the machine to your [Nexus account](https://symbiote.nexus/).
 
-Once linked, **all configuration happens in Nexus**:
+Once linked, open the machine’s settings in Nexus.
 
-- **Workspaces**: Browse and attach folders on the machine, rename, pause, or disconnect them.
-- **Permissions & tools**: Enable reviewed file edits (`patch`), isolated tests (`test`), Docker sandbox or full host commands (`ask`, `task`, or `unattended`), and live diagnostic sections per workspace.
-- **Models & fleet sharing**: Configure local (Ollama, LM Studio) or HTTPS API providers privately on any machine. Toggle **Share across fleet** to make a model usable from every other connected machine in your team over pinned peer-to-peer mTLS — credentials and local endpoints stay strictly on the hosting machine.
-- **Team access & security**: Share workspaces with teammates using explicit models and permissions. Standard email + password sign-in works by default; Nexus recommends adding a passkey, linked provider, or authenticator app in **Settings → Account → Sign-in and security**, where you can opt into requiring verified sign-in or 2FA.
+- In **Model providers**, add a local model server such as Ollama or LM Studio, or a hosted HTTPS API. As the owner, you can use each provider in every current and future workspace on this machine. Turn on **Share across fleet** to use it from your other machines over pinned mutual TLS. Credentials and local endpoints stay on the provider host.
+- Choose **No workspace** in chat for a conversation without folder access or tools.
+- In **Workspaces**, add a folder or select one to rename, pause, disconnect, or inspect it. Each folder has its own controls for reviewed edits, isolated tests, sandbox or host commands, and live diagnostics.
+- In **Access**, choose which folders, models and tools each teammate can use. For account protection, add a passkey, linked provider or authenticator app in **Settings → Account → Sign-in and security**. You can require verified sign-in or two-factor authentication.
 
 For offline/self-hosted LAN or Tailscale setups without Nexus, `./symbioted shared setup-gateway ~/.symbiote-gateway` remains available.
 

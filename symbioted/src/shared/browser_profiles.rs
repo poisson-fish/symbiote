@@ -105,6 +105,7 @@ pub(super) struct SharedProfile {
     pub limits: crate::agent::Limits,
     pub revision: String,
     pub daily_runs: u32,
+    pub command_approval: ApprovalMode,
 }
 
 pub(super) fn shared_for_fleet(dir: &Path, db: &Connection) -> Result<Vec<SharedProfile>> {
@@ -135,6 +136,7 @@ pub(super) fn shared_for_fleet(dir: &Path, db: &Connection) -> Result<Vec<Shared
             limits,
             revision,
             daily_runs: spec.daily_runs,
+            command_approval: spec.command_approval,
         });
     }
     Ok(items)
@@ -170,7 +172,8 @@ pub(super) fn has_fleet_profiles(db: &Connection) -> Result<bool> {
     Ok(false)
 }
 
-pub(super) fn owner_fleet_ids(db: &Connection, c: &Client) -> Result<Vec<String>> {
+pub(super) fn owner_profile_ids(db: &Connection, c: &Client) -> Result<Vec<String>> {
+    let managed = management::enabled(db)?;
     let mut stmt = db.prepare(
         "SELECT b.id, b.config FROM browser_profiles b
          JOIN accounts a ON a.uid = b.uid
@@ -182,14 +185,14 @@ pub(super) fn owner_fleet_ids(db: &Connection, c: &Client) -> Result<Vec<String>
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let raw: String = row.get(1)?;
-        if serde_json::from_str::<Spec>(&raw).is_ok_and(|s| s.share_fleet) {
+        if managed || serde_json::from_str::<Spec>(&raw).is_ok_and(|s| s.share_fleet) {
             ids.push(id);
         }
     }
     Ok(ids)
 }
 
-pub(super) fn owner_fleet_approval(db: &Connection, c: &Client, id: &str) -> Option<ApprovalMode> {
+pub(super) fn owner_approval(db: &Connection, c: &Client, id: &str) -> Option<ApprovalMode> {
     let raw: String = db
         .query_row(
             "SELECT b.config FROM browser_profiles b
@@ -200,33 +203,45 @@ pub(super) fn owner_fleet_approval(db: &Connection, c: &Client, id: &str) -> Opt
         )
         .ok()?;
     let spec: Spec = serde_json::from_str(&raw).ok()?;
-    spec.share_fleet.then_some(spec.command_approval)
+    (spec.share_fleet || management::enabled(db).ok()?).then_some(spec.command_approval)
 }
 
-pub(super) fn is_owner_fleet(db: &Connection, c: &Client, id: &str) -> bool {
-    owner_fleet_approval(db, c, id).is_some()
-}
-
-#[cfg(feature = "remote-worker")]
-pub(super) fn owner_profile_specs(
-    db: &Connection,
-    segment: &str,
-) -> Result<Vec<(String, bool, bool, ApprovalMode)>> {
-    let mut stmt = db.prepare("SELECT id,config FROM browser_profiles WHERE segment=?")?;
-    let mut rows = stmt.query([segment])?;
-    let mut out = Vec::new();
-    while let Some(row) = rows.next()? {
-        let id: String = row.get(0)?;
-        let raw: String = row.get(1)?;
-        if let Ok(spec) = serde_json::from_str::<Spec>(&raw) {
-            out.push((id, spec.sandbox, spec.host, spec.command_approval));
-        }
-    }
-    Ok(out)
+// Retire only the owner's old browser profile assignments. Preserve member
+// grants, folder identities, provider revisions and every session pin.
+pub(super) fn migrate_owner_access(db: &Connection) -> Result<()> {
+    db.execute_batch(
+        "
+        INSERT OR IGNORE INTO settings(name,value)
+        SELECT 'machine-providers', CASE WHEN EXISTS(SELECT 1 FROM browser_profiles)
+            THEN 'upgraded' ELSE 'new' END;
+        DELETE FROM grants WHERE EXISTS (
+            SELECT 1 FROM browser_profiles b JOIN accounts a ON a.uid=b.uid
+            WHERE a.owner AND a.name=grants.actor AND b.segment=grants.segment
+            AND (grants.permission='model-'||b.id
+              OR substr(grants.permission,instr(grants.permission,':'))=':'||b.id)
+        );",
+    )?;
+    Ok(())
 }
 
 // Keep each in-flight request tied to the settings and key it started
 // with. The session itself may survive limit changes and key rotations.
+pub(super) fn run_policy(
+    db: &Connection,
+    client: &Client,
+    id: &str,
+) -> Result<(String, ApprovalMode)> {
+    let (version, raw): (String, String) = db.query_row(
+        "SELECT version,config FROM browser_profiles WHERE segment=? AND id=?",
+        params![client.segment, id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((
+        version,
+        serde_json::from_str::<Spec>(&raw)?.command_approval,
+    ))
+}
+
 pub(super) fn version(db: &Connection, client: &Client, id: &str) -> Result<String> {
     Ok(db.query_row(
         "SELECT version FROM browser_profiles WHERE segment=? AND id=?",
@@ -288,6 +303,7 @@ pub(super) fn forget(db: &Connection, actor: &str) -> Result<Vec<Uuid>> {
 
 pub(super) fn settings(dir: &Path, db: &Connection, c: &Client) -> Result<Value> {
     let uid = owner(db, c)?;
+    let managed = management::enabled(db)?;
     let mut q = db.prepare("SELECT id,config,key_id,version FROM browser_profiles WHERE uid=? AND segment=? ORDER BY id")?;
     let mut items = vec![];
     let mut grants = db.prepare(
@@ -297,11 +313,15 @@ pub(super) fn settings(dir: &Path, db: &Connection, c: &Client) -> Result<Value>
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
         let spec: Spec = serde_json::from_str(&row.get::<_, String>(1)?)?;
-        let workers = grants
-            .query_map(params![c.actor, c.segment, format!("model-{id}")], |r| {
-                r.get::<_, String>(0)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let workers = if managed {
+            vec![]
+        } else {
+            grants
+                .query_map(params![c.actor, c.segment, format!("model-{id}")], |r| {
+                    r.get::<_, String>(0)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
         let key: Option<String> = row.get(2)?;
         let mut profile = json!({"id":id, "spec":spec, "workers":workers, "has_key":key.is_some(), "version":row.get::<_,String>(3)?});
         // Only the owner sees this flag. Never send file names, bytes or OS errors.
@@ -313,7 +333,10 @@ pub(super) fn settings(dir: &Path, db: &Connection, c: &Client) -> Result<Value>
         }
         items.push(profile);
     }
-    Ok(json!({"presets":presets(),"profiles":items}))
+    let upgraded = managed && db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM settings WHERE name='machine-providers' AND value='upgraded')",
+        [], |r| r.get::<_,bool>(0))?;
+    Ok(json!({"presets":presets(),"profiles":items,"machine_wide":managed,"upgraded":upgraded}))
 }
 
 #[derive(Deserialize)]
@@ -429,9 +452,12 @@ pub(super) fn managed_change(
             && !app.cfg.profiles.contains_key(&input.id),
         "Provider changes disabled"
     );
-    if input.id.contains('/') {
-        return assign(app, db, client, input, check);
-    }
+    // A client offering a folder allowlist expects narrower access. Never
+    // silently reinterpret that save as machine-wide.
+    ensure!(
+        input.workers.is_none(),
+        "Update the dashboard to manage providers"
+    );
     apply_checked(&app.dir, db, client, input, |tx| {
         check(tx)?;
         api::check_discovery(app, tx, client)
@@ -493,7 +519,11 @@ fn apply_checked(
         tx.execute("DELETE FROM browser_profiles WHERE id=?", [&id])?;
     } else {
         let spec = input.spec.context("Missing configuration")?;
-        let workers = input.workers.context("Select workspaces")?;
+        let workers = if management::enabled(&tx)? {
+            Vec::new()
+        } else {
+            input.workers.context("Select workspaces")?
+        };
         ensure!(workers.len() <= 256, "Select workspaces");
         let mode = match spec.command_approval {
             ApprovalMode::Ask => "ask",
@@ -755,8 +785,8 @@ mod tests {
     }
 
     #[test]
-    fn fleet_shared_local_profiles_expose_owner_fleet_access_without_workspace_grants() -> Result<()>
-    {
+    fn managed_upgrade_makes_private_profiles_local_to_the_owner_without_changing_fleet_sharing()
+    -> Result<()> {
         let root = tempfile::tempdir()?;
         let dir = &root.path().canonicalize()?;
         state::administer(dir, "bootstrap", &["ari"])?;
@@ -799,16 +829,85 @@ mod tests {
         apply(dir, &mut db, &ari, make("web-private", false, "ask"))?;
         apply(dir, &mut db, &ari, make("web-shared", true, "task"))?;
 
-        assert_eq!(owner_fleet_ids(&db, &ari)?, vec!["web-shared".to_string()]);
-        assert!(owner_fleet_ids(&db, &sam)?.is_empty());
-        assert!(is_owner_fleet(&db, &ari, "web-shared"));
-        assert!(!is_owner_fleet(&db, &ari, "web-private"));
-        assert!(!is_owner_fleet(&db, &sam, "web-shared"));
         assert_eq!(
-            owner_fleet_approval(&db, &ari, "web-shared"),
+            owner_profile_ids(&db, &ari)?,
+            vec!["web-shared".to_string()]
+        );
+        assert!(owner_profile_ids(&db, &sam)?.is_empty());
+
+        assert_eq!(owner_approval(&db, &sam, "web-shared"), None);
+        assert_eq!(
+            owner_approval(&db, &ari, "web-shared"),
             Some(ApprovalMode::Task)
         );
-        assert_eq!(owner_fleet_approval(&db, &ari, "web-private"), None);
+        assert_eq!(owner_approval(&db, &ari, "web-private"), None);
+
+        // Upgrading a managed agent retires only owner assignments. Private
+        // credentials, session pins and member choices must survive unchanged.
+        let before = resolve(dir, &db, &ari, "web-private")?.2;
+        db.execute_batch(
+            "
+            INSERT INTO settings SELECT 'managed-owner',uid FROM accounts WHERE owner;
+            INSERT INTO grants VALUES ('ari','lab','project','model-web-private'),
+                ('ari','lab','project','unattended-host:web-private'),
+                ('ari','lab','project','patch'),
+                ('sam','lab','project','model-web-private'),
+                ('sam','lab','project','ask-host:web-private');",
+        )?;
+        migrate_owner_access(&db)?;
+        migrate_owner_access(&db)?;
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM grants WHERE actor='ari'", [], |r| r
+                .get::<_, i64>(
+                0
+            ))?,
+            1
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM grants WHERE actor='sam'", [], |r| r
+                .get::<_, i64>(
+                0
+            ))?,
+            2
+        );
+        assert_eq!(resolve(dir, &db, &ari, "web-private")?.2, before);
+        assert_eq!(owner_profile_ids(&db, &ari)?, ["web-private", "web-shared"]);
+        assert_eq!(
+            owner_approval(&db, &ari, "web-private"),
+            Some(ApprovalMode::Ask)
+        );
+        assert_eq!(owner_approval(&db, &sam, "web-private"), None);
+        assert!(owner_profile_ids(&db, &sam)?.is_empty());
+        let info = settings(dir, &db, &ari)?;
+        assert_eq!(info["machine_wide"], true);
+        assert_eq!(info["upgraded"], true);
+        assert_eq!(shared_for_fleet(dir, &db)?.len(), 1);
+        let mut new = make("web-after", false, "task");
+        new.workers = None;
+        apply(dir, &mut db, &ari, new)?;
+        assert_eq!(
+            owner_approval(&db, &ari, "web-after"),
+            Some(ApprovalMode::Task)
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM grants WHERE permission LIKE '%web-after'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        let rights = ari.rights(&db, state::CHAT_ONLY)?;
+        assert!(
+            !rights.contains("read") && !rights.contains("approve") && !rights.contains("output")
+        );
+        assert!(sam.rights(&db, state::CHAT_ONLY).is_err());
+        assert!(name(state::CHAT_ONLY).is_err());
+        assert!(ari.rights(&db, "missing").is_err());
+        let mut other = ari.clone();
+        other.segment = "other".into();
+        assert!(other.rights(&db, state::CHAT_ONLY).is_err());
+        assert!(owner_profile_ids(&db, &other)?.is_empty());
         Ok(())
     }
 }

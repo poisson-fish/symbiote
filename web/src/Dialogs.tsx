@@ -6,6 +6,7 @@ import {
   Download,
   Folder,
   Layers,
+  MessageSquare,
   LogOut,
   SquarePen,
   Pencil,
@@ -18,7 +19,7 @@ import {
 } from "lucide-solid"
 import { canSeeImages, titleOf, type Session, type Collection } from "./model"
 import type { Chat } from "./chat"
-import { ProviderEditor, WorkspaceProviders } from "./ProviderEditor"
+import { ProviderEditor } from "./ProviderEditor"
 
 export type Panel = "worker" | "model" | "search" | "account" | "share" | "archive" | "space" | "session"
 export function Dialog(props: {
@@ -27,6 +28,7 @@ export function Dialog(props: {
   hosted?: boolean
   embedded?: boolean
   machine?: () => void
+  providers?: () => void
   gatewayName?: string
   space?: Collection
   item?: Session
@@ -42,7 +44,7 @@ export function Dialog(props: {
   const [error, setError] = createSignal("")
   const [busy, setBusy] = createSignal(false)
   const choosingWorkspace = () =>
-    props.panel === "worker" || (props.panel === "model" && !c.worker() && c.workers().length > 0)
+    props.panel === "worker" || (props.panel === "model" && !c.worker() && c.targets().length > 0)
   let dialog!: HTMLDialogElement
   onMount(() => dialog.showModal())
   const headings: Record<Panel, string> = {
@@ -71,7 +73,7 @@ export function Dialog(props: {
     if (c.id() && c.worker()?.worker === worker && (model === undefined || model === c.profile()))
       return props.close()
     const group = c.worker()?.worker === worker ? c.group() : ""
-    if (c.id() || group !== c.group()) c.open(undefined, group, worker, model)
+    if (c.id()) c.open(undefined, group, worker, model)
     else c.choose(worker, model)
     props.close()
   }
@@ -124,27 +126,47 @@ export function Dialog(props: {
                 </Show>
               </p>
               <Show when={props.panel === "model" && c.data()?.provider_settings}>
-                <details class="space-y-3 rounded-xl border border-edge p-3">
-                  <summary class="font-medium text-lilac">Manage providers</summary>
-                  <ProviderEditor chat={c} />
-                </details>
+                <Show
+                  when={props.providers}
+                  fallback={
+                    <details class="space-y-3 rounded-xl border border-edge p-3">
+                      <summary class="font-medium text-lilac">Manage providers</summary>
+                      <ProviderEditor chat={c} />
+                    </details>
+                  }
+                >
+                  <button
+                    class="btn"
+                    onClick={() => {
+                      props.close()
+                      props.providers?.()
+                    }}
+                  >
+                    Manage providers
+                  </button>
+                </Show>
+                <Show when={c.data()?.provider_settings?.profiles.some((p) => p.credential_error)}>
+                  <p class="text-amber-200">
+                    This machine can’t read a saved API key. Replace it in Manage providers.
+                  </p>
+                </Show>
               </Show>
               <Show when={c.id()}>
                 <p class="hint">
                   Changing the destination starts a new session. The current history stays here.
                 </p>
               </Show>
-              <Show when={(c.id() || c.group()) && (c.text() || c.files().length)}>
+              <Show when={c.id() && (c.text() || c.files().length)}>
                 <p class="text-amber-200">
                   Starting a new session clears your draft. Check the destination before sending.
                 </p>
               </Show>
-              <Show when={!c.workers().length}>
+              <Show when={!c.targets().length}>
                 <Show
                   when={c.data()?.provider_settings}
                   fallback={<p>No workspaces available. Ask the owner for access.</p>}
                 >
-                  <p>Attach a folder on the chat host, then allow a private provider in that workspace.</p>
+                  <p>This agent requires a folder. Attach one in machine settings.</p>
                   <Show when={props.machine}>
                     <button
                       class="btn"
@@ -159,7 +181,7 @@ export function Dialog(props: {
                 </Show>
               </Show>
               <Show
-                when={choosingWorkspace() && c.workers().length}
+                when={choosingWorkspace() && c.targets().length}
                 fallback={
                   <>
                     <For each={c.worker()?.models}>
@@ -178,17 +200,21 @@ export function Dialog(props: {
                             <Show when={!props.embedded}>
                               <p>
                                 {model.context_tokens.toLocaleString()} tokens ·{" "}
-                                {model.outbound.replace("_", " ")} · Billing {model.billing_owner}
+                                {c.chatOnly() ? "prompt only" : model.outbound.replace("_", " ")} · Billing{" "}
+                                {model.billing_owner}
                               </p>
-                              <p>
-                                {model.features
-                                  .filter((f) => f !== "images" || canSeeImages(c.worker(), model))
-                                  .join(" · ")}
-                              </p>
+                              <Show when={!c.chatOnly()}>
+                                <p>
+                                  {model.features
+                                    .filter((f) => f !== "images" || canSeeImages(c.worker(), model))
+                                    .join(" · ")}
+                                </p>
+                              </Show>
                             </Show>
                             <Show when={props.embedded}>
                               <p>
-                                {model.outbound.replace("_", " ")} · Billing {model.billing_owner}
+                                {c.chatOnly() ? "prompt only" : model.outbound.replace("_", " ")} · Billing{" "}
+                                {model.billing_owner}
                               </p>
                             </Show>
                           </div>
@@ -196,15 +222,12 @@ export function Dialog(props: {
                         </button>
                       )}
                     </For>
-                    <Show when={c.worker()}>
-                      {(w) => (
-                        <>
-                          <WorkspaceProviders chat={c} worker={w()} />
-                          <Show when={!w().models.length && !c.data()?.provider_settings?.profiles.length}>
-                            <p>No authorized providers in this workspace.</p>
-                          </Show>
-                        </>
-                      )}
+                    <Show when={c.worker() && !c.worker()?.models.length}>
+                      <p class="hint">
+                        {c.data()?.provider_settings
+                          ? "Add a provider in Manage providers or use a model shared by another machine."
+                          : "No models available. Ask the owner for access."}
+                      </p>
                     </Show>
                   </>
                 }
@@ -218,7 +241,7 @@ export function Dialog(props: {
                 />
                 <For
                   each={c
-                    .workers()
+                    .targets()
                     .filter((w) =>
                       c.workspaceName(w.worker).toLowerCase().includes(name().trim().toLowerCase()),
                     )}
@@ -231,12 +254,19 @@ export function Dialog(props: {
                       aria-pressed={w.worker === c.worker()?.worker}
                       onClick={() => select(w.worker)}
                     >
-                      <Folder size={18} />
+                      <Show when={w === c.data()?.chat_only} fallback={<Folder size={18} />}>
+                        <MessageSquare size={18} />
+                      </Show>
                       <div class="min-w-0 flex-1">
                         <strong>{c.workspaceName(w.worker)}</strong>
                         <p>
-                          {w.enabled === false ? "Paused" : w.online ? "Online" : "Offline"} ·{" "}
-                          {w.models.length} profiles
+                          {w === c.data()?.chat_only
+                            ? "Chat without file or command access"
+                            : w.enabled === false
+                              ? "Paused"
+                              : w.online
+                                ? "Online"
+                                : "Offline"}
                         </p>
                         <Show when={!props.embedded}>
                           <p>{w.tools.join(" · ")}</p>
@@ -350,23 +380,25 @@ export function Dialog(props: {
                   Save
                 </button>
               </form>
-              <label>
-                Collection
-                <select
-                  onChange={(e) =>
-                    void save(() => c.edit(item!, { collection: e.currentTarget.value || undefined }))
-                  }
-                >
-                  <option value="">Ungrouped</option>
-                  <For each={c.spaces().filter((w) => w.worker === item!.worker)}>
-                    {(w) => (
-                      <option selected={w.id === item?.collection} value={w.id}>
-                        {w.label}
-                      </option>
-                    )}
-                  </For>
-                </select>
-              </label>
+              <Show when={item?.worker !== c.data()?.chat_only?.worker}>
+                <label>
+                  Collection
+                  <select
+                    onChange={(e) =>
+                      void save(() => c.edit(item!, { collection: e.currentTarget.value || undefined }))
+                    }
+                  >
+                    <option value="">Ungrouped</option>
+                    <For each={c.spaces().filter((w) => w.worker === item!.worker)}>
+                      {(w) => (
+                        <option selected={w.id === item?.collection} value={w.id}>
+                          {w.label}
+                        </option>
+                      )}
+                    </For>
+                  </select>
+                </label>
+              </Show>
               <button class="menu" onClick={() => save(() => c.edit(item!, { pinned: !item?.pinned }))}>
                 <Pin size={16} />
                 {item?.pinned ? "Unpin" : "Pin"} session

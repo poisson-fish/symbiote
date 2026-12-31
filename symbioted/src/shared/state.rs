@@ -411,6 +411,10 @@ pub(super) fn administer(dir: &Path, cmd: &str, rest: &[&str]) -> Result<Option<
     Ok(print_secret.then_some(secret))
 }
 
+// Outside the worker name alphabet. This scope has no catalog row, path,
+// worker connection, grants or sharing, even after folders are attached.
+pub(super) const CHAT_ONLY: &str = "@chat";
+
 #[derive(Clone)]
 pub(super) struct Client {
     pub id: String,
@@ -457,8 +461,20 @@ impl Client {
         )?;
         Ok(())
     }
+    pub fn machine_owner(&self, db: &Connection) -> bool {
+        management::enabled(db).unwrap_or(false) && fleet::is_owner(db, self)
+    }
+
+    pub fn chat_only(&self, db: &Connection) -> bool {
+        self.browser && self.segment == "lab" && self.machine_owner(db)
+    }
+
     pub fn rights(&self, db: &Connection, worker: &str) -> Result<Rights> {
         self.valid(db)?;
+        if worker == CHAT_ONLY {
+            ensure!(self.chat_only(db), "unavailable");
+            return Ok(Rights::from(["history".into(), "chat".into()]));
+        }
         rights(db, &self.actor, &self.segment, worker)
     }
 }
@@ -520,6 +536,14 @@ impl Scope {
             );
         }
         c.valid(db)?;
+        if scope.worker == CHAT_ONLY {
+            ensure!(
+                scope.owner == c.actor && scope.root == CHAT_ONLY && c.chat_only(db),
+                "private"
+            );
+            ensure!(!write || hosting(db)?, "Chat hosting paused");
+            return Ok(scope);
+        }
         scope.sources(db, &c.actor, &c.segment)?;
         if write {
             ensure!(hosting(db)?, "Chat hosting paused");
@@ -530,6 +554,18 @@ impl Scope {
             )?;
         }
         Ok(scope)
+    }
+    // The provider also rechecks its enrollment, audience and pinned revision.
+    pub fn permits_model(&self, db: &Connection, c: &Client, rights: &Rights) -> bool {
+        rights.contains(&format!("model-{}", self.profile))
+            || if let Some(binding) = &self.provider_binding {
+                c.machine_owner(db)
+                    || (self.profile.starts_with("fleet-")
+                        && binding.starts_with("fleet-")
+                        && fleet::is_owner(db, c))
+            } else {
+                browser_profiles::owner_approval(db, c, &self.profile).is_some()
+            }
     }
     pub fn sources(&self, db: &Connection, actor: &str, segment: &str) -> Result<Rights> {
         let set = rights(db, actor, segment, &self.worker)?;

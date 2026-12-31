@@ -79,14 +79,17 @@ function Details(props: { chat: Chat; gatewayName?: string; close: () => void; m
                     {model().destination} · {model().origin}
                   </p>
                   <p>
-                    {model().context_tokens.toLocaleString()} tokens · {model().outbound.replace("_", " ")}
+                    {model().context_tokens.toLocaleString()} tokens ·{" "}
+                    {c.chatOnly() ? "prompt only" : model().outbound.replace("_", " ")}
                   </p>
                   <p>Billing · {model().billing_owner}</p>
-                  <p>{model().features.join(" · ")}</p>
+                  <Show when={!c.chatOnly()}>
+                    <p>{model().features.join(" · ")}</p>
+                  </Show>
                 </Show>
                 <Show when={props.machine}>
                   <p>
-                    {model().origin} · {model().outbound.replace("_", " ")}
+                    {model().origin} · {c.chatOnly() ? "prompt only" : model().outbound.replace("_", " ")}
                   </p>
                 </Show>
               </>
@@ -98,12 +101,15 @@ function Details(props: { chat: Chat; gatewayName?: string; close: () => void; m
             <Folder />
             Workspace
           </h3>
-          <Show when={props.machine && c.worker()}>
+          <Show when={c.chatOnly()}>
+            <p>No workspace · Chat only</p>
+          </Show>
+          <Show when={props.machine && c.worker() && !c.chatOnly()}>
             <button class="menu px-0" onClick={() => props.machine?.(c.worker()!.worker)}>
               <span class="truncate">{c.workspaceName(c.worker()?.worker)}</span> <ChevronRight size={14} />
             </button>
           </Show>
-          <Show when={!props.machine}>
+          <Show when={!props.machine && !c.chatOnly()}>
             <p>
               {c.workspaceName(c.worker()?.worker)} · {c.worker()?.online ? "Online" : "Offline"}
             </p>
@@ -180,6 +186,7 @@ export type ChatHost = {
   background: boolean
   returnToChat: () => void
   machine: MachineLink
+  providers?: () => void
   switcher: (chat: Chat) => JSX.Element
   workspaceSettings: (worker: string, name: string) => JSX.Element
   addFolder: () => JSX.Element
@@ -228,6 +235,21 @@ function WorkspaceList(props: { chat: Chat; host?: ChatHost; select: (worker: st
           </span>
         </Show>
       </div>
+      <Show when={c.data()?.chat_only}>
+        {(chat) => (
+          <div class="workspace-row">
+            <button
+              class="menu"
+              aria-current={c.chatOnly() ? "true" : undefined}
+              disabled={!c.ready() || c.sending()}
+              title="Chat without folder access"
+              onClick={() => props.select(chat().worker)}
+            >
+              <MessageSquare size={16} /> No workspace
+            </button>
+          </div>
+        )}
+      </Show>
       <Show when={c.workers().length > 5 || search()}>
         <input
           class="field my-1 w-full text-sm"
@@ -242,13 +264,15 @@ function WorkspaceList(props: { chat: Chat; host?: ChatHost; select: (worker: st
         <For
           each={matches()}
           fallback={
-            <p class="px-3 py-2 text-xs text-muted">
-              {c.workers().length
-                ? "No matching workspaces"
-                : c.data() || !c.segment()
-                  ? "No workspaces yet"
-                  : "Syncing workspaces…"}
-            </p>
+            <Show when={c.workers().length || !c.data()?.chat_only}>
+              <p class="px-3 py-2 text-xs text-muted">
+                {c.workers().length
+                  ? "No matching workspaces"
+                  : c.data() || !c.segment()
+                    ? "No workspaces yet"
+                    : "Syncing workspaces…"}
+              </p>
+            </Show>
           }
         >
           {(w) => {
@@ -313,6 +337,29 @@ export function App(props: {
   )
   const { open: sidebar, setOpen: setSidebar, closeMobile } = props.host?.sidebar ?? createSidebar()
   const [details, setDetails] = createSignal(false)
+  const [dismissed, setDismissed] = createSignal("")
+  const upgradeNotice = createMemo(() => {
+    const data = c.data()
+    if (!data?.provider_settings?.upgraded) return
+    const key = "symbiote.machine-providers/" + data.agent_host.id
+    if (dismissed() === key) return
+    try {
+      if (localStorage.getItem(key)) return
+    } catch {
+      // The preference is optional when browser storage is blocked.
+    }
+    return key
+  })
+  function dismissUpgrade() {
+    const key = upgradeNotice()
+    if (!key) return
+    setDismissed(key)
+    try {
+      localStorage.setItem(key, "1")
+    } catch {
+      // Already hidden for this view.
+    }
+  }
   const [modal, setModal] = createSignal<{ panel: Panel; space?: Collection; item?: Session }>()
   const [filter, setFilter] = createSignal("")
   const group = () => c.spaces().find((s) => s.id === c.group())
@@ -411,7 +458,7 @@ export function App(props: {
               chat={c}
               host={props.host}
               select={(worker) => {
-                if (!c.id() && !c.worker() && (c.text() || c.files().length)) c.choose(worker)
+                if (!c.id() && (c.text() || c.files().length)) c.choose(worker)
                 else if (!c.open(undefined, "", worker)) return
                 setFilter("")
                 closeMobile()
@@ -419,41 +466,43 @@ export function App(props: {
               }}
             />
             <Show when={c.worker()}>
-              <div class="eyebrow">
-                Collections
-                <button
-                  class="icon ml-auto"
-                  title="Create collection"
-                  disabled={!c.ready()}
-                  onClick={() => panel("space")}
-                >
-                  <Plus size={16} />
-                </button>
-              </div>
-              <For each={c.spaces().filter((w) => w.worker === c.worker()?.worker)}>
-                {(w, i) => (
-                  <div class="entry group" classList={{ selected: filter() === w.id }}>
-                    <button
-                      class="menu"
-                      disabled={c.sending()}
-                      title={w.label + " · " + c.workspaceName(w.worker)}
-                      onClick={() => {
-                        if (filter() === w.id) setFilter("")
-                        else select(undefined, w.id)
-                      }}
-                    >
-                      <Layers
-                        size={17}
-                        class={["text-lilac", "text-sky-300", "text-[#eda56a]", "text-mint"][i() % 4]}
-                      />
-                      <span class="truncate">{w.label}</span>
-                    </button>
-                    <button class="icon end" title={"Manage " + w.label} onClick={() => panel("space", w)}>
-                      <Ellipsis size={16} />
-                    </button>
-                  </div>
-                )}
-              </For>
+              <Show when={!c.chatOnly()}>
+                <div class="eyebrow">
+                  Collections
+                  <button
+                    class="icon ml-auto"
+                    title="Create collection"
+                    disabled={!c.ready()}
+                    onClick={() => panel("space")}
+                  >
+                    <Plus size={16} />
+                  </button>
+                </div>
+                <For each={c.spaces().filter((w) => w.worker === c.worker()?.worker)}>
+                  {(w, i) => (
+                    <div class="entry group" classList={{ selected: filter() === w.id }}>
+                      <button
+                        class="menu"
+                        disabled={c.sending()}
+                        title={w.label + " · " + c.workspaceName(w.worker)}
+                        onClick={() => {
+                          if (filter() === w.id) setFilter("")
+                          else select(undefined, w.id)
+                        }}
+                      >
+                        <Layers
+                          size={17}
+                          class={["text-lilac", "text-sky-300", "text-[#eda56a]", "text-mint"][i() % 4]}
+                        />
+                        <span class="truncate">{w.label}</span>
+                      </button>
+                      <button class="icon end" title={"Manage " + w.label} onClick={() => panel("space", w)}>
+                        <Ellipsis size={16} />
+                      </button>
+                    </div>
+                  )}
+                </For>
+              </Show>
               <div class="eyebrow">
                 {filter() ? "Collection sessions" : "Recent sessions"}
                 <Show when={filter()}>
@@ -593,7 +642,21 @@ export function App(props: {
           </div>
         </header>
         <section id="session" data-id={c.session()?.session || ""} class="flex min-h-0 flex-1 flex-col">
-          <Transcript chat={c} draft={draft} />
+          <Show when={upgradeNotice()}>
+            <div
+              role="status"
+              class="flex items-center gap-3 border-b border-edge px-5 py-3 text-[13px] text-soft"
+            >
+              <p class="flex-1">
+                Providers now work across all your folders. Check the model and its file access before
+                sending. Choose No workspace for chat without tools.
+              </p>
+              <button class="icon" title="Dismiss provider update" onClick={dismissUpgrade}>
+                <X size={16} />
+              </button>
+            </div>
+          </Show>
+          <Transcript chat={c} draft={draft} pick={() => panel("model")} />
           <Composer chat={c} pick={panel} />
         </section>
       </main>
@@ -613,6 +676,7 @@ export function App(props: {
             embedded={!!props.host}
             hosted={!!props.host && !props.demo}
             machine={props.host?.machine}
+            providers={props.host?.providers}
             {...m}
             chat={c}
             close={close}

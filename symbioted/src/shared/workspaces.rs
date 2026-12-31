@@ -192,35 +192,8 @@ pub(super) fn update_policy(
             params![owner, worker, perm],
         )?;
     }
-    if execution != "disabled" {
-        let specs = browser_profiles::owner_profile_specs(&tx, "lab")?;
-        for (id, sandbox, host, profile_mode) in specs {
-            let has_model: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM grants WHERE actor=? AND segment='lab' AND worker=? AND permission=?)",
-                params![owner, worker, format!("model-{id}")],
-                |r| r.get(0),
-            )?;
-            if !has_model {
-                continue;
-            }
-            let mode = match profile_mode.min(approval) {
-                ApprovalMode::Ask => "ask",
-                ApprovalMode::Task => "task",
-                ApprovalMode::Unattended => "unattended",
-            };
-            if execution == "sandbox" && sandbox {
-                tx.execute(
-                    "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,?)",
-                    params![owner, worker, format!("{mode}-sandbox:{id}")],
-                )?;
-            } else if execution == "host" && host {
-                tx.execute(
-                    "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,?)",
-                    params![owner, worker, format!("{mode}-host:{id}")],
-                )?;
-            }
-        }
-    }
+    // Owner command access is computed at use time from the live worker
+    // policy and the chosen provider. Saving either never assigns the other.
     tx.commit()?;
     Ok(())
 }

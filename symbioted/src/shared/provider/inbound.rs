@@ -510,7 +510,7 @@ impl Call {
         Scope::load(db, &self.client, self.session, true)
             .and_then(|scope| {
                 self.client.rights(db, &scope.worker).map(|rights| {
-                    rights.contains(&format!("model-{}", scope.profile))
+                    scope.permits_model(db, &self.client, &rights)
                         && (self.image.is_none() || rights.contains("image"))
                 })
             })

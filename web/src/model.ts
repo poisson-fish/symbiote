@@ -50,20 +50,27 @@ export interface ManagedProfile {
     reply_tokens: number
   }
 }
-// Missing profiles are only shown to their owner, separately from selectable
-// models. A grant cannot repair an unreadable credential or an invalid profile.
-export function providerIssue(profile: ManagedProfile, worker: Worker) {
-  if (worker.models.some((model) => model.selector === profile.id)) return
-  if (profile.credential_error) return "credential"
-  if (profile.spec.share_fleet || profile.workers.includes(worker.workspace_id)) return "unavailable"
-  return "unassigned"
+// The chat-only route has its own history and never enters the folder list.
+export function chatTargets(data?: Discovery) {
+  const folders = data?.workers.filter((w) => !w.tools.includes("phone-file")) ?? []
+  return data?.chat_only ? [data.chat_only, ...folders] : folders
+}
+
+export function nextProfile(worker?: Worker, previous?: string) {
+  if (previous) return worker?.models.some((m) => m.selector === previous) ? previous : ""
+  // Do not silently choose an external destination based on catalog ordering.
+  if (worker?.models.length === 1) return worker.models[0].selector
+  return worker?.models.find((m) => m.selector === "mock")?.selector ?? ""
 }
 
 export type FleetStatus = "pending" | "failed" | "shared" | "local"
 
 export interface Discovery {
   hosting?: boolean
+  chat_only?: Worker
   provider_settings?: {
+    machine_wide?: boolean
+    upgraded?: boolean
     publications?: Array<{ model: Model; version: string; workspaces: string[] }>
     presets: [string, string][]
     profiles: ManagedProfile[]

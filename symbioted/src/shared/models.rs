@@ -227,8 +227,7 @@ pub(super) struct Catalog<'a> {
     app: &'a App,
     db: &'a Connection,
     client: &'a Client,
-    owner: bool,
-    local_fleet: BTreeSet<String>,
+    automatic: BTreeSet<String>,
     models: BTreeMap<String, Option<Model>>,
 }
 
@@ -245,47 +244,39 @@ impl<'a> Catalog<'a> {
             models.insert(model.selector.clone(), Some(model));
         }
         let owner = super::fleet::is_owner(db, client);
-        let local_fleet = if owner && app.cfg.browser_providers {
-            browser_profiles::owner_fleet_ids(db, client)?
-                .into_iter()
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
+        // Snapshot automatically available selectors before any explicitly
+        // granted direct profiles are loaded into the per-request cache.
+        let mut automatic = BTreeSet::new();
+        if owner {
+            automatic.extend(
+                models
+                    .values()
+                    .flatten()
+                    .filter(|m| app.manager.managed || m.is_fleet())
+                    .map(|m| m.selector.clone()),
+            );
+            if app.cfg.browser_providers {
+                automatic.extend(browser_profiles::owner_profile_ids(db, client)?);
+            }
+        }
         Ok(Self {
             app,
             db,
             client,
-            owner,
-            local_fleet,
+            automatic,
             models,
         })
     }
 
-    pub fn is_local_fleet(&self, selector: &str) -> bool {
-        self.owner && self.local_fleet.contains(selector)
-    }
-
-    pub fn fleet_selectors(&self) -> Vec<String> {
-        if !self.owner {
-            return vec![];
-        }
-        let mut out: Vec<String> = self
-            .models
-            .keys()
-            .filter(|k| k.starts_with("fleet-"))
-            .cloned()
-            .collect();
-        out.extend(self.local_fleet.iter().cloned());
-        out
+    pub fn owner_selectors(&self) -> &BTreeSet<String> {
+        &self.automatic
     }
 
     pub fn get(&mut self, rights: &Rights, selector: &str) -> Option<Model> {
-        let fleet_owner =
-            self.owner && (selector.starts_with("fleet-") || self.local_fleet.contains(selector));
-        if !rights.contains("read")
+        if !(rights.contains("read") || rights.contains("chat"))
             || !rights.contains("history")
-            || (!fleet_owner && !rights.contains(&format!("model-{selector}")))
+            || (!self.automatic.contains(selector)
+                && !rights.contains(&format!("model-{selector}")))
         {
             return None;
         }

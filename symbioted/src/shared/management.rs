@@ -108,6 +108,7 @@ pub(super) fn up(dir: &Path, root: Option<PathBuf>, desktop_app: bool) -> Result
         }
     }
     ensure!(enabled(&tx)?, "Owner account missing from agent state");
+    browser_profiles::migrate_owner_access(&tx)?;
     let pending = unclaimed(&tx)?;
     let claim_secret = if pending {
         let secret = state::token();

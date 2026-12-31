@@ -7,14 +7,14 @@ import {
   bytes,
   canSeeImages,
   prompt,
-  providerIssue,
+  chatTargets,
+  nextProfile,
   routeFor,
   stripPng,
   titleOf,
   updateView,
   type Discovery,
   type Line,
-  type ManagedProfile,
   type Model,
   type Session,
   type Worker,
@@ -47,31 +47,23 @@ const data: Discovery = {
   providers: [{ provider: "gpu", choices: { "gpu/vision": "pinned" } }],
 }
 
-test("saved profiles identify missing workspace access independently of the demo model", () => {
-  const profile: ManagedProfile = {
-    id: "web-private",
-    has_key: true,
-    workers: ["other"],
-    version: "1",
-    spec: {
-      endpoint: "https://example.test/v1",
-      model: "test",
-      destination: "hosted",
-      read: false,
-      usage: false,
-      daily_runs: 100,
-      context_tokens: 8192,
-      reply_tokens: 2048,
-    },
-  }
-  const workspace = { ...worker, models: [{ ...model, selector: "mock" }] }
-  assert.equal(providerIssue(profile, workspace), "unassigned")
-  assert.equal(providerIssue({ ...profile, credential_error: true }, workspace), "credential")
-  assert.equal(providerIssue({ ...profile, workers: [workspace.workspace_id] }, workspace), "unavailable")
-  const shared = { ...profile, spec: { ...profile.spec, share_fleet: true } }
-  assert.equal(providerIssue(shared, workspace), "unavailable")
-  workspace.models.push({ ...model, selector: profile.id })
-  assert.equal(providerIssue(profile, workspace), undefined)
+test("chat without a workspace has an independent route and no folder grants", () => {
+  const chat = { ...worker, worker: "@chat", workspace_id: "@chat", image: false }
+  const machine = { ...data, chat_only: chat, workers: [] }
+  assert.deepEqual(chatTargets(machine), [chat])
+  assert.equal(routeFor(machine, chat, model)?.worker, "@chat")
+  assert.equal(canSeeImages(chat, model), false)
+  assert.deepEqual(chatTargets({ ...data, chat_only: chat }), [chat, worker])
+  assert.deepEqual(chatTargets(data), [worker])
+})
+
+test("changing folders keeps the exact model or requires a new choice", () => {
+  const next = { ...worker, models: [{ ...model, selector: "mock" }, model] }
+  assert.equal(nextProfile(next, model.selector), model.selector)
+  assert.equal(nextProfile(next, "deleted"), "")
+  assert.equal(nextProfile(next), "mock")
+  assert.equal(nextProfile(worker), model.selector)
+  assert.equal(nextProfile({ ...worker, models: [model, { ...model, selector: "another" }] }), "")
 })
 
 test("a new session requires an online authorized pair and an exact gateway choice", () => {

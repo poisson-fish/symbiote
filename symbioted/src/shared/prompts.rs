@@ -122,8 +122,7 @@ impl Pin {
         let scope = Scope::load(&tx, c, session, true)?;
         let mut current = load(&tx, key(c, &scope), None)?;
         ensure!(
-            c.rights(&tx, &scope.worker)?
-                .contains(&format!("model-{}", scope.profile))
+            scope.permits_model(&tx, c, &c.rights(&tx, &scope.worker)?)
                 && self.enabled()
                 && self.key == current.key
                 && self.revision == current.revision

@@ -21,6 +21,44 @@ use std::{
     time::Instant,
 };
 
+// A command policy can never automate a reviewed edit, test or disclosure.
+fn action_approval(
+    tool: &str,
+    workspace: ApprovalMode,
+    provider: ApprovalMode,
+    grant: Option<ApprovalMode>,
+    owner: bool,
+) -> ApprovalMode {
+    if command_kind(tool).is_none() {
+        return ApprovalMode::Ask;
+    }
+    let user = grant.unwrap_or(if owner {
+        ApprovalMode::Unattended
+    } else {
+        ApprovalMode::Ask
+    });
+    workspace.min(provider).min(user)
+}
+
+#[test]
+fn approvals_respect_every_limit_and_never_automate_edits() {
+    use ApprovalMode::*;
+    assert_eq!(action_approval("shell", Unattended, Task, None, true), Task);
+    assert_eq!(action_approval("sandbox", Ask, Unattended, None, true), Ask);
+    assert_eq!(
+        action_approval("shell", Task, Unattended, Some(Ask), false),
+        Ask
+    );
+    assert_eq!(
+        action_approval("patch", Unattended, Unattended, None, true),
+        Ask
+    );
+    assert_eq!(
+        action_approval("test", Unattended, Unattended, None, true),
+        Ask
+    );
+}
+
 struct Pending {
     call: CallId,
     action: Action,
@@ -36,11 +74,10 @@ pub(super) struct Live {
     pending: Mutex<Option<Pending>>,
     task_approved: AtomicBool,
     rights: Rights,
-    peer: Peer,
+    peer: Option<Peer>,
     remote: Option<Arc<super::provider::Remote>>,
-    fleet_owner: bool,
-    local_fleet: bool,
-    fleet_approval: ApprovalMode,
+    automatic_tools: bool,
+    provider_approval: ApprovalMode,
     browser_version: Option<String>,
     web: super::egress::Web,
     dir: PathBuf,
@@ -53,15 +90,22 @@ impl Tools for Live {
         self.prompt.layers()
     }
     fn command_tool(&self, name: &str) -> bool {
-        if !self.peer.tools.iter().any(|t| t == name) {
+        if !self
+            .peer
+            .as_ref()
+            .is_some_and(|p| p.tools.iter().any(|t| t == name))
+        {
             return false;
         }
         if state::command_access(&self.rights, name, &self.scope.profile).is_some() {
             return true;
         }
-        self.fleet_owner && self.rights.contains("approve") && self.rights.contains("output")
+        self.automatic_tools && self.rights.contains("approve") && self.rights.contains("output")
     }
     fn gateway_tool(&self, name: &str) -> bool {
+        if self.peer.is_none() {
+            return false;
+        }
         if name == "edit_prompt" {
             return self.prompt.enabled();
         }
@@ -71,6 +115,9 @@ impl Tools for Live {
                 .all(|s| self.rights.contains(*s))
     }
     fn supports(&self, effect: Effect) -> bool {
+        let Some(peer) = &self.peer else {
+            return false;
+        };
         let tool = match effect {
             Effect::Disclose => return false,
             Effect::Write => "patch",
@@ -80,7 +127,7 @@ impl Tools for Live {
         self.rights.contains(tool)
             && self.rights.contains("approve")
             && self.rights.contains("output")
-            && self.peer.tools.iter().any(|s| s == tool)
+            && peer.tools.iter().any(|s| s == tool)
     }
 }
 
@@ -100,19 +147,14 @@ pub(super) fn submit(
             .provider_binding
             .as_deref()
             .is_some_and(|b| b.starts_with("fleet-"));
-    let local_fleet_approval = (scope.provider_binding.is_none()
+    let profile_approval = (scope.provider_binding.is_none()
         && app.cfg.browser_providers
         && scope.profile.starts_with("web-"))
-    .then(|| super::browser_profiles::owner_fleet_approval(&db, &client, &scope.profile))
+    .then(|| super::browser_profiles::owner_approval(&db, &client, &scope.profile))
     .flatten();
-    let local_fleet = local_fleet_approval.is_some();
-    let fleet_owner = (is_fleet || local_fleet) && super::fleet::is_owner(&db, &client);
-    let fleet_approval = if is_fleet {
-        ApprovalMode::Unattended
-    } else {
-        local_fleet_approval.unwrap_or_default()
-    };
-    if !fleet_owner && !rights.contains(&format!("model-{}", scope.profile)) {
+    let automatic_tools =
+        (is_fleet || profile_approval.is_some()) && super::fleet::is_owner(&db, &client);
+    if !scope.permits_model(&db, &client, &rights) {
         if scope.provider_binding.is_some() {
             bail!(Problem::Revoked);
         }
@@ -130,12 +172,19 @@ pub(super) fn submit(
             "image denied"
         );
     }
-    let browser_version = (scope.provider_binding.is_none()
-        && !app.cfg.profiles.contains_key(&scope.profile))
-    .then(|| super::browser_profiles::version(&db, &client, &scope.profile))
-    .transpose()?;
+    let mut provider_approval = ApprovalMode::Unattended;
+    let browser_version = if scope.provider_binding.is_none()
+        && !app.cfg.profiles.contains_key(&scope.profile)
+    {
+        let (version, limit) = super::browser_profiles::run_policy(&db, &client, &scope.profile)?;
+        provider_approval = limit;
+        Some(version)
+    } else {
+        None
+    };
     let (provider, remote, quota): (Arc<dyn agent::Provider>, _, _) = if is_fleet {
         let fleet = app.fleet.resolve(&scope.profile, &scope.destination)?;
+        provider_approval = fleet.command_approval;
         (Arc::new(fleet), None, None)
     } else if scope.provider_binding.is_some() {
         let mut remote = app.hub.providers.resolve(&db, &client, &scope)?;
@@ -149,8 +198,13 @@ pub(super) fn submit(
         ensure!(model.revision == scope.destination, "destination changed");
         (provider.into(), None, Some(quota))
     };
-    let peer = app.hub.peer(&scope.worker)?;
-    ensure!(peer.root == scope.root, "wrong workspace");
+    let peer = if scope.worker == state::CHAT_ONLY {
+        None
+    } else {
+        let peer = app.hub.peer(&scope.worker)?;
+        ensure!(peer.root == scope.root, "wrong workspace");
+        Some(peer)
+    };
     let mut store = Store::shared(db, id);
     let mut live = app.live.lock().unwrap();
     ensure!(live.len() < 32, "busy");
@@ -163,7 +217,7 @@ pub(super) fn submit(
             remote.check(db)?;
             let rights = client.rights(db, &scope.worker)?;
             ensure!(
-                rights.contains(&format!("model-{}", scope.profile))
+                scope.permits_model(db, &client, &rights)
                     && (!remote.has_image() || rights.contains("image")),
                 Problem::Revoked
             );
@@ -203,9 +257,8 @@ pub(super) fn submit(
         rights,
         peer,
         remote,
-        fleet_owner,
-        local_fleet,
-        fleet_approval,
+        automatic_tools,
+        provider_approval,
         browser_version,
         web: app.cfg.web.clone(),
         dir: app.dir.clone(),
@@ -318,16 +371,8 @@ impl Live {
                 );
             }
             let rights = self.client.rights(&db, &self.scope.worker)?;
-            let still_fleet = self.fleet_owner
-                && super::fleet::is_owner(&db, &self.client)
-                && (!self.local_fleet
-                    || super::browser_profiles::is_owner_fleet(
-                        &db,
-                        &self.client,
-                        &self.scope.profile,
-                    ));
             ensure!(
-                still_fleet || rights.contains(&format!("model-{}", self.scope.profile)),
+                self.scope.permits_model(&db, &self.client, &rights),
                 "model revoked"
             );
             ensure!(
@@ -348,13 +393,14 @@ impl Live {
         ensure!(!self.cancel.load(Ordering::Acquire), "cancelled");
         let current = self.access()?;
         if let Some(t) = tool {
+            let peer = self.peer.as_ref().context("No workspace")?;
             if t.effect() == Effect::Disclose {
                 ensure!(self.gateway_tool(t.name()), "web action unavailable");
             } else {
-                ensure!(self.peer.tools.iter().any(|s| s == t.name()), "unavailable");
+                ensure!(peer.tools.iter().any(|s| s == t.name()), "unavailable");
             }
             if command_kind(t.name()).is_some() {
-                if self.fleet_owner {
+                if self.automatic_tools {
                     ensure!(
                         current.contains("approve") && current.contains("output"),
                         "command grant changed"
@@ -433,9 +479,11 @@ impl Live {
             Instant::now() + Duration::from_millis(action.expires.saturating_sub(now()).min(5000));
         let run = self.clone();
         let tool = action.tool.clone();
-        let current = self.peer.call(Job::Review { action }, deadline, move || {
-            run.check(Some(&tool)).is_ok()
-        })?;
+        let current = self.peer.as_ref().context("No workspace")?.call(
+            Job::Review { action },
+            deadline,
+            move || run.check(Some(&tool)).is_ok(),
+        )?;
         let reply = self.pending(db, c).context("stale")?;
         ensure!(
             matches!(&reply,Reply::Approval{call:id,..} if *id==call),
@@ -525,6 +573,9 @@ impl Live {
         tool: Tool,
         deadline: Instant,
     ) -> Result<ToolResult> {
+        let Some(peer) = &self.peer else {
+            return Ok(ToolResult::Denied);
+        };
         if matches!(tool, Tool::EditPrompt { .. }) {
             self.check(None)?;
             return Ok(self
@@ -551,16 +602,14 @@ impl Live {
             run: self.run.into(),
             call: call.into(),
             tool: tool.clone(),
-            approval: if let Some(grant) =
-                state::command_access(&self.rights, tool.name(), &self.scope.profile)
-            {
-                grant.min(self.peer.approval)
-            } else if self.fleet_owner {
-                self.fleet_approval.min(self.peer.approval)
-            } else {
-                ApprovalMode::Ask.min(self.peer.approval)
-            },
-            policy: self.peer.policy.clone(),
+            approval: action_approval(
+                tool.name(),
+                peer.approval,
+                self.provider_approval,
+                state::command_access(&self.rights, tool.name(), &self.scope.profile),
+                self.automatic_tools,
+            ),
+            policy: peer.policy.clone(),
             expires: now()
                 + deadline
                     .saturating_duration_since(Instant::now())
@@ -587,7 +636,7 @@ impl Live {
         let rpc = |job| {
             let run = self.clone();
             let tool = tool.clone();
-            self.peer.call(job, deadline, move || {
+            peer.call(job, deadline, move || {
                 run.check(Some(&tool))
                     .is_ok_and(|r| tool.effect() == Effect::Read || r.contains("approve"))
             })
