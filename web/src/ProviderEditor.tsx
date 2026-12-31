@@ -520,8 +520,9 @@ export function ProviderEditor(p: { chat: Chat }) {
                   </label>
                 </Show>
                 <p class="text-xs leading-5 text-muted">
-                  Turbo and custom approval profiles can approve enabled actions automatically, including
-                  commands set to ask every time.
+                  {c.account.confirmActions
+                    ? "Nexus requires confirmation for each edit, test, command and web request, even with Turbo."
+                    : "Turbo and custom approval profiles can approve enabled actions automatically, including commands set to ask every time."}
                 </p>
                 <label class="flex items-center gap-2">
                   <input
@@ -601,7 +602,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                       {machineWide()
                         ? "Also enable access in the workspace’s tool settings."
                         : "Requires gateway configuration and workspace grants."}{" "}
-                      Turbo and custom profiles can send requests automatically.
+                      {c.account.confirmActions ? "Confirm each web request in Nexus." : "Turbo and custom profiles can send requests automatically."}
                     </p>
                     <Show when={webTools().includes("web_search") || spec?.web_search}>
                       <label class="flex items-center gap-2">

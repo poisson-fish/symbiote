@@ -59,7 +59,12 @@ function Chip(props: { file: Attachment; remove: () => void; disabled: boolean }
 }
 function ProfilePicker(props: { chat: Chat }) {
   const c = props.chat
-  const title = (p: Profile) => (typeof p === "string" ? descriptions[p] : revisionName(p))
+  const title = (p: Profile) =>
+    c.account.confirmActions && (p === "turbo" || p === "unrestricted" || typeof p !== "string")
+      ? "Nexus requires confirmation for each edit, command, test and web request."
+      : typeof p === "string"
+        ? descriptions[p]
+        : revisionName(p)
   const key = (p: Profile) => (typeof p === "string" ? revisionName(p) : p.id + ":" + p.revision)
   // An older revision can still be pinned after the template was edited or removed.
   const choices = () => {
@@ -94,7 +99,7 @@ function ProfilePicker(props: { chat: Chat }) {
           {(p) => (
             <option value={key(p)} selected={key(p) === key(c.approval())}>
               {revisionName(p)}
-              {p === "turbo" ? " — No prompts" : ""}
+              {p === "turbo" && !c.account.confirmActions ? " — No prompts" : ""}
             </option>
           )}
         </For>

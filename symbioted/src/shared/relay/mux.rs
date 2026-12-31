@@ -94,12 +94,12 @@ impl Stream {
     }
 
     pub async fn open(sender: Sender, pin: &str) -> Result<Self> {
-        Self::open_inner(sender, pin, None, None, false).await
+        Self::open_inner(sender, pin, None, None, None, false).await
     }
 
     #[allow(dead_code)]
     pub(super) async fn open_fleet(sender: Sender, pin: &str) -> Result<Self> {
-        Self::open_inner(sender, pin, None, None, true).await
+        Self::open_inner(sender, pin, None, None, None, true).await
     }
 
     #[allow(dead_code)]
@@ -108,8 +108,17 @@ impl Stream {
         pin: &str,
         principal: Option<&str>,
         owner_until: Option<i64>,
+        confirm_key: &str,
     ) -> Result<Self> {
-        Self::open_inner(sender, pin, principal, owner_until, false).await
+        Self::open_inner(
+            sender,
+            pin,
+            principal,
+            owner_until,
+            Some(confirm_key),
+            false,
+        )
+        .await
     }
 
     async fn open_inner(
@@ -117,6 +126,7 @@ impl Stream {
         pin: &str,
         principal: Option<&str>,
         owner_until: Option<i64>,
+        confirm_key: Option<&str>,
         fleet: bool,
     ) -> Result<Self> {
         let mut request = Request::post("https://device.symbiote.invalid/link").header(PIN, pin);
@@ -126,7 +136,13 @@ impl Stream {
         }
         if let Some(value) = principal {
             ensure!(pin == BROWSER, "unexpected browser principal");
-            request = request.header("symbiote-account", value);
+            // Older agents must not interpret this as a session-only grant.
+            request = request.header("symbiote-account-v2", value);
+            if let Some(key) = confirm_key {
+                let mut value = hyper::http::HeaderValue::from_str(key)?;
+                value.set_sensitive(true);
+                request = request.header("symbiote-confirm-key", value);
+            }
             if let Some(until) = owner_until {
                 request = request.header("symbiote-owner-until", until);
             }

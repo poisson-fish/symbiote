@@ -65,6 +65,10 @@ The new turn uses the session’s model, your current approval profile and the e
 
 ## Approval profiles
 
+**Nexus account access always requires review for actions that change files or preferences, run commands or tests, or send web requests.** Click **Approve once** and verify with a passkey or your Nexus password. After the first successful approval, each later request still needs a click. The 15-minute window is limited to this chat and connection. Approvals do not extend it. Reload to lock early. Each verification prompt expires after 90 seconds even if your review timeout is unlimited.
+
+Verify changes to workspace access, provider settings and account approval settings separately. Selecting a chat profile that permits automatic actions also needs confirmation because other clients can use the same profile. Automatic approvals described below apply to independently authenticated clients, including locally paired browsers.
+
 Choose **Approval profile** beside the model and workspace in the composer. Change it between turns. In a shared session, each contributor controls their own messages. The chat shows who switched profiles, when they switched and which profile applied to each new turn. Only the person who started the turn can respond to a live request.
 
 | Profile | Behavior for available tools |

@@ -475,6 +475,16 @@ impl Client {
         management::enabled(db).unwrap_or(false) && fleet::is_owner(db, self)
     }
 
+    // Look up the authenticated client, never a flag from a chat request.
+    pub fn nexus_account(&self, db: &Connection) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT label='nexus-account' AND segment IS NULL FROM clients
+             WHERE id=? AND actor=? AND expires>?",
+            params![self.id, self.actor, now() as i64],
+            |r| r.get(0),
+        )?)
+    }
+
     pub fn chat_only(&self, db: &Connection) -> bool {
         self.browser && self.segment == "lab" && self.machine_owner(db)
     }

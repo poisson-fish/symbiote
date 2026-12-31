@@ -82,9 +82,13 @@ export function chatConnection(
       return response
     }
     async function fresh(session: string) {
-      const data = await (await api("pending?session=" + session)).text()
+      const started = performance.now()
+      const response = await api("pending?session=" + session)
+      const data = await response.text()
       check()
-      return { data, now: Date.now() }
+      const seconds = Number(response.headers.get("x-symbiote-review-seconds"))
+      const verifiedUntil = seconds > 0 && seconds <= 900 ? started + seconds * 1000 : undefined
+      return { proposal: { data, now: Date.now() }, verifiedUntil }
     }
     return {
       configure: async (change) => {
@@ -234,12 +238,14 @@ export function chatConnection(
         return client<{ text: string }>({ ...input, data }).text
       },
       async review(session) {
-        const proposal = await fresh(session)
-        return client<Review>({ op: "review", ...proposal })
+        const { proposal, verifiedUntil } = await fresh(session)
+        return { ...client<Review>({ op: "review", ...proposal }), verifiedUntil }
       },
       async action(session, approve) {
         const input =
-          approve === undefined ? { op: "cancel" } : { op: "decide", approve, ...(await fresh(session)) }
+          approve === undefined
+            ? { op: "cancel" }
+            : { op: "decide", approve, ...(await fresh(session)).proposal }
         const { command, revision } = client<Command>(input)
         await api("command", command, revision ? { "X-Symbiote-Revision": revision } : undefined)
       },

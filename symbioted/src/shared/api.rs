@@ -403,10 +403,12 @@ async fn serve_inner(
         };
         while let Some(socket) = incoming.recv().await {
             match socket {
-                relay::Incoming::Browser(io, principal, owner) if network == Network::Nexus => {
+                relay::Incoming::Browser(io, principal, owner, key)
+                    if network == Network::Nexus =>
+                {
                     let (app, router) = (app.clone(), router.clone());
                     tokio::spawn(async move {
-                        let _ = super::hosted::serve(io, app, router, principal, owner).await;
+                        let _ = super::hosted::serve(io, app, router, principal, owner, key).await;
                     });
                 }
                 relay::Incoming::Browser(..) => (),
@@ -587,6 +589,7 @@ fn apply(
     target: Target,
     cmd: Command,
     revision: Option<&str>,
+    access: Option<hosted::ReviewAccess>,
 ) -> Result<Reply> {
     ensure!(
         target == Target::default() || matches!(cmd, Command::Open { .. }),
@@ -654,7 +657,7 @@ fn apply(
                 };
                 ensure!(revision == Some(review.revision.as_str()), "changed review");
             }
-            active.decide(db, &c, call, approve)?;
+            active.decide(db, &c, call, approve, access)?;
             Ok(Reply::Ready)
         }
         Command::Cancel { session, run } => {
@@ -767,6 +770,8 @@ async fn image(State(app): State<Arc<App>>, req: Request) -> Response {
 
 async fn command(
     State(app): State<Arc<App>>,
+    reviews: Option<axum::Extension<hosted::Reviews>>,
+    confirmed: Option<axum::Extension<hosted::Confirmed>>,
     headers: HeaderMap,
     Query(target): Query<Target>,
     body: Bytes,
@@ -781,7 +786,11 @@ async fn command(
         let revision = headers
             .get("x-symbiote-revision")
             .and_then(|v| v.to_str().ok());
-        let reply = apply(&app, db, c, target, cmd, revision)?;
+        let access = reviews.map(|axum::Extension(reviews)| hosted::ReviewAccess {
+            reviews,
+            confirmed: confirmed.map(|v| v.0),
+        });
+        let reply = apply(&app, db, c, target, cmd, revision, access)?;
         let mut data = vec![];
         protocol::send(&mut data, &reply)?;
         Ok::<_, anyhow::Error>(data)
@@ -1137,6 +1146,7 @@ struct SessionQuery {
 
 async fn pending(
     State(app): State<Arc<App>>,
+    reviews: Option<axum::Extension<hosted::Reviews>>,
     headers: HeaderMap,
     Query(q): Query<SessionQuery>,
 ) -> Response {
@@ -1160,7 +1170,16 @@ async fn pending(
     })
     .await;
     match result {
-        Ok(Ok(data)) => ([(header::CONTENT_TYPE, "application/json")], data).into_response(),
+        Ok(Ok(data)) => {
+            let mut response = ([(header::CONTENT_TYPE, "application/json")], data).into_response();
+            if let Some(axum::Extension(reviews)) = reviews {
+                response.headers_mut().insert(
+                    "x-symbiote-review-seconds",
+                    reviews.remaining(q.session).as_secs().into(),
+                );
+            }
+            response
+        }
         _ => StatusCode::FORBIDDEN.into_response(),
     }
 }

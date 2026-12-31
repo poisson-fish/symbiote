@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, sync::Arc};
 use tokio::{
     io::{AsyncWriteExt, DuplexStream},
-    sync::mpsc,
+    sync::{mpsc, oneshot},
     task::JoinSet,
     time::timeout,
 };
@@ -221,6 +221,23 @@ struct Call {
 }
 
 impl Call {
+    fn requires_confirmation(&self, reviews: &Reviews) -> Result<bool> {
+        Ok(match self.path.split('?').next() {
+            Some("providers" | "share") => true,
+            Some("approval-profile") => serde_json::from_slice::<approvals::Select>(
+                &STANDARD.decode(self.body.as_deref().context("missing approval profile")?)?,
+            )?
+            .requires_confirmation(),
+            Some("command") => matches!(
+                decode::<protocol::Command>(
+                    &STANDARD.decode(self.body.as_deref().context("missing command")?)?
+                )?,
+                protocol::Command::Decide { session, approve: true, .. } if !reviews.active(session)
+            ),
+            _ => false,
+        })
+    }
+
     fn request(self, user: &Login, origin: &str) -> Result<Request<Body>> {
         name(&self.segment)?;
         ensure!(self.path.len() < 4096, "long path");
@@ -277,6 +294,137 @@ impl Call {
 }
 
 type Frames = mpsc::Sender<Value>;
+
+// This marker is constructed only after validating a one-shot response on
+// the same relay stream. It never comes from JSON, HTTP headers or a profile.
+#[derive(Clone)]
+pub(super) struct Confirmed(());
+
+// Owned by one browser-to-agent TLS connection. No cookie, reconnect or
+// second tab inherits a review window. Only a successful positive decision
+// with a fresh proof can open one, and subsequent decisions never renew it.
+#[derive(Default, Clone)]
+pub(super) struct Reviews(Arc<std::sync::Mutex<HashMap<Uuid, tokio::time::Instant>>>);
+
+impl Reviews {
+    fn active(&self, chat: protocol::SessionId) -> bool {
+        !self.remaining(chat).is_zero()
+    }
+
+    pub(super) fn remaining(&self, chat: protocol::SessionId) -> Duration {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&Uuid::from(chat))
+            .map(|until| until.saturating_duration_since(tokio::time::Instant::now()))
+            .unwrap_or_default()
+    }
+
+    pub(super) fn approved(&self, chat: protocol::SessionId, _: Confirmed) {
+        let mut chats = self.0.lock().unwrap();
+        let now = tokio::time::Instant::now();
+        chats.retain(|_, until| *until > now);
+        chats
+            .entry(chat.into())
+            .or_insert(now + Duration::from_secs(15 * 60));
+    }
+}
+
+pub(super) struct ReviewAccess {
+    pub reviews: Reviews,
+    pub confirmed: Option<Confirmed>,
+}
+
+impl ReviewAccess {
+    pub(super) fn allows(&self, chat: protocol::SessionId) -> bool {
+        self.confirmed.is_some() || self.reviews.active(chat)
+    }
+}
+
+struct Pending {
+    cancel: tokio_util::sync::CancellationToken,
+    proof: Option<oneshot::Sender<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Confirmation {
+    confirm: u32,
+    proof: String,
+}
+
+struct Challenge {
+    nonce: String,
+    proof: oneshot::Receiver<String>,
+    key: Arc<hmac::Key>,
+}
+
+impl Challenge {
+    fn new(key: Arc<hmac::Key>) -> (Self, oneshot::Sender<String>) {
+        let (send, proof) = oneshot::channel();
+        (
+            Self {
+                nonce: state::token(),
+                proof,
+                key,
+            },
+            send,
+        )
+    }
+
+    async fn verify(self, id: u32, tx: &Frames) -> Result<Confirmed> {
+        tx.send(json!({"id":id,"status":428,"challenge":self.nonce}))
+            .await?;
+        let tag = timeout(Duration::from_secs(90), self.proof).await??;
+        ensure!(tag.len() == 44, "invalid confirmation");
+        hmac::verify(&self.key, self.nonce.as_bytes(), &STANDARD.decode(tag)?)
+            .map_err(|_| anyhow::anyhow!("invalid confirmation"))?;
+        Ok(Confirmed(()))
+    }
+}
+
+enum Operation {
+    Manage(management::Owner, management::Command),
+    Chat(Request<Body>),
+}
+
+impl Operation {
+    async fn run(
+        self,
+        app: Arc<api::App>,
+        router: Router,
+        id: u32,
+        tx: Frames,
+        challenge: Option<Challenge>,
+    ) -> Result<()> {
+        let confirmed = if let Some(challenge) = challenge {
+            let Ok(marker) = challenge.verify(id, &tx).await else {
+                tx.send(json!({"id":id,"status":403,"error":"Confirmation failed or expired","end":true})).await?;
+                return Ok(());
+            };
+            Some(marker)
+        } else {
+            None
+        };
+        match self {
+            Operation::Manage(owner, cmd) => {
+                let response = match management::execute(&app, &owner, cmd, confirmed).await {
+                    Ok(value) => json!({"id":id,"status":200,"result":value,"end":true}),
+                    Err(err) => json!({"id":id,"status":403,"error":err.to_string(),"end":true}),
+                };
+                tx.send(response).await?;
+                Ok::<_, anyhow::Error>(())
+            }
+            Operation::Chat(mut req) => {
+                if let Some(marker) = confirmed {
+                    req.extensions_mut().insert(marker);
+                }
+                respond(router, req, id, tx).await
+            }
+        }
+    }
+}
+
 async fn respond(router: Router, req: Request<Body>, id: u32, tx: Frames) -> Result<()> {
     let response = router.oneshot(req).await.unwrap();
     let mut headers = serde_json::Map::new();
@@ -284,6 +432,7 @@ async fn respond(router: Router, req: Request<Body>, id: u32, tx: Frames) -> Res
         "x-symbiote-target",
         "x-symbiote-history-only",
         "x-symbiote-provider-status",
+        "x-symbiote-review-seconds",
     ] {
         if let Some(v) = response.headers().get(key) {
             headers.insert(key.into(), json!(v.to_str()?));
@@ -308,7 +457,11 @@ pub(super) async fn serve(
     router: Router,
     principal: Option<String>,
     owner_until: Option<u64>,
+    confirm_key: Option<String>,
 ) -> Result<()> {
+    let owner_until = owner_until.filter(|until| *until > now());
+    let confirm_key =
+        confirm_key.map(|key| Arc::new(hmac::Key::new(hmac::HMAC_SHA256, key.as_bytes())));
     let link = app.dir.join("link");
     let mut cfg = ServerConfig::builder_with_provider(crypto())
         .with_protocol_versions(&[&TLS13])?
@@ -384,7 +537,8 @@ pub(super) async fn serve(
     let owner = parsed_principal
         .zip(owner_until)
         .filter(|_| user.account && app.manager.managed)
-        .map(|((scope, kind), _)| management::Owner {
+        .map(|((scope, kind), until)| management::Owner {
+            until,
             scope: scope.to_string(),
             verified: kind == "verified",
             client: user.id.clone(),
@@ -401,6 +555,7 @@ pub(super) async fn serve(
         "account": user.account,
         "updates_v1": true,
         "management_v1": owner.is_some(),
+        "confirm_actions": user.account,
         "desktop": app.manager.managed,
         "managed": app.manager.managed,
         "native_picker": app.manager.native_picker
@@ -417,7 +572,8 @@ pub(super) async fn serve(
     tokio::pin!(writer);
     let mut input = input.map_decoder(|_| LinesCodec::new_with_max_length(3 * 1024 * 1024));
     let mut tasks = JoinSet::new();
-    let mut pending = HashMap::new();
+    let mut pending = HashMap::<u32, Pending>::new();
+    let reviews = Reviews::default();
     let mut last = 0;
     let mut watch = tokio::time::interval(Duration::from_secs(2));
     loop {
@@ -459,7 +615,7 @@ pub(super) async fn serve(
                     continue;
                 }
                 if let Some(id)=msg.get("cancel").and_then(Value::as_u64) {
-                    if let Some(cancel)=pending.get(&u32::try_from(id)?) {tokio_util::sync::CancellationToken::cancel(cancel);}
+                    if let Some(p)=pending.get(&u32::try_from(id)?) {p.cancel.cancel();}
                     continue;
                 }
                 if msg.get("updates")==Some(&Value::Bool(true)){
@@ -469,6 +625,13 @@ pub(super) async fn serve(
                 if user.account && !session_verified && management::require_verified(&db)? {
                     return Ok(());
                 }
+                if msg.get("confirm").is_some() {
+                    let confirmation: Confirmation = serde_json::from_value(msg)?;
+                    if let Some(proof) = pending.get_mut(&confirmation.confirm).and_then(|p| p.proof.take()) {
+                        let _ = proof.send(confirmation.proof);
+                    }
+                    continue;
+                }
                 let id=u32::try_from(msg["id"].as_u64().context("missing id")?)?;
                 ensure!(id>last,"invalid order");
                 last=id;
@@ -477,7 +640,7 @@ pub(super) async fn serve(
                     tx.try_send(json!({"id":id,"status":429,"end":true}))?;
                     continue;
                 }
-                if let Some(data)=manage{
+                let (operation, sensitive) = if let Some(data)=manage{
                     let Some(owner)=owner.clone() else{
                         tx.try_send(json!({"id":id,"status":403,"end":true}))?;
                         continue;
@@ -486,38 +649,39 @@ pub(super) async fn serve(
                         tx.try_send(json!({"id":id,"status":400,"end":true}))?;
                         continue;
                     };
-                    let cancel=tokio_util::sync::CancellationToken::new();
-                    pending.insert(id,cancel.clone());
-                    let (tx,app)=(tx.clone(),app.clone());
-                    tasks.spawn(async move{
-                        tokio::select!{
-                            biased;
-                            _=cancel.cancelled()=>(),
-                            result=management::execute(&app,&owner,cmd)=>{
-                                let response=match result{
-                                    Ok(value)=>json!({"id":id,"status":200,"result":value,"end":true}),
-                                    Err(err)=>json!({"id":id,"status":403,"error":err.to_string(),"end":true})
-                                };
-                                tx.send(response).await?;
-                            }
-                        }
-                        Ok::<_,anyhow::Error>(id)
-                    });
-                    continue;
-                }
-                let call:Call=serde_json::from_value(msg)?;
-                debug_assert_eq!(id,call.id);
-                let mut req=call.request(&user,&app.cfg.origin)?;
-                if let Some(owner) = owner.clone() {
-                    req.extensions_mut().insert(owner);
-                }
+                    let sensitive = cmd.requires_confirmation();
+                    (Operation::Manage(owner, cmd), sensitive)
+                } else {
+                    let call:Call=serde_json::from_value(msg)?;
+                    debug_assert_eq!(id,call.id);
+                    let sensitive = user.account && call.requires_confirmation(&reviews)?;
+                    let mut req=call.request(&user,&app.cfg.origin)?;
+                    if user.account {
+                        req.extensions_mut().insert(reviews.clone());
+                    }
+                    if let Some(owner) = owner.clone() {
+                        req.extensions_mut().insert(owner);
+                    }
+                    (Operation::Chat(req), sensitive)
+                };
+                let (challenge,proof) = if sensitive {
+                    let Some(key)=confirm_key.clone() else {
+                        tx.try_send(json!({"id":id,"status":403,"error":"Update Nexus to confirm this action","end":true}))?;
+                        continue;
+                    };
+                    let (challenge,proof) = Challenge::new(key);
+                    (Some(challenge), Some(proof))
+                } else { (None,None) };
                 let cancel=tokio_util::sync::CancellationToken::new();
-                pending.insert(id,cancel.clone());
-                let (tx,router)=(tx.clone(),router.clone());
+                pending.insert(id,Pending {cancel:cancel.clone(),proof});
+                let (tx,app,router)=(tx.clone(),app.clone(),router.clone());
+                // Keep the parsed operation here. A confirmation cannot supply
+                // an alternative revision, command, worker or permission set.
                 tasks.spawn(async move {
                     tokio::select!{
+                        biased;
                         _=cancel.cancelled()=>(),
-                        result=respond(router,req,id,tx)=>result?,
+                        result=operation.run(app,router,id,tx,challenge)=>result?,
                     }
                     Ok::<_,anyhow::Error>(id)
                 });
@@ -610,6 +774,119 @@ mod tests {
             revision: None,
             destination: None,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn confirmations_expire_and_are_bound_to_one_request_on_one_channel() -> Result<()> {
+        let key = Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &[1; 32]));
+        let (tx, mut rx) = mpsc::channel(8);
+        let (first, send) = Challenge::new(key.clone());
+        let proof = STANDARD.encode(hmac::sign(&key, first.nonce.as_bytes()));
+        send.send(proof.clone()).unwrap();
+        first.verify(1, &tx).await?;
+        assert_eq!(rx.recv().await.unwrap()["status"], 428);
+
+        let (second, send) = Challenge::new(key.clone());
+        send.send(proof).unwrap();
+        assert!(second.verify(2, &tx).await.is_err());
+        let (third, send) = Challenge::new(key.clone());
+        let other = hmac::Key::new(hmac::HMAC_SHA256, &[2; 32]);
+        send.send(STANDARD.encode(hmac::sign(&other, third.nonce.as_bytes())))
+            .unwrap();
+        assert!(third.verify(3, &tx).await.is_err());
+        let (expired, send) = Challenge::new(key);
+        assert!(expired.verify(4, &tx).await.is_err());
+        assert!(send.send(String::new()).is_err());
+        assert!(
+            serde_json::from_value::<Confirmation>(
+                json!({"confirm":1,"proof":"ignored","manage":{}})
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn review_windows_are_fixed_and_scoped_to_the_chat_and_stream() -> Result<()> {
+        let chat = protocol::SessionId::random();
+        let other = protocol::SessionId::random();
+        let reviews = Reviews::default();
+        let access = ReviewAccess {
+            reviews: reviews.clone(),
+            confirmed: None,
+        };
+        assert!(!access.allows(chat));
+        let mut bytes = Vec::new();
+        protocol::send(
+            &mut bytes,
+            &protocol::Command::Decide {
+                session: chat,
+                run: protocol::RunId::random(),
+                call: protocol::CallId::random(),
+                approve: true,
+            },
+        )?;
+        let approval = call("command", Some(std::str::from_utf8(&bytes)?));
+        assert!(approval.requires_confirmation(&reviews)?);
+        reviews.approved(chat, Confirmed(()));
+        assert!(!approval.requires_confirmation(&reviews)?);
+        assert!(approval.requires_confirmation(&Reviews::default())?);
+        assert!(!access.allows(other));
+        assert!(call("providers", Some("{}")).requires_confirmation(&reviews)?);
+        assert!(call("share", Some("{}")).requires_confirmation(&reviews)?);
+        tokio::time::advance(Duration::from_secs(899)).await;
+        assert!(access.allows(chat));
+        // Even concurrent successful fresh requests cannot extend the first window.
+        reviews.approved(chat, Confirmed(()));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!access.allows(chat));
+        assert!(approval.requires_confirmation(&reviews)?);
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_positive_command_decision_requires_confirmation() -> Result<()> {
+        let reviews = Reviews::default();
+        for approve in [true, false] {
+            let mut bytes = Vec::new();
+            protocol::send(
+                &mut bytes,
+                &protocol::Command::Decide {
+                    session: protocol::SessionId::random(),
+                    run: protocol::RunId::random(),
+                    call: protocol::CallId::random(),
+                    approve,
+                },
+            )?;
+            let line = std::str::from_utf8(&bytes)?;
+            assert_eq!(
+                call("command?x=1", Some(line)).requires_confirmation(&reviews)?,
+                approve
+            );
+            assert!(
+                call("command", Some(&line.repeat(2)))
+                    .requires_confirmation(&reviews)
+                    .is_err()
+            );
+        }
+        assert!(call("providers", Some("{}")).requires_confirmation(&reviews)?);
+        assert!(call("share", Some("{}")).requires_confirmation(&reviews)?);
+        for (profile, required) in [
+            ("read_only", false),
+            ("restricted", false),
+            ("turbo", true),
+            ("unrestricted", true),
+        ] {
+            let data =
+                json!({"session":protocol::SessionId::random(),"expected":0,"profile":profile});
+            assert_eq!(
+                call("approval-profile", Some(&data.to_string()))
+                    .requires_confirmation(&reviews)?,
+                required
+            );
+        }
+        assert!(!call("discover", None).requires_confirmation(&reviews)?);
+        Ok(())
     }
 
     #[test]

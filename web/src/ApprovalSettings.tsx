@@ -80,7 +80,7 @@ function ToolLimit(props: { value: number; save: (limit: number) => void }) {
   )
 }
 
-export function ApprovalEditor(props: { settings: ApprovalSettings; save: SaveSettings }) {
+export function ApprovalEditor(props: { nexus?: boolean; settings: ApprovalSettings; save: SaveSettings }) {
   const [draft, setDraft] = createSignal<Custom>()
   const [busy, setBusy] = createSignal(false)
   const [error, setError] = createSignal("")
@@ -179,7 +179,9 @@ export function ApprovalEditor(props: { settings: ApprovalSettings; save: SaveSe
                   Enable Turbo by default?
                 </strong>
                 <p>
-                  New chats can change files, run commands and send data to external services without asking.
+                  {props.nexus
+                    ? "Paired clients can run actions automatically. Nexus account sessions still require confirmation. "
+                    : "New chats can change files, run commands and send data to external services without asking. "}
                   Host commands can reach files and credentials outside your workspace. Unintended changes,
                   data loss or disclosure are possible.
                 </p>
@@ -199,8 +201,10 @@ export function ApprovalEditor(props: { settings: ApprovalSettings; save: SaveSe
               </div>
             </Show>
             <p class="text-xs leading-5 text-muted">
-              Existing chats keep their selection and revision. Turbo skips approval prompts. If a worker
-              requires independent consent, Turbo cannot run that action.
+              Existing chats keep their selection and revision.{" "}
+              {props.nexus
+                ? "Each edit, command, test and web request needs your approval, even with Turbo. Verify once per chat for 15 minutes of one-click approvals."
+                : "Turbo skips approval prompts. If a worker requires independent consent, Turbo cannot run that action."}
             </p>
             <Show when={props.settings.approval_timeout_seconds !== undefined}>
               <label class="block text-[13px] font-medium text-soft">
@@ -249,7 +253,9 @@ export function ApprovalEditor(props: { settings: ApprovalSettings; save: SaveSe
                         </Show>
                       </strong>
                       <div class="mt-1 text-xs leading-5 text-muted">
-                        {typeof p === "string" ? descriptions[p] : "Custom · v" + p.revision}
+                        {props.nexus && (p === "turbo" || p === "unrestricted")
+                          ? "Automatic approvals only apply to independently paired clients."
+                          : typeof p === "string" ? descriptions[p] : "Custom · v" + p.revision}
                       </div>
                     </div>
                     <button
@@ -339,7 +345,8 @@ export function ApprovalEditor(props: { settings: ApprovalSettings; save: SaveSe
               )}
             </For>
             <p class="text-xs leading-5 text-muted">
-              Auto-approved actions run without asking. Host commands can access files, the network and
+              {props.nexus ? "Nexus account sessions still require confirmation. " : "Auto-approved actions run without asking. "}
+              Host commands can access files, the network and
               credentials even when other tools are blocked. Saved changes apply when you next select this
               profile.
             </p>

@@ -91,6 +91,31 @@ pub(super) struct Select {
     profile: Profile,
 }
 
+impl Select {
+    // A session's selection follows its actor to other clients, including
+    // independently paired ones that can honor automatic approvals.
+    pub(super) fn requires_confirmation(&self) -> bool {
+        match &self.profile {
+            Profile::Preset(Preset::ReadOnly | Preset::Restricted) => false,
+            Profile::Preset(_) => true,
+            Profile::Custom(custom) => {
+                let r = &custom.rules;
+                [
+                    r.files,
+                    r.tests,
+                    r.sandbox,
+                    r.host,
+                    r.search,
+                    r.web,
+                    r.preferences,
+                ]
+                .iter()
+                .any(|rule| !matches!(rule, Rule::Block | Rule::Ask))
+            }
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub(super) struct Selection {
     version: i64,
@@ -184,10 +209,19 @@ fn update<T>(
 
 pub(super) async fn choose(
     State(app): State<Arc<App>>,
+    confirmed: Option<axum::Extension<hosted::Confirmed>>,
     headers: HeaderMap,
     Json(data): Json<Select>,
 ) -> Result<Json<Selection>, StatusCode> {
-    update(&app, &headers, |db, c| select(db, c, data))
+    update(&app, &headers, |db, c| {
+        if data.requires_confirmation() && c.nexus_account(db)? {
+            ensure!(
+                confirmed.is_some(),
+                "Confirm this approval profile with Nexus"
+            );
+        }
+        select(db, c, data)
+    })
 }
 
 pub(super) async fn save(

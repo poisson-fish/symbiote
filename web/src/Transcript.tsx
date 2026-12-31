@@ -88,9 +88,12 @@ function Approval(props: { chat: Chat; review: Review; entry?: ApprovalRecord })
     r = props.review
   const unlimited = r.expires === Number.MAX_SAFE_INTEGER
   const [left, setLeft] = createSignal(0)
+  const [verified, setVerified] = createSignal(0)
   onMount(() => {
-    if (unlimited) return
+    if (unlimited && !r.verifiedUntil) return
     function tick() {
+      if (r.verifiedUntil) setVerified(Math.ceil((r.verifiedUntil - performance.now()) / 1000))
+      if (unlimited) return
       setLeft(Math.ceil((r.expires - Date.now()) / 1000))
       if (left() <= 0) c.clearReview()
     }
@@ -129,6 +132,13 @@ function Approval(props: { chat: Chat; review: Review; entry?: ApprovalRecord })
           {r.arguments + "\n\nRevision  " + r.revision + "\nPolicy  " + r.policy + "\nCall  " + r.call}
         </pre>
       </details>
+      <Show when={c.account.confirmActions}>
+        <p class="my-2 text-xs text-soft">
+          {verified() > 0
+            ? `One-click approvals in this chat · ${timeLeft(verified())}. Reload to lock.`
+            : "Verify with a passkey or password to unlock one-click approvals in this chat for 15 minutes."}
+        </p>
+      </Show>
       <div class="sticky -bottom-4 -mx-4 -mb-4 flex justify-end gap-2 border-t border-amber-300/10 bg-[#221e1a] px-4 py-3">
         <button class="btn" id="deny" onClick={() => c.action(false)}>
           Deny

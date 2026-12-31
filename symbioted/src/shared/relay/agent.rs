@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use tokio::{io::DuplexStream, sync::mpsc, task::JoinSet, time::sleep};
 
 pub(crate) enum Incoming {
-    Browser(DuplexStream, Option<String>, Option<u64>),
+    Browser(DuplexStream, Option<String>, Option<u64>, Option<String>),
     Fleet(DuplexStream, String),
     Client(DuplexStream),
     Peer(DuplexStream),
@@ -95,8 +95,12 @@ async fn host(
                 // an identity supplied inside the client's byte stream.
                 let owner = request.headers().get("symbiote-owner-until")
                     .and_then(|h|h.to_str().ok()).and_then(|s|s.parse().ok());
-                let principal = request.headers().get("symbiote-account")
+                let principal = request.headers().get("symbiote-account-v2")
                     .and_then(|h|h.to_str().ok()).map(str::to_owned);
+                let confirm_key = request.headers().get("symbiote-confirm-key")
+                    .and_then(|h| h.to_str().ok())
+                    .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .map(str::to_owned);
                 let is_fleet = request.headers().get("symbiote-fleet")
                     .and_then(|h|h.to_str().ok()).is_some_and(|v| v == "1");
                 if let Ok((stream, pin)) = mux::Stream::accept(request, reply) {
@@ -106,7 +110,7 @@ async fn host(
                     streams.spawn(async move {
                         if browser {
                             let (mut pipe, socket) = tokio::io::duplex(MAX_FRAME);
-                            if tx.try_send(Incoming::Browser(socket,principal,owner)).is_ok() {
+                            if tx.try_send(Incoming::Browser(socket,principal,owner,confirm_key)).is_ok() {
                                 let mut stream = stream;
                                 let _ = tokio::io::copy_bidirectional(&mut stream, &mut pipe).await;
                             }

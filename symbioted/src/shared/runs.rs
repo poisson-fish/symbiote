@@ -121,6 +121,7 @@ pub(super) struct Live {
     peer: Option<Peer>,
     remote: Option<Arc<super::provider::Remote>>,
     automatic_tools: bool,
+    nexus_account: bool,
     approval_profile: ApprovalProfile,
     profiled: bool,
     provider_approval: ApprovalMode,
@@ -219,6 +220,7 @@ pub(super) fn submit(
 ) -> Result<Reply> {
     let db = open(&app.dir)?;
     let scope = Scope::load(&db, &client, id, true)?;
+    let nexus_account = client.nexus_account(&db)?;
     let rights = client.rights(&db, &scope.worker)?;
     let is_fleet = scope.profile.starts_with("fleet-")
         && scope
@@ -364,6 +366,7 @@ pub(super) fn submit(
         peer,
         remote,
         automatic_tools,
+        nexus_account,
         profiled: approval_profile.is_some(),
         approval_profile: approval_profile.unwrap_or(ApprovalProfile::Preset(Preset::Unrestricted)),
         provider_approval,
@@ -750,7 +753,14 @@ impl Live {
         );
         Ok(reply)
     }
-    pub fn decide(&self, db: Connection, c: &Client, call: CallId, approve: bool) -> Result<()> {
+    pub fn decide(
+        &self,
+        db: Connection,
+        c: &Client,
+        call: CallId,
+        approve: bool,
+        access: Option<hosted::ReviewAccess>,
+    ) -> Result<()> {
         let mut guard = self.pending.lock().unwrap();
         let p = guard.as_ref().context("not pending")?;
         ensure!(
@@ -761,11 +771,26 @@ impl Live {
             "approval denied"
         );
         self.check(Some(&p.action.tool))?;
+        if approve && c.nexus_account(&db)? {
+            ensure!(
+                access.as_ref().is_some_and(|a| a.allows(self.scope.id)),
+                "Review verification expired"
+            );
+        }
         let granted = Store::shared(db, self.scope.id).decide(
             self.run,
             call,
             if approve { "approved" } else { "denied" },
         )?;
+        if granted
+            && approve
+            && let Some(hosted::ReviewAccess {
+                reviews,
+                confirmed: Some(proof),
+            }) = access
+        {
+            reviews.approved(self.scope.id, proof);
+        }
         if granted && p.action.approval == ApprovalMode::Task {
             self.task_approved.store(true, Ordering::Release);
         }
@@ -787,12 +812,17 @@ impl Live {
             self.can_review(&self.check(Some(&a.tool))?, &a.tool),
             "no approval grant"
         );
-        let automatic = self.approval_profile.rule(a.tool.name()) == Rule::Auto
-            || (matches!(a.tool, Tool::EditPrompt { .. })
-                && self.prompt.automatic()
-                && self.approval_profile.rule("edit_prompt") == Rule::Configured)
-            || a.approval == ApprovalMode::Unattended
-            || (a.approval == ApprovalMode::Task && self.task_approved.load(Ordering::Acquire));
+        // A session preference, even Turbo, cannot authorize side effects
+        // for a Nexus account. This also covers image submissions and edits
+        // of earlier turns, regardless of the provider or worker selected.
+        let automatic = !self.nexus_account
+            && (self.approval_profile.rule(a.tool.name()) == Rule::Auto
+                || (matches!(a.tool, Tool::EditPrompt { .. })
+                    && self.prompt.automatic()
+                    && self.approval_profile.rule("edit_prompt") == Rule::Configured)
+                || a.approval == ApprovalMode::Unattended
+                || (a.approval == ApprovalMode::Task
+                    && self.task_approved.load(Ordering::Acquire)));
         let source = if automatic { "-automatic" } else { "" };
         // Publish an automatic decision atomically. A browser must never
         // see a reviewable pending proposal for an unattended action.
@@ -874,10 +904,11 @@ impl Live {
         let mut deadline = (*run_deadline).min(Instant::now() + Duration::from_secs(60));
         let rule = self.approval_profile.rule(tool.name());
         let mut action = Action {
-            no_prompt: matches!(
-                self.approval_profile,
-                ApprovalProfile::Preset(Preset::Turbo)
-            ) || (rule == Rule::Auto && tool.effect() != Effect::Read),
+            no_prompt: !self.nexus_account
+                && (matches!(
+                    self.approval_profile,
+                    ApprovalProfile::Preset(Preset::Turbo)
+                ) || (rule == Rule::Auto && tool.effect() != Effect::Read)),
             actor: self.client.actor.clone(),
             client: self.client.id.clone(),
             segment: self.client.segment.clone(),
@@ -894,6 +925,7 @@ impl Live {
                 self.automatic_tools,
             )
             .min(match rule {
+                _ if self.nexus_account => ApprovalMode::Ask,
                 Rule::Ask => ApprovalMode::Ask,
                 Rule::Task => ApprovalMode::Task,
                 _ => ApprovalMode::Unattended,
@@ -906,7 +938,7 @@ impl Live {
         };
         if matches!(tool, Tool::EditPrompt { .. }) {
             let mut db = open(&self.dir)?;
-            if self.profiled {
+            if self.profiled || self.nexus_account {
                 let review = self.prompt.review(&db, &tool)?;
                 if !self.wait(&mut action, call, &review, run_deadline, &mut deadline)? {
                     return Ok(ToolResult::Denied);
@@ -920,7 +952,7 @@ impl Live {
                     &self.client,
                     self.scope.id,
                     &tool,
-                    self.profiled,
+                    self.profiled || self.nexus_account,
                     || !self.cancel.load(Ordering::Acquire) && Instant::now() < deadline,
                 )
                 .unwrap_or(ToolResult::Denied));

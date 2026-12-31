@@ -11,6 +11,7 @@ export interface Account {
   actor: string
   segments: string[]
   csrf: string
+  confirmActions?: boolean
 }
 export interface Model {
   subscription?: string
@@ -184,6 +185,7 @@ export function revisionTargets(lines: Line[], actor: string) {
   return targets
 }
 export type Review = {
+  verifiedUntil?: number
   tool: string
   call: string
   expires: number

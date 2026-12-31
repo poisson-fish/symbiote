@@ -307,6 +307,7 @@ pub(super) fn activate(app: &api::App, scope: &str, claim_secret: &str) -> Resul
 
 #[derive(Clone)]
 pub(super) struct Owner {
+    pub until: u64,
     pub client: String,
     pub scope: String,
     pub actor: String,
@@ -316,7 +317,7 @@ pub(super) struct Owner {
 impl Owner {
     pub(super) fn check(&self, db: &Connection) -> Result<()> {
         ensure!(
-            enabled(db)?
+            self.until > now() && enabled(db)?
                 && (!require_verified(db)? || self.verified)
                 && db.query_row(
                     "SELECT EXISTS(SELECT 1 FROM nexus_access n JOIN clients c ON n.client=c.id JOIN accounts a ON n.uid=a.uid
@@ -413,6 +414,15 @@ enum Action {
 pub(super) struct Command {
     operation: Action,
     revision: Option<u64>,
+}
+
+impl Command {
+    pub fn requires_confirmation(&self) -> bool {
+        !matches!(
+            self.operation,
+            Action::Describe {} | Action::ListDirectories { .. }
+        )
+    }
 }
 
 fn resolve(db: &Connection, id: &str) -> Result<String> {
@@ -781,7 +791,12 @@ fn member(
     Ok(())
 }
 
-pub(super) async fn execute(app: &api::App, owner: &Owner, cmd: Command) -> Result<Value> {
+pub(super) async fn execute(
+    app: &api::App,
+    owner: &Owner,
+    cmd: Command,
+    confirmed: Option<hosted::Confirmed>,
+) -> Result<Value> {
     let manager = &app.manager;
     let db = state::open(&app.dir)?;
     owner.check(&db)?;
@@ -793,6 +808,7 @@ pub(super) async fn execute(app: &api::App, owner: &Owner, cmd: Command) -> Resu
         _ => (),
     }
     drop(db);
+    ensure!(confirmed.is_some(), "Confirm this change with Nexus");
     let _guard = manager.writer.try_lock().context("Settings busy")?;
     ensure!(
         cmd.revision == Some(*manager.changes.borrow()),
@@ -946,6 +962,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn management_only_exempts_read_operations() -> Result<()> {
+        let needs_proof = |operation| -> Result<bool> {
+            Ok(
+                serde_json::from_value::<Command>(json!({"operation": operation,"revision":0}))?
+                    .requires_confirmation(),
+            )
+        };
+        assert!(!needs_proof(json!({"action":"describe"}))?);
+        assert!(!needs_proof(json!({"action":"list_directories"}))?);
+        assert!(needs_proof(
+            json!({"action":"security","require_verified":false})
+        )?);
+        assert!(needs_proof(
+            json!({"action":"workspace","id":"ws","enabled":true})
+        )?);
+        assert!(needs_proof(json!({"action":"workspace_tools","id":"ws",
+            "tools":{"enabled":true,"disabled":[],"web":[]}}))?);
+        assert!(needs_proof(
+            json!({"action":"member","id":"ws","account":Uuid::new_v4(),
+            "enabled":true,"execution":"host","approval":"unattended"})
+        )?);
+        #[cfg(feature = "remote-worker")]
+        assert!(needs_proof(
+            json!({"action":"workspace_policy","id":"ws","patch":true,
+            "test":false,"execution":"host","approval":"unattended","sections":[]})
+        )?);
+        assert!(needs_proof(json!({"action":"describe","execution":"host"})).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn managed_owner_controls_members_and_respects_verification_override() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let dir = temp.path().canonicalize()?;
@@ -962,12 +1009,20 @@ mod tests {
         hosted::set_access(&db, &relay::nexus_origin()?, "alex", &scope)?;
         let client: String = db.query_row("SELECT client FROM nexus_access", [], |r| r.get(0))?;
         let owner = Owner {
+            until: now() + 60_000,
             actor: "alex".into(),
             verified: false,
             scope: scope.clone(),
             client: client.clone(),
         };
         assert!(owner.allowed(&db));
+        assert!(
+            !Owner {
+                until: now(),
+                ..owner.clone()
+            }
+            .allowed(&db)
+        );
         db.execute(
             "INSERT OR REPLACE INTO settings VALUES('require-verified','on')",
             [],
