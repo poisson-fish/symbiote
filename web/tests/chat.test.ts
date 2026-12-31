@@ -297,6 +297,7 @@ test("duplicating a preset preserves the intended policy for every category", ()
 
 test("review timeout defaults to five minutes and formats the time remaining", () => {
   assert.equal(defaults().approval_timeout_seconds, 300)
+  assert.equal(defaults().tool_call_limit, 32)
   assert.equal(timeLeft(300), "5m 00s left")
   assert.equal(timeLeft(61), "1m 01s left")
   assert.equal(timeLeft(30), "30s left")

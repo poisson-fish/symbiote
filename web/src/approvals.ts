@@ -22,6 +22,7 @@ export type ApprovalSettings = {
   version: number
   custom: Custom[]
   approval_timeout_seconds?: number
+  tool_call_limit?: number
 }
 export const approvalWindows: [number, string][] = [
   [30, "30 seconds"],
@@ -50,6 +51,7 @@ export const defaults = (): ApprovalSettings => ({
   version: 0,
   custom: [],
   approval_timeout_seconds: 300,
+  tool_call_limit: 32,
 })
 const names = {
   read_only: "Read Only",

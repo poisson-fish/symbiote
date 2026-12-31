@@ -86,6 +86,7 @@ enum Message {
 
 struct Turn {
     approval_timeout_seconds: u32,
+    tool_call_limit: u32,
     run: RunId,
     cancel: Arc<AtomicBool>,
     provider: Arc<dyn Provider>,
@@ -132,6 +133,7 @@ impl Turn {
             let start = Instant::now();
             let mut usage = Usage::default();
             let mut agent = agent::Run {
+                tool_call_limit: self.tool_call_limit,
                 provider: self.provider.as_ref(),
                 worker: self.tools.endpoint.as_ref(),
                 cancel: &self.cancel,
@@ -380,6 +382,7 @@ pub fn serve(
             Message::Command(Command::Submit {
                 approval_version: None,
                 approval_timeout_seconds,
+                tool_call_limit,
                 session,
                 request,
                 text,
@@ -399,6 +402,9 @@ pub fn serve(
                         let cancel = Arc::new(AtomicBool::new(false));
                         active = Some((event.run, cancel.clone()));
                         Turn {
+                            tool_call_limit: tool_call_limit.unwrap_or_else(
+                                crate::shared::approval_profiles::default_tool_call_limit,
+                            ),
                             approval_timeout_seconds: approval_timeout_seconds.unwrap_or_else(
                                 crate::shared::approval_profiles::default_approval_seconds,
                             ),

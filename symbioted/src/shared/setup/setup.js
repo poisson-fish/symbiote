@@ -449,7 +449,8 @@ on("profile",async data => {
   if (data.usage) features.push("usage")
   const run_tokens = Number(data.run_tokens) || Math.max(16384,profile.context_tokens)
   if (run_tokens <= Number(data.reply_tokens)) throw Error("Run tokens must be greater than reply tokens.")
-  profile.limits = {reply_tokens:Number(data.reply_tokens),run_tokens,steps:Number(data.steps)}
+  profile.limits = {reply_tokens:Number(data.reply_tokens),run_tokens}
+  if (data.steps) profile.limits.steps = Number(data.steps)
   if (data.ca_file) profile.ca_file = data.ca_file
   if (data.secret_file) profile.secret_file = data.secret_file
   if (data.destination === "tailnet") profile.tailnet_ip = data.tailnet_ip

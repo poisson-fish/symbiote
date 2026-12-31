@@ -499,6 +499,60 @@ class TestProvider(Fixture):
         for part in ["#1", "SQLite", "review schema", "Never edit config", "most recent"]:
             self.assertIn(part, history)
 
+    def test_tool_count_and_terminal_answer_are_separate(self):
+        # Deliberately allow enough cumulative context for all replayed results.
+        self.profile.update(context_tokens=32768, limits=dict(run_tokens=300000),
+                            features=["read", "replay"])
+        self.open()
+        for i in range(40):
+            (self.work / f"dir{i}").mkdir()
+        for cap, calls in [(None, 32), (1, 1), (35, 35), (0, 40)]:
+            start = len(self.server.requests)
+            if cap == 1:
+                # A validation correction is a model call but never a worker call.
+                self.server.replies.put(tool("read", '{"path":"x","start":0,"count":33}'))
+            for i in range(calls):
+                self.server.replies.put(tool("list", json.dumps(dict(path=f"dir{i}")))
+                                        .replace('"id1"', f'"actual_{i}"'))
+            self.server.replies.put(text("Done."))
+            self.submit(**({} if cap is None else {"tool_call_limit": cap}))
+            events = self.finish()
+            requests = [json.loads(raw) for raw, _ in self.server.requests[start:]]
+            self.assertEqual(len(requests), calls + 1 + (cap == 1))
+            self.assertTrue(all(r.get("tools") for r in requests[:-1]))
+            self.assertEqual(bool(requests[-1].get("tools")), cap == 0)
+            if cap != 0:
+                self.assertIn("No more tools.", requests[-1]["messages"][0]["content"])
+            self.assertEqual(sum(e["type"] == "tool_finished" for e in events), calls)
+            self.assertEqual(sum(m["role"] == "tool" for m in requests[-1]["messages"]), calls)
+            self.assertEqual(events[-1]["usage"]["model_calls"], len(requests))
+
+    def test_leaked_tool_text_never_dispatches_or_completes(self):
+        self.profile.update(context_tokens=16384, features=["read", "replay"])
+        self.open()
+        leaked = ('<atem:function_calls> <atem:invoke name="list">'
+                  '<atem:parameter name="path">src/physics</atem:parameter>'
+                  '</atem:invoke> </atem:function_calls>')
+        listing = tool("list", '{"path":"."}')
+        for terminal, extra in [(True, ""), (False, ""), (False, listing)]:
+            if terminal:
+                self.server.replies.put(listing)
+            data = event({"content": "Mapping now." + leaked[:6]})
+            data += event({"content": leaked[6:]}) + (extra or (event({}, "stop") + DONE))
+            self.server.replies.put(data)
+            self.submit(tool_call_limit=1 if terminal else 0)
+            events = self.finish("paused")
+            self.assertEqual(sum(e["type"] == "tool_started" for e in events), int(terminal))
+            self.assertEqual("".join(e["text"] for e in events if e["type"] == "delta"), "Mapping now.")
+            self.assertTrue(any("did not run" in e.get("message", "") for e in events))
+            self.assertNotIn("atem:", json.dumps(events))
+            self.assertNotIn("src/physics", json.dumps(events))
+        self.server.replies.put(text(f"Example: `{leaked}`"))
+        self.submit()
+        examples = self.finish()
+        self.assertNotIn("src/physics", self.server.requests[-1][0].decode())
+        self.assertIn(leaked, "".join(e["text"] for e in examples if e["type"] == "delta"))
+
     def test_seven_read_windows_leave_room_for_answer(self):
         lines = [f"let value_{i:03} = inputs[{i:03}];" for i in range(224)]
         (self.work / "fixture.rs").write_text("\n".join(lines))
@@ -508,7 +562,7 @@ class TestProvider(Fixture):
                                     .replace('"id1"', f'"read_{start}"'))
         self.server.replies.put(text("Finished."))
         self.open()
-        self.submit("Read the file in seven consecutive windows.")
+        self.submit("Read the file in seven consecutive windows.", tool_call_limit=0)
         events = self.finish()
         self.assertEqual(events[-1]["usage"]["model_calls"], 8)
         self.assertLess(events[-1]["usage"]["estimated_input_tokens"], 16384)

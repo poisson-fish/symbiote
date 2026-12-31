@@ -8,6 +8,7 @@ const keyWarning = "The machine can’t read the saved API key. Edit this provid
 export function ProviderEditor(p: { chat: Chat }) {
   const c = p.chat
   const settings = () => c.data()?.provider_settings
+  const accountLimit = () => settings()?.account_tool_limit === true
   const machineWide = () => settings()?.machine_wide === true
   const fleet = () => c.fleetStatus?.()
   const labels = createMemo(
@@ -185,6 +186,10 @@ export function ProviderEditor(p: { chat: Chat }) {
         {(item) => {
           const current = item === "new" ? undefined : item
           const spec = current?.spec
+          const previous = spec?.run_limits
+          const modelCap = accountLimit()
+            ? previous?.model_calls ?? (previous?.steps === 8 ? "" : previous?.steps ?? "")
+            : previous?.steps ?? 8
           const presets = settings()?.presets
           // A visibility refresh may replace the selected worker object
           // while the user is copying a key. Seed these checkboxes once.
@@ -253,7 +258,14 @@ export function ProviderEditor(p: { chat: Chat }) {
                     destination,
                     daily_runs: Number(data.get("daily_runs")),
                     ...(data.has("steps")
-                      ? { run_limits: { tokens: runTokens || null, steps: Number(data.get("steps")) } }
+                      ? {
+                          run_limits: {
+                            tokens: runTokens || null,
+                            ...(accountLimit()
+                              ? { model_calls: Number(data.get("steps")) || undefined }
+                              : { steps: Number(data.get("steps")) }),
+                          },
+                        }
                       : {}),
                     context_tokens: Number(data.get("context_tokens")),
                     reply_tokens: Number(data.get("reply_tokens")),
@@ -441,15 +453,16 @@ export function ProviderEditor(p: { chat: Chat }) {
                       />
                     </label>
                     <label>
-                      Calls per run
+                      Model calls per run
                       <input
                         class={input}
                         type="number"
                         name="steps"
                         min="1"
-                        max="32"
-                        required
-                        value={spec?.run_limits?.steps ?? 8}
+                        max={accountLimit() ? "4294967295" : "32"}
+                        required={!accountLimit()}
+                        placeholder="No provider cap"
+                        value={modelCap}
                       />
                     </label>
                   </Show>
@@ -469,7 +482,11 @@ export function ProviderEditor(p: { chat: Chat }) {
                 <Show when={settings()?.run_limits}>
                   <p class="text-xs leading-5 text-muted">
                     Context limits one call. Run tokens cover input and output across all calls,
-                    including the final answer. Leave blank to match context.
+                    including the final answer. Leave run tokens blank to match context.
+                    <Show when={accountLimit()}>
+                      {" "}An optional model call cap includes the final answer and can stop a turn before
+                      the tool limit in your account settings.
+                    </Show>
                   </p>
                 </Show>
                 <Show when={shareFleetOn()}>

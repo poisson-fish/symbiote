@@ -79,6 +79,7 @@ impl Client {
             self.socket.get_ref(),
             &Command::Submit {
                 approval_version: None,
+                tool_call_limit: None,
                 approval_timeout_seconds: None,
                 session: self.id,
                 request,

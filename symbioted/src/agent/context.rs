@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::{net::IpAddr, time::Instant};
 
 pub(super) fn task_guidance(instruction: &mut String, tools: &[&str]) {
-    instruction.push_str(" Use one offered tool at a time when needed. Act on the task, check each result and adapt until done or blocked. Verify the outcome when possible and state what remains unverified. Only the owner can approve actions. Never repeat an action with an unknown outcome.");
+    instruction.push_str(" Use only currently offered tools, one at a time, through structured calls. Never write tool calls as text. Check each result and answer as soon as you have enough evidence. State what remains unverified. Only the owner can approve actions. Never repeat an action with an unknown outcome.");
     if tools
         .iter()
         .any(|t| matches!(*t, "patch" | "create" | "shell" | "powershell"))
@@ -57,7 +57,7 @@ pub(super) fn attach(
     let fits =
         budget::input(provider, request, limits.available_tokens(0))?.is_some_and(|tokens| {
             request.tools.is_empty()
-                || limits.steps == 1
+                || limits.steps.is_some_and(|cap| cap.get() == 1)
                 || 2 * (tokens + limits.reply_tokens) <= limits.run_tokens
         });
     if !fits {

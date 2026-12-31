@@ -1,5 +1,5 @@
 import { createSignal, For, Show } from "solid-js"
-import { Copy, Pencil, Plus, ShieldCheck, Trash2, Zap } from "lucide-solid"
+import { Copy, Gauge, Pencil, Plus, ShieldCheck, Trash2, Zap } from "lucide-solid"
 import {
   approvalWindows,
   byId,
@@ -26,6 +26,60 @@ const options: Record<Rule, string> = {
   configured: "Follow configured policy",
   auto: "Auto-approve",
 }
+function ToolLimit(props: { value: number; save: (limit: number) => void }) {
+  const [count, setCount] = createSignal(String(props.value || 32))
+  const [unlimited, setUnlimited] = createSignal(props.value === 0)
+  const limit = () => (unlimited() ? 0 : Number(count()))
+  return (
+    <form
+      class="space-y-3 border-b border-edge pb-4"
+      onSubmit={(event) => {
+        event.preventDefault()
+        if (limit() !== props.value) props.save(limit())
+      }}
+    >
+      <div class="flex items-center gap-2">
+        <Gauge size={18} class="text-lilac" />
+        <h2>Agent limits</h2>
+      </div>
+      <div class="flex flex-wrap items-end gap-3">
+        <label class="min-w-0 flex-1 text-[13px] font-medium text-soft">
+          Tool calls per turn
+          <input
+            class={field + " disabled:opacity-50"}
+            aria-label="Tool calls per turn"
+            type="number"
+            min="1"
+            max="4294967295"
+            step="1"
+            required
+            disabled={unlimited()}
+            value={unlimited() ? "" : count()}
+            placeholder={unlimited() ? "Unlimited" : "32"}
+            onInput={(e) => setCount(e.currentTarget.value)}
+          />
+        </label>
+        <label class="flex h-10 items-center gap-2 whitespace-nowrap">
+          <input
+            type="checkbox"
+            class="!m-0 !size-4"
+            checked={unlimited()}
+            onChange={(e) => setUnlimited(e.currentTarget.checked)}
+          />
+          No limit
+        </label>
+        <button type="submit" class="btn" disabled={limit() === props.value}>
+          Save limit
+        </button>
+      </div>
+      <p class="text-xs leading-5 text-muted">
+        Applies to each message you send on updated agents. The final answer is separate.
+        Token, time and provider limits still apply. More calls may increase costs.
+      </p>
+    </form>
+  )
+}
+
 export function ApprovalEditor(props: { settings: ApprovalSettings; save: SaveSettings }) {
   const [draft, setDraft] = createSignal<Custom>()
   const [busy, setBusy] = createSignal(false)
@@ -77,6 +131,14 @@ export function ApprovalEditor(props: { settings: ApprovalSettings; save: SaveSe
   const selected = () => byId(props.settings)
   return (
     <fieldset disabled={busy()} class="min-w-0 space-y-4 text-sm">
+      <Show keyed when={props.settings.tool_call_limit !== undefined && String(props.settings.tool_call_limit)}>
+        {(value) => (
+          <ToolLimit
+            value={Number(value)}
+            save={(limit) => void save({ ...props.settings, tool_call_limit: limit })}
+          />
+        )}
+      </Show>
       <div class="flex items-center gap-2">
         <ShieldCheck size={18} class="text-lilac" />
         <h2>Approval profiles</h2>

@@ -418,6 +418,10 @@ export function createChat(
       desired && library().approval_settings?.approval_timeout_seconds !== undefined
         ? preferences?.()?.approval_timeout_seconds
         : undefined
+    const toolCallLimit =
+      desired && library().approval_settings?.tool_call_limit !== undefined
+        ? preferences?.()?.tool_call_limit
+        : undefined
     let approvalVersion = session()?.approval?.version
     let selected = id()
     setError("")
@@ -442,7 +446,15 @@ export function createChat(
         if (epoch !== version) return
         approvalVersion = saved.version
       }
-      await connection.send(selected, message, routeValue.choice, image, approvalVersion, timeoutSeconds)
+      await connection.send(
+        selected,
+        message,
+        routeValue.choice,
+        image,
+        approvalVersion,
+        timeoutSeconds,
+        toolCallLimit,
+      )
       if (epoch !== version) return
       setText("")
       setFiles([])

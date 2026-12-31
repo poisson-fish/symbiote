@@ -9,6 +9,8 @@ mod context;
 pub(crate) use context::WorkerContext;
 #[cfg(feature = "gateway")]
 pub(crate) mod history;
+#[cfg(feature = "gateway")]
+mod markup;
 pub mod profile;
 #[cfg(feature = "provider")]
 pub mod provider;
@@ -36,7 +38,10 @@ pub struct Limits {
     pub context_tokens: u64,
     pub reply_tokens: u64,
     pub run_tokens: u64,
-    pub steps: u32,
+    // An explicit provider ceiling counts inferences, including the answer.
+    // Omission lets the account set the tool budget independently.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub steps: Option<std::num::NonZeroU32>,
     pub seconds: u64,
     pub output_bytes: usize,
 }
@@ -47,7 +52,7 @@ impl Default for Limits {
             context_tokens: 8192,
             reply_tokens: 1024,
             run_tokens: 16384,
-            steps: 8,
+            steps: None,
             seconds: 120,
             output_bytes: 16384,
         }
@@ -68,8 +73,7 @@ impl Limits {
 
     pub(crate) fn validate(self, context: u64) -> Result<()> {
         ensure!(
-            (1..=32).contains(&self.steps)
-                && (1..=600).contains(&self.seconds)
+            (1..=600).contains(&self.seconds)
                 && (1..=65536).contains(&self.output_bytes)
                 && (1..=16384).contains(&self.reply_tokens)
                 && self.reply_tokens < context
@@ -294,6 +298,7 @@ pub fn run(
 ) -> Result<(Finish, Usage)> {
     let mut usage = Usage::default();
     let reason = Run {
+        tool_call_limit: crate::shared::approval_profiles::default_tool_call_limit(),
         provider,
         worker,
         cancel,
@@ -306,6 +311,8 @@ pub fn run(
 
 #[cfg(feature = "gateway")]
 pub struct Run<'a> {
+    /// Number of dispatched tools allowed this turn. Zero means no count limit.
+    pub tool_call_limit: u32,
     pub provider: &'a dyn Provider,
     pub worker: &'a dyn Tools,
     pub cancel: &'a AtomicBool,
@@ -550,7 +557,14 @@ impl Run<'_> {
         let mut output = 0usize;
         let mut compact = false;
         let usage = &mut *self.usage;
-        for step in 0..limits.steps {
+        loop {
+            // A correction spends an inference, but only a dispatched tool
+            // appends an observation. Never allocate from a user-supplied cap.
+            let last_model_call = limits
+                .steps
+                .is_some_and(|cap| usage.model_calls >= cap.get() - 1);
+            let tools_exhausted = self.tool_call_limit != 0
+                && request.observations.len() >= self.tool_call_limit as usize;
             if self.cancel.load(Ordering::Acquire) {
                 return Ok(Finish::Cancelled);
             }
@@ -571,7 +585,8 @@ impl Run<'_> {
             // when there is only one step or one ordinary request left.
             let answer_only = !request.tools.is_empty()
                 && (repeated
-                    || step + 1 == limits.steps
+                    || tools_exhausted
+                    || last_model_call
                     || input.is_none_or(|tokens| {
                         limits.run_tokens.saturating_sub(spent) < 2 * (tokens + limits.reply_tokens)
                     }));
@@ -588,6 +603,7 @@ impl Run<'_> {
             usage.model_calls += 1;
             usage.estimated_input_tokens += input;
             let mut completion = Completion::default();
+            let mut public = markup::PublicText::default();
             let result = completion.read(
                 provider,
                 &request,
@@ -596,7 +612,13 @@ impl Run<'_> {
                     .available_bytes(output)
                     .min(request.reply_tokens as usize * 4),
                 usage,
-                |text| emit(EventKind::Delta { text }),
+                |text| {
+                    let text = if workspace { public.push(&text) } else { text };
+                    if !text.is_empty() {
+                        emit(EventKind::Delta { text })?;
+                    }
+                    Ok(())
+                },
             );
             if result.as_ref().is_err_and(|e| e.is::<NotDispatched>()) {
                 usage.model_calls -= 1;
@@ -625,10 +647,26 @@ impl Run<'_> {
             if spent > limits.run_tokens || cost > limits.context_tokens {
                 return pause(&mut emit, "Reported usage exceeded the token limit.");
             }
+            // Suppress a leaked envelope even if the provider also sent a
+            // structured call. Never execute or replay the text as an action.
+            if public.leaked {
+                return pause(
+                    &mut emit,
+                    if tools_exhausted {
+                        "Tool call limit reached. The model returned a tool request as text instead of an answer. This call did not run."
+                    } else {
+                        "The model returned a tool request as text. This call did not run. Check the provider’s tool-call parser."
+                    },
+                );
+            }
+            let tail = public.finish();
+            if !tail.is_empty() {
+                emit(EventKind::Delta { text: tail })?;
+            }
             // Only after Stop, accounting and all stream integrity checks.
             // The correction uses an ordinary step and carries no raw arguments.
             if let Some(rejected) = completion.rejected {
-                if corrected || step + 1 >= limits.steps {
+                if corrected || last_model_call {
                     return pause(
                         &mut emit,
                         "Invalid tool arguments again. No action was taken.",
@@ -732,6 +770,5 @@ impl Run<'_> {
                 })?;
             }
         }
-        pause(&mut emit, "Step limit reached.")
     }
 }

@@ -75,7 +75,13 @@ The selector appears for workspace chats on updated gateways. Older sessions wit
 
 ## Model budgets
 
-In the provider editor, **Context tokens** limits a single request including its reserved reply. **Run tokens** limits cumulative input and output for one user turn. Leave it blank to follow the context setting, as older profiles do. Repeated instructions, schemas and earlier results count again on each model call. **Calls per run** defaults to eight and includes the final answer. Changing a budget does not change the destination of an existing chat. Older agents omit these controls.
+Open **Settings → Account → Agent limits** in Nexus or the account menu in direct chat. Enter a positive whole number for **Tool calls per turn** or select **No limit**, then choose **Save limit**. The default is **32** for new and existing accounts. Each contributor’s setting applies from their next message, including in existing chats. A running turn keeps the limit it started with.
+
+The gateway counts each tool it dispatches. With enough budget, 32 calls leave room for a separate final answer on model request 33. A correction before dispatch uses a model request without using a tool slot. **No limit** removes the tool count cap. Time, output, token, transport, approval and provider limits still apply. Longer turns can incur additional charges.
+
+In the provider editor, **Context tokens** limits one request including its reserved reply. **Run tokens** covers cumulative input and output for one turn. Leave it blank to match context. Repeated instructions, schemas and earlier results count again on each request, so a turn can run out of tokens before it reaches the tool limit. The optional **Model calls per run** cap includes corrections and the answer. Leave it empty to avoid an additional model call cap.
+
+Upgrade both the chat host and any provider hosts. Updated agents treat the old browser editor’s saved value of eight model calls as its former default. If you need that exact cap, enter eight again in the updated provider editor. Other saved caps and explicit file profile `limits.steps` values still apply. Changing a budget keeps the existing chat destination.
 
 For a fleet-shared profile the hosting machine counts one unit for each local user turn and one for each incoming fleet inference, including follow-ups, against one UTC daily allowance. An unshared profile keeps the per-actor daily turn allowance. Streamed usage, when supported, lets the gateway reconcile estimates against provider-reported counts.
 
@@ -101,6 +107,8 @@ Providers saved in the browser can stream a progress message before requesting o
 The gateway allows one correction per turn for a complete, recognized file, range or web search request with invalid arguments. The first call counts toward the budget and never reaches the worker or search service. Malformed streams and unapproved changes stop without an automatic retry. If a sequence of up to three read calls repeats with identical results, the next call asks for a final answer without tools.
 
 Later turns mark unfinished replies and can carry short, permission-filtered action outcomes. These include whether a change was applied and whether a command exited successfully. If the gateway cannot confirm the outcome of an action, it restricts the session to reads. Check the call ID and verify the workspace or external destination before starting a new session for further changes.
+
+If a provider sends a raw tool envelope such as Muse Glimmer’s `<atem:function_calls>` as workspace answer text, the gateway suppresses the request and pauses the turn. Any preceding progress stays visible. No action runs from the markup. Check the provider’s chat template and tool parser if this repeats. Use Markdown code spans or fences when quoting tool syntax.
 
 The model server controls reasoning. The provider editor sends no reasoning switch or effort level. The inference host can reuse tool IDs, a tool preamble, `reasoning_content` and Gemini thought signatures within one turn. Private continuation fields stay in memory on that host and are excluded from the transcript. Remote hosts release this state after a final response or after ten idle minutes. A separate `reasoning` field is ignored. Leading `<think>` text sent as ordinary message content is part of the transcript.
 

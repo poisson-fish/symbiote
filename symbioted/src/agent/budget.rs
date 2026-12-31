@@ -2,8 +2,9 @@
 //! New actions must leave space to report their results.
 use super::*;
 
-const ANSWER: &str =
-    "\nAnswer now using available evidence. State any unfinished work. No more tools.";
+const ANSWER: &str = "\nNo more tools. Answer the user now using only the available evidence. \
+    Summarize findings and unfinished work. Do not request or simulate calls, print tool markup \
+    or promise further actions.";
 const MIN_REPLY: u64 = 128;
 const MIN_OUTPUT: usize = 128;
 
@@ -196,7 +197,7 @@ mod tests {
         }
         for limits in [
             Limits {
-                steps: 1,
+                steps: std::num::NonZeroU32::new(1),
                 ..Limits::default()
             },
             Limits {

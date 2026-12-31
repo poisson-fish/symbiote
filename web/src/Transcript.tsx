@@ -80,7 +80,10 @@ function stepName(line: Step) {
   return line.label
 }
 function Activity(props: { turn: Turn; active: boolean; pending: boolean }) {
-  const count = () => props.turn.steps.filter((s) => s.label === "Tool").length
+  // The audit feed replaces an Action with its approval record.
+  const count = () =>
+    props.turn.approvals.length +
+    props.turn.steps.filter((s) => s.label === "Tool" || s.label === "Action").length
   const last = () => props.turn.steps.at(-1)
   return (
     <Show when={props.turn.steps.length || (props.active && !props.turn.answer)}>

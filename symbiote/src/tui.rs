@@ -529,6 +529,7 @@ impl Chat {
                         socket,
                         &Command::Submit {
                             approval_version: None,
+                            tool_call_limit: None,
                             approval_timeout_seconds: None,
                             session: self.session,
                             request: uuid::Uuid::new_v4().into(),

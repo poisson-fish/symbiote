@@ -77,6 +77,8 @@ pub enum Command {
         approval_version: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval_timeout_seconds: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_limit: Option<u32>,
         session: SessionId,
         request: RequestId,
         text: String,

@@ -197,7 +197,8 @@ impl Tools for Live {
     }
 }
 
-pub(super) struct ReviewOptions {
+pub(super) struct TurnOptions {
+    pub tool_call_limit: Option<u32>,
     pub version: Option<i64>,
     pub timeout_seconds: Option<u32>,
 }
@@ -209,7 +210,7 @@ pub(super) fn submit(
     request: RequestId,
     text: String,
     image: Option<(&str, &[u8])>,
-    approval: ReviewOptions,
+    options: TurnOptions,
 ) -> Result<Reply> {
     let db = open(&app.dir)?;
     let scope = Scope::load(&db, &client, id, true)?;
@@ -286,14 +287,17 @@ pub(super) fn submit(
     ensure!(live.len() < 32, "busy");
     let mut prompt = None;
     let mut approval_profile = None;
-    let mut timeout = approval.timeout_seconds;
+    let mut timeout = options.timeout_seconds;
+    let mut tool_call_limit = options.tool_call_limit;
     let event = match store.submit_checked(request, text.clone(), |db, run| {
         Scope::load(db, &client, id, true)?;
-        approval_profile = super::approvals::pin(db, &client, id, run, approval.version)?;
+        approval_profile = super::approvals::pin(db, &client, id, run, options.version)?;
         // Hosted clients supply the Nexus preference. Direct and terminal
         // clients inherit the account setting on the gateway.
-        if timeout.is_none() {
-            timeout = Some(super::approvals::settings(db, &client)?.approval_timeout_seconds);
+        if timeout.is_none() || tool_call_limit.is_none() {
+            let settings = super::approvals::settings(db, &client)?;
+            timeout.get_or_insert(settings.approval_timeout_seconds);
+            tool_call_limit.get_or_insert(settings.tool_call_limit);
         }
         prompt = Some(super::prompts::pin(db, &scope, &client, run)?);
         let day = now() as i64 / 86_400_000;
@@ -334,6 +338,7 @@ pub(super) fn submit(
         Submission::Duplicate(run) => return Ok(Reply::Duplicate { run }),
         Submission::Started(event) => event,
     };
+    let tool_call_limit = tool_call_limit.context("missing tool call limit")?;
     let run = Arc::new(Live {
         run: event.run,
         client,
@@ -379,6 +384,7 @@ pub(super) fn submit(
                     history.hide_outcomes();
                 }
                 agent::Run {
+                    tool_call_limit,
                     provider: provider.as_ref(),
                     worker: run.as_ref(),
                     cancel: &run.cancel,

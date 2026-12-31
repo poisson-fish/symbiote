@@ -61,10 +61,17 @@ pub struct Settings {
     // Zero waits for a decision or cancellation without a time limit.
     #[serde(default = "default_approval_seconds")]
     pub approval_timeout_seconds: u32,
+    // Zero removes only the per-turn tool count, never other budgets.
+    #[serde(default = "default_tool_call_limit")]
+    pub tool_call_limit: u32,
     pub version: u32,
     pub default: String,
     pub custom: Vec<Custom>,
 }
+pub const fn default_tool_call_limit() -> u32 {
+    32
+}
+
 pub const fn default_approval_seconds() -> u32 {
     5 * 60
 }
@@ -73,6 +80,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             approval_timeout_seconds: default_approval_seconds(),
+            tool_call_limit: default_tool_call_limit(),
             version: 0,
             default: "restricted".into(),
             custom: Vec::new(),
@@ -131,10 +139,20 @@ mod tests {
         let mut settings: Settings =
             serde_json::from_str(r#"{"version":1,"default":"restricted","custom":[]}"#).unwrap();
         assert_eq!(settings.approval_timeout_seconds, 300);
+        assert_eq!(settings.tool_call_limit, 32);
+        assert_eq!(Settings::default().tool_call_limit, 32);
+        settings.tool_call_limit = 0;
         settings.approval_timeout_seconds = 0;
         let saved: Settings =
             serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(saved.approval_timeout_seconds, 0);
+        assert_eq!(saved.tool_call_limit, 0);
+        for invalid in ["-1", "1.5", "4294967296", "null"] {
+            let raw = format!(
+                r#"{{"version":0,"default":"restricted","custom":[],"tool_call_limit":{invalid}}}"#
+            );
+            assert!(serde_json::from_str::<Settings>(&raw).is_err());
+        }
     }
 
     #[test]

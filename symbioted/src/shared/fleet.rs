@@ -846,7 +846,9 @@ fn validate_infer_request(model: &dyn Provider, context: &ModelRequest) -> Resul
         "Fleet request exceeds reply token limit."
     );
     ensure!(
-        context.observations.len() <= limits.steps as usize,
+        limits
+            .steps
+            .is_none_or(|cap| context.observations.len() < cap.get() as usize),
         "Fleet request exceeds step limit."
     );
     let input_tokens = model.input_bytes(context)?.div_ceil(4) as u64;

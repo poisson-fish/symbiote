@@ -124,7 +124,7 @@ export function chatConnection(
       async saveApprovals(settings, confirm_turbo) {
         return (await api("approval-settings", JSON.stringify({ settings, confirm_turbo }))).json()
       },
-      async send(session, text, choice, image, approval_version, approval_timeout_seconds) {
+      async send(session, text, choice, image, approval_version, approval_timeout_seconds, tool_call_limit) {
         const cmd = wire({
           op: "submit",
           session,
@@ -132,6 +132,7 @@ export function chatConnection(
           text,
           approval_version,
           approval_timeout_seconds,
+          tool_call_limit,
         })
         const response = image
           ? await api("image", new Blob([cmd, image]), {

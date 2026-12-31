@@ -63,7 +63,7 @@ export interface ManagedProfile {
     command_approval?: "ask" | "task" | "unattended"
     share_fleet?: boolean
     daily_runs: number
-    run_limits?: { tokens?: number | null; steps: number }
+    run_limits?: { tokens?: number | null; steps?: number; model_calls?: number }
     context_tokens: number
     reply_tokens: number
   }
@@ -89,6 +89,7 @@ export interface Discovery {
   provider_settings?: {
     machine_wide?: boolean
     run_limits?: boolean
+    account_tool_limit?: boolean
     file_tools?: boolean
     worker_context?: boolean
     web_tools?: string[]
@@ -194,6 +195,7 @@ export interface Connection {
     image?: Blob,
     approvalVersion?: number,
     approvalTimeoutSeconds?: number,
+    toolCallLimit?: number,
   ): Promise<void>
   stream(session: Session, reset: boolean, receive: (frame: Frame) => void): Promise<void>
   inspect(worker: string, section: string): Promise<string>

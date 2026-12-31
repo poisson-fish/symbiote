@@ -81,7 +81,7 @@ impl ReplayStore {
         }
         let mut state = self.0.lock().unwrap();
         ensure!(
-            step == state.entries.len() && step < 32 && state.target.is_none_or(|v| v == scope),
+            step == state.entries.len() && state.target.is_none_or(|v| v == scope),
             "unexpected continuation"
         );
         ensure!(

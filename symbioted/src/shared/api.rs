@@ -597,6 +597,7 @@ fn apply(
         Command::Submit {
             approval_version,
             approval_timeout_seconds,
+            tool_call_limit,
             session,
             request,
             text,
@@ -607,9 +608,10 @@ fn apply(
             request,
             text,
             None,
-            runs::ReviewOptions {
+            runs::TurnOptions {
                 version: approval_version,
                 timeout_seconds: approval_timeout_seconds,
+                tool_call_limit,
             },
         ),
         Command::Decide {
@@ -709,6 +711,7 @@ async fn image(State(app): State<Arc<App>>, req: Request) -> Response {
         let Some(Command::Submit {
             approval_version,
             approval_timeout_seconds,
+            tool_call_limit,
             session,
             request,
             text,
@@ -723,9 +726,10 @@ async fn image(State(app): State<Arc<App>>, req: Request) -> Response {
             request,
             text,
             Some((&choice, bytes)),
-            runs::ReviewOptions {
+            runs::TurnOptions {
                 version: approval_version,
                 timeout_seconds: approval_timeout_seconds,
+                tool_call_limit,
             },
         )?;
         let mut data = Vec::new();

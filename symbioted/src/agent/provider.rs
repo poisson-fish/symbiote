@@ -72,7 +72,9 @@ fn prompt(
 pub(crate) fn validate(provider: &dyn Provider, request: &ModelRequest) -> Result<u64, ErrorCode> {
     let limits = provider.limits();
     if !(1..=limits.reply_tokens).contains(&request.reply_tokens)
-        || request.observations.len() >= limits.steps as usize
+        || limits
+            .steps
+            .is_some_and(|cap| request.observations.len() >= cap.get() as usize)
         || request.user.trim().is_empty()
         || request.user.len() > MAX_PROMPT
     {

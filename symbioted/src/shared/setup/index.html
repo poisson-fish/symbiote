@@ -157,7 +157,7 @@
 <label>Context tokens<input name="context_tokens" type="number" min="2" max="1000000" value="8192" required></label>
 <label>Reply tokens<input name="reply_tokens" type="number" min="1" max="16384" value="1024" required></label>
 <label>Run tokens<input name="run_tokens" type="number" min="2" max="1000000" placeholder="Context or 16384, whichever is larger"></label>
-<label>Calls per run<input name="steps" type="number" min="1" max="32" value="8" required></label>
+<label>Model calls per run (including answer)<input name="steps" type="number" min="1" max="4294967295" placeholder="No provider cap"></label>
 <label>Runs per day<input name="daily_runs" type="number" min="1" value="100" required></label>
 </div>
 <label class="check"><input type="checkbox" name="usage">Request streamed token usage when supported</label>

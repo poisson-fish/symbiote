@@ -92,6 +92,7 @@ mod tests {
         };
         let cancel = AtomicBool::new(false);
         let reason = Run {
+            tool_call_limit: 32,
             provider: &Model,
             worker: &Worker,
             cancel: &cancel,
@@ -122,6 +123,7 @@ mod tests {
             });
         }
         let reason = Run {
+            tool_call_limit: 32,
             provider: &Model,
             worker: &Worker,
             cancel: &cancel,
