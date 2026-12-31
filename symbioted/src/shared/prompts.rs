@@ -123,6 +123,7 @@ impl Pin {
         let mut current = load(&tx, key(c, &scope), None)?;
         ensure!(
             scope.permits_model(&tx, c, &c.rights(&tx, &scope.worker)?)
+                && tool_policy::Policy::load(&tx, &scope.root)?.allows("edit_prompt")
                 && self.enabled()
                 && self.key == current.key
                 && self.revision == current.revision

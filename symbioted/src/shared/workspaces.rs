@@ -129,6 +129,7 @@ pub(super) fn update_policy(
     execution: &str,
     approval: ApprovalMode,
     sections: &[crate::metadata::Section],
+    tools: Option<&tool_policy::Policy>,
 ) -> Result<()> {
     ensure!(
         matches!(execution, "disabled" | "sandbox" | "host"),
@@ -155,8 +156,21 @@ pub(super) fn update_policy(
     policy["sections"] = json!(sections);
     let data = serde_json::to_vec_pretty(&policy)?;
     node::local_root(&local, &data)?;
-    setup::replace(&local, "worker.json", &policy)?;
+    if let Some(tools) = tools {
+        tools.save(&tx, binding, &worker)?;
+    }
     let owner: String = tx.query_row("SELECT name FROM accounts WHERE owner", [], |r| r.get(0))?;
+    // Preserve existing web access when removing the last local action that
+    // needed general approval, including for previously CLI-configured keys.
+    let rights = state::rights(&tx, &owner, "lab", &worker)?;
+    let web_output =
+        rights.contains("output") && tool_policy::WEB.iter().any(|tool| rights.contains(*tool));
+    if web_output && rights.contains("approve") {
+        tx.execute(
+            "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,'approve-web')",
+            params![owner, worker],
+        )?;
+    }
     // Refresh owner's workspace tool, diagnostic and command grants cleanly.
     tx.execute(
         "DELETE FROM grants WHERE actor=? AND segment='lab' AND worker=?
@@ -172,6 +186,11 @@ pub(super) fn update_policy(
                 params![owner, worker, right],
             )?;
         }
+    } else if web_output {
+        tx.execute(
+            "INSERT OR IGNORE INTO grants VALUES(?,'lab',?,'output')",
+            params![owner, worker],
+        )?;
     }
     if patch {
         tx.execute(
@@ -194,6 +213,7 @@ pub(super) fn update_policy(
     }
     // Owner command access is computed at use time from the live worker
     // policy and the chosen provider. Saving either never assigns the other.
+    setup::replace(&local, "worker.json", &policy)?;
     tx.commit()?;
     Ok(())
 }

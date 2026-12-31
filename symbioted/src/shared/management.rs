@@ -368,9 +368,17 @@ enum Action {
         id: String,
         enabled: bool,
     },
+    WorkspaceTools {
+        id: String,
+        tools: tool_policy::Policy,
+    },
+    WebTools {
+        change: egress::Change,
+    },
     #[cfg(feature = "remote-worker")]
     WorkspacePolicy {
         id: String,
+        tools: Option<tool_policy::Policy>,
         patch: bool,
         test: bool,
         execution: String,
@@ -577,6 +585,7 @@ fn describe(app: &api::App, db: &Connection) -> Result<Value> {
     let mut rows = stmt.query([])?;
     while let Some(row) = rows.next()? {
         let worker: String = row.get(0)?;
+        let binding: String = row.get(1)?;
         let directory: Option<String> = row.get(4)?;
         let local = directory.is_some();
         let member_rows: Vec<(String, String)> = grants
@@ -610,7 +619,7 @@ fn describe(app: &api::App, db: &Connection) -> Result<Value> {
             });
         }
         workspaces.push(json!({
-            "id": row.get::<_, String>(1)?,
+            "id": binding,
             "worker": worker,
             "label": row.get::<_, String>(2)?,
             "path": path_str,
@@ -619,6 +628,8 @@ fn describe(app: &api::App, db: &Connection) -> Result<Value> {
             "machine": (!local).then(|| row.get::<_, String>(5)).transpose()?,
             "online": if local { app.hub.connected(&worker) } else { app.hub.peer(&worker).is_ok() },
             "policy": policy_json,
+            "tools": tool_policy::Policy::load(db, &binding)?,
+            "capabilities": app.hub.peer(&worker).ok().filter(|p| p.root == binding).map(|p| p.tools),
             "members": member_ids,
             "member_grants": members
         }));
@@ -633,6 +644,7 @@ fn describe(app: &api::App, db: &Connection) -> Result<Value> {
         "root": root,
         "native_picker": app.manager.native_picker,
         "workspaces": workspaces,
+        "web_tools": app.cfg.web.describe(&app.dir, db)?,
         "hosting": state::hosting(db)?,
         "require_verified": require_verified(db)?,
         "share_providers": browser_profiles::has_fleet_profiles(db)?,
@@ -827,9 +839,17 @@ pub(super) async fn execute(app: &api::App, owner: &Owner, cmd: Command) -> Resu
             );
             app.hub.enable(&id, enabled);
         }
+        Action::WorkspaceTools { id, tools } => {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let worker = resolve(&tx, &id)?;
+            tools.save(&tx, &id, &worker)?;
+            tx.commit()?;
+        }
+        Action::WebTools { change } => app.cfg.web.change(&app.dir, &mut db, change)?,
         #[cfg(feature = "remote-worker")]
         Action::WorkspacePolicy {
             id,
+            tools,
             patch,
             test,
             execution,
@@ -837,7 +857,15 @@ pub(super) async fn execute(app: &api::App, owner: &Owner, cmd: Command) -> Resu
             sections,
         } => {
             workspaces::update_policy(
-                &app.dir, &mut db, &id, patch, test, &execution, approval, &sections,
+                &app.dir,
+                &mut db,
+                &id,
+                patch,
+                test,
+                &execution,
+                approval,
+                &sections,
+                tools.as_ref(),
             )?;
         }
         Action::Rename { id, label } => {

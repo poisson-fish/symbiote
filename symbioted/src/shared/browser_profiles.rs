@@ -77,6 +77,8 @@ struct Spec {
     web_search: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     fetch_page: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    browser: Option<bool>,
     #[serde(default)]
     usage: bool,
     #[serde(default)]
@@ -131,7 +133,9 @@ impl Spec {
         }
         ensure!(
             self.destination == "hosted"
-                || !(self.web_search == Some(true) || self.fetch_page == Some(true)),
+                || !(self.web_search == Some(true)
+                    || self.fetch_page == Some(true)
+                    || self.browser == Some(true)),
             "Web tools require a hosted profile"
         );
         for (enabled, feature) in [
@@ -140,6 +144,7 @@ impl Spec {
             (self.worker_network, "worker_network"),
             (self.web_search, "web_search"),
             (self.fetch_page, "fetch_page"),
+            (self.browser, "browser"),
         ] {
             if enabled == Some(true) {
                 features.push(feature);
@@ -640,6 +645,7 @@ fn apply_checked(
             spec.worker_network = spec.worker_network.or(old.worker_network);
             spec.web_search = spec.web_search.or(old.web_search);
             spec.fetch_page = spec.fetch_page.or(old.fetch_page);
+            spec.browser = spec.browser.or(old.browser);
             if spec.run_limits.is_none() {
                 spec.run_limits = old.run_limits;
             }

@@ -63,7 +63,10 @@ impl Drop for Session {
 fn allowed(db: &Connection, c: &Client, worker: &str, root: &str) -> Result<()> {
     let r = c.rights(db, worker)?;
     ensure!(
-        !c.browser && r.contains("terminal") && r.contains("read"),
+        !c.browser
+            && r.contains("terminal")
+            && r.contains("read")
+            && tool_policy::Policy::load(db, root)?.allows("terminal"),
         "denied"
     );
     db.query_row(

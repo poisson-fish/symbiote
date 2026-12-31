@@ -558,9 +558,16 @@ fn select(
     Ok(id)
 }
 fn can_inspect(dir: &Path, c: &Client, query: &WorkerQuery) -> Result<()> {
-    let set = c.rights(&open(dir)?, &query.worker)?;
+    let db = open(dir)?;
+    let set = c.rights(&db, &query.worker)?;
+    let binding: String = db.query_row(
+        "SELECT binding FROM available_workspaces WHERE name=? AND enabled",
+        [&query.worker],
+        |r| r.get(0),
+    )?;
     ensure!(
-        !query.sections.is_empty()
+        tool_policy::Policy::load(&db, &binding)?.allows("inspect")
+            && !query.sections.is_empty()
             && query
                 .sections
                 .iter()
@@ -787,6 +794,11 @@ fn discovery_page(
     after: Option<&str>,
 ) -> Result<Json<Value>, StatusCode> {
     let mut catalog = Catalog::new(app, db, c).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let web = app
+        .cfg
+        .web
+        .configured(&app.dir, db, app.manager.managed)
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     let agent = c
         .agent_id(db, &app.host_pin, &app.cfg.origin)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
@@ -810,9 +822,9 @@ fn discovery_page(
             );
         }
         settings["web_tools"] = json!(
-            ["web_search", "fetch_page"]
+            tool_policy::WEB
                 .into_iter()
-                .filter(|name| app.cfg.web.enabled(name))
+                .filter(|name| web.enabled(name))
                 .collect::<Vec<_>>()
         );
         body["provider_settings"] = settings;
@@ -883,11 +895,14 @@ fn discovery_page(
                 .filter_map(|id| catalog.get(&rights, id))
                 .collect::<Vec<_>>();
             let profiles = models.iter().map(|m| &m.selector).collect::<Vec<_>>();
-            let tools = peer
+            let policy = tool_policy::Policy::load(db, &binding)
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+            let mut tools = peer
                 .iter()
                 .flat_map(|p| p.tools.iter())
                 .filter(|t| {
-                    rights.contains("read")
+                    policy.allows(t)
+                        && rights.contains("read")
                         && match t.as_str() {
                             "terminal" => rights.contains("terminal"),
                             "desktop" => rights.contains("desktop"),
@@ -924,9 +939,20 @@ fn discovery_page(
                             _ => true,
                         }
                 })
+                .map(String::as_str)
                 .collect::<Vec<_>>();
+            if peer.is_some() && rights.contains("read") && rights.contains("output") {
+                tools.extend(tool_policy::WEB.into_iter().filter(|name| {
+                    policy.allows(name)
+                        && web.enabled(name)
+                        && rights.contains(*name)
+                        && tool_policy::can_approve(&rights, name)
+                        && models.iter().any(|m| m.offers_tool(name))
+                }));
+            }
             let sections = rights
                 .iter()
+                .filter(|_| policy.allows("inspect"))
                 .filter_map(|v| v.strip_prefix("inspect-"))
                 .collect::<Vec<_>>();
             let mut item = json!({"worker":name,"workspace_id":binding,"label":label,"machine":machine,"enabled":enabled,"online":peer.is_some(),"profiles":profiles,

@@ -55,6 +55,7 @@ Once linked, open the machine’s settings in Nexus.
 - In **Model providers**, add a local model server such as Ollama or LM Studio, or a hosted HTTPS API. As the owner, you can use each provider in every current and future workspace on this machine. Turn on **Share across fleet** to use it from your other machines over pinned mutual TLS. Credentials and local endpoints stay on the provider host.
 - Choose **No workspace** in chat for a conversation without folder access or tools.
 - In **Workspaces**, add a folder or select one to rename, pause, disconnect, or inspect it. Each folder has its own controls for reviewed edits, isolated tests, sandbox or host commands, and live diagnostics.
+- In **Tools**, choose a workspace and select individual tools or turn off **Allow tools on this worker** for chat without tools or diagnostics. **Save permissions** applies the limits to every user and model on that workspace. [Web services](docs/operations.md#gateway-web-tools) includes search key management and public page retrieval.
 - In **Access**, choose which folders, models and tools each teammate can use. For account protection, add a passkey, linked provider or authenticator app in **Settings → Account → Sign-in and security**. You can require verified sign-in or two-factor authentication.
 
 For offline/self-hosted LAN or Tailscale setups without Nexus, `./symbioted shared setup-gateway ~/.symbiote-gateway` remains available.

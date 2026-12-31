@@ -271,7 +271,13 @@ export function ProviderEditor(p: { chat: Chat }) {
                         }
                       : {}),
                     ...(settings()?.web_tools
-                      ? { web_search: data.has("web_search"), fetch_page: data.has("fetch_page") }
+                      ? {
+                          web_search: data.has("web_search"),
+                          fetch_page: data.has("fetch_page"),
+                          ...(webTools().includes("browser") || spec?.browser
+                            ? { browser: data.has("browser") }
+                            : {}),
+                        }
                       : {}),
                     usage: data.has("usage"),
                     command_approval: String(data.get("command_approval") || "ask"),
@@ -562,11 +568,14 @@ export function ProviderEditor(p: { chat: Chat }) {
                     </label>
                   </fieldset>
                 </Show>
-                <Show when={hosted() && (webTools().length || spec?.web_search || spec?.fetch_page)}>
+                <Show when={hosted() && (webTools().length || spec?.web_search || spec?.fetch_page || spec?.browser)}>
                   <fieldset class="space-y-2 border-t border-edge pt-3">
                     <legend class="pr-2 font-medium">Public web</legend>
                     <p class="text-xs leading-5 text-muted">
-                      Requires gateway configuration and workspace grants. Review each query or URL before sending.
+                      {machineWide()
+                        ? "Also enable access in the workspace’s tool settings."
+                        : "Requires gateway configuration and workspace grants."}{" "}
+                      Review each request before sending.
                     </p>
                     <Show when={webTools().includes("web_search") || spec?.web_search}>
                       <label class="flex items-center gap-2">
@@ -578,6 +587,12 @@ export function ProviderEditor(p: { chat: Chat }) {
                       <label class="flex items-center gap-2">
                         <input class="!m-0 !size-4" type="checkbox" name="fetch_page" checked={spec?.fetch_page} />
                         Fetch public pages
+                      </label>
+                    </Show>
+                    <Show when={webTools().includes("browser") || spec?.browser}>
+                      <label class="flex items-center gap-2">
+                        <input class="!m-0 !size-4" type="checkbox" name="browser" checked={spec?.browser} />
+                        Use the isolated browser
                       </label>
                     </Show>
                   </fieldset>

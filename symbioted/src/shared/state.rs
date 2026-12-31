@@ -339,6 +339,9 @@ pub(super) fn administer(dir: &Path, cmd: &str, rest: &[&str]) -> Result<Option<
                     "DELETE FROM grants WHERE actor=? AND segment=? AND worker=? AND permission=?"
                 };
                 tx.execute(sql, params![actor, segment, worker, p])?;
+                if cmd == "revoke" && p == "approve" {
+                    tx.execute(sql, params![actor, segment, worker, "approve-web"])?;
+                }
             }
         }
         ("enroll-provider" | "rotate-provider", [provider, pem, pin]) => {

@@ -355,6 +355,11 @@ impl ToolResult {
 pub trait Tools: Send + Sync {
     fn execute(&self, request: &ToolRequest) -> ToolResult;
 
+    // Apply the workspace ceiling even to providers with their own tool list.
+    fn allows_tool(&self, _name: &str) -> bool {
+        true
+    }
+
     fn test_runners(&self) -> Vec<&str> {
         Vec::new()
     }

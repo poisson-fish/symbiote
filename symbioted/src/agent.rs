@@ -501,6 +501,7 @@ impl Run<'_> {
         let limits = provider.limits();
         let control = Control::new(self.cancel, limits);
         let mut tools = provider.tools(self.worker);
+        tools.retain(|name| self.worker.allows_tool(name));
         let workspace = !tools.is_empty();
         let Some(history) = self.history.render(false, workspace) else {
             return pause(&mut emit, "Checkpoint too large. Start a new session.");
@@ -705,7 +706,8 @@ impl Run<'_> {
                     handle: Some(_),
                     ..
                 }
-            ) && !request.tools.iter().any(|n| n == "range")
+            ) && self.worker.allows_tool("range")
+                && !request.tools.iter().any(|n| n == "range")
             {
                 request.tools.push("range".into());
             }

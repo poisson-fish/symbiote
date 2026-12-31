@@ -49,6 +49,7 @@ export interface ManagedProfile {
     worker_network?: boolean
     web_search?: boolean
     fetch_page?: boolean
+    browser?: boolean
     usage: boolean
     command_approval?: "ask" | "task" | "unattended"
     share_fleet?: boolean

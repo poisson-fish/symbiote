@@ -119,10 +119,14 @@ pub(super) struct Live {
     automatic_tools: bool,
     provider_approval: ApprovalMode,
     browser_version: Option<String>,
+    tools: tool_policy::Policy,
     web: super::egress::Web,
     dir: PathBuf,
 }
 impl Tools for Live {
+    fn allows_tool(&self, name: &str) -> bool {
+        self.tools.allows(name) && (self.file_tool(name) || self.gateway_tool(name))
+    }
     fn execute(&self, _: &ToolRequest) -> ToolResult {
         ToolResult::Denied
     }
@@ -130,6 +134,7 @@ impl Tools for Live {
         self.peer
             .iter()
             .flat_map(|p| &p.tools)
+            .filter(|t| self.tools.allows(t))
             .filter_map(|t| t.strip_prefix("runner:"))
             .take(8)
             .collect()
@@ -156,16 +161,16 @@ impl Tools for Live {
             .is_some_and(|p| p.tools.iter().any(|t| t == name))
     }
     fn gateway_tool(&self, name: &str) -> bool {
-        if self.peer.is_none() {
+        if self.peer.is_none() || !self.tools.allows(name) {
             return false;
         }
         if name == "edit_prompt" {
             return self.prompt.enabled();
         }
         self.web.enabled(name)
-            && [name, "output", "approve"]
-                .iter()
-                .all(|s| self.rights.contains(*s))
+            && self.rights.contains(name)
+            && self.rights.contains("output")
+            && tool_policy::can_approve(&self.rights, name)
     }
     fn supports(&self, effect: Effect) -> bool {
         let Some(peer) = &self.peer else {
@@ -260,6 +265,8 @@ pub(super) fn submit(
         ensure!(peer.root == scope.root, "wrong workspace");
         Some(peer)
     };
+    let tools = tool_policy::Policy::load(&db, &scope.root)?;
+    let web = app.cfg.web.configured(&app.dir, &db, app.manager.managed)?;
     let mut store = Store::shared(db, id);
     let mut live = app.live.lock().unwrap();
     ensure!(live.len() < 32, "busy");
@@ -319,7 +326,8 @@ pub(super) fn submit(
         automatic_tools,
         provider_approval,
         browser_version,
-        web: app.cfg.web.clone(),
+        tools,
+        web,
         dir: app.dir.clone(),
     });
     live.insert(id.to_string(), run.clone());
@@ -384,7 +392,7 @@ pub(super) fn submit(
             .remote
             .as_ref()
             .and_then(|_| {
-                run.access()
+                run.access(None)
                     .err()
                     .and_then(|e| e.downcast::<Problem>().ok())
             })
@@ -444,6 +452,9 @@ impl Live {
         sections: &[crate::metadata::Section],
         deadline: Instant,
     ) -> Option<agent::WorkerContext> {
+        if !self.tools.allows("inspect") {
+            return None;
+        }
         let peer = self.peer.as_ref()?;
         // A remote provider can advertise capabilities, but cannot opt a
         // gateway into sending its worker diagnostics.
@@ -512,10 +523,30 @@ impl Live {
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Release)
     }
-    fn access(&self) -> Result<Rights> {
+    fn access(&self, tool: Option<&Tool>) -> Result<Rights> {
         let db = open(&self.dir)?;
         let authorize = || -> Result<Rights> {
             Scope::load(&db, &self.client, self.scope.id, true)?;
+            // A running model has already seen a fixed set of schemas. Stop
+            // stale turns, including pending approvals and in-flight RPCs.
+            ensure!(
+                self.tools == tool_policy::Policy::load(&db, &self.scope.root)?,
+                "workspace tools changed"
+            );
+            if let Some(t) = tool {
+                ensure!(self.allows_tool(t.name()), "tool disabled");
+                if let Tool::Test { argv } = t
+                    && let [id] = argv.as_slice()
+                {
+                    ensure!(
+                        self.test_runners().contains(&id.as_str()),
+                        "test runner disabled"
+                    );
+                }
+                if t.effect() == Effect::Disclose {
+                    ensure!(self.web.current(&db, t.name())?, "web settings changed");
+                }
+            }
             if let Some(version) = &self.browser_version {
                 ensure!(
                     super::browser_profiles::version(&db, &self.client, &self.scope.profile)?
@@ -544,7 +575,7 @@ impl Live {
     }
     pub fn check(&self, tool: Option<&Tool>) -> Result<Rights> {
         ensure!(!self.cancel.load(Ordering::Acquire), "cancelled");
-        let current = self.access()?;
+        let current = self.access(tool)?;
         if let Some(t) = tool {
             let peer = self.peer.as_ref().context("No workspace")?;
             if t.effect() == Effect::Disclose {
@@ -575,7 +606,7 @@ impl Live {
                 };
                 ensure!(
                     current.contains(permission)
-                        && current.contains("approve")
+                        && tool_policy::can_approve(&current, t.name())
                         && current.contains("output")
                         && self.rights.contains(permission),
                     "tool denied"
@@ -594,7 +625,10 @@ impl Live {
             || p.expires <= now()
             || self.client.actor != c.actor
             || self.check(Some(&p.action.tool)).is_err()
-            || !c.rights(db, &self.scope.worker).ok()?.contains("approve")
+            || !tool_policy::can_approve(
+                &c.rights(db, &self.scope.worker).ok()?,
+                p.action.tool.name(),
+            )
         {
             return None;
         }
@@ -660,7 +694,10 @@ impl Live {
             self.client.actor == c.actor
                 && p.call == call
                 && p.expires > now()
-                && c.rights(&db, &self.scope.worker)?.contains("approve"),
+                && tool_policy::can_approve(
+                    &c.rights(&db, &self.scope.worker)?,
+                    p.action.tool.name()
+                ),
             "approval denied"
         );
         self.check(Some(&p.action.tool))?;
@@ -679,7 +716,7 @@ impl Live {
     fn wait(&self, a: &Action, call: CallId, review: &Review, deadline: Instant) -> Result<bool> {
         let db = open(&self.dir)?;
         ensure!(
-            self.check(Some(&a.tool))?.contains("approve"),
+            tool_policy::can_approve(&self.check(Some(&a.tool))?, a.tool.name()),
             "no approval grant"
         );
         let automatic = a.approval == ApprovalMode::Unattended
@@ -707,7 +744,7 @@ impl Live {
                 || now() >= a.expires
                 || !self
                     .check(Some(&a.tool))
-                    .is_ok_and(|r| r.contains("approve"))
+                    .is_ok_and(|r| tool_policy::can_approve(&r, a.tool.name()))
             {
                 let mut guard = self.pending.lock().unwrap();
                 if guard.take().is_some() {
@@ -737,6 +774,9 @@ impl Live {
         };
         if matches!(tool, Tool::EditPrompt { .. }) {
             self.check(None)?;
+            if !self.allows_tool(tool.name()) {
+                return Ok(ToolResult::Denied);
+            }
             return Ok(self
                 .prompt
                 .edit(

@@ -110,6 +110,38 @@ impl Tools for Never {
 }
 
 #[test]
+fn worker_limits_override_provider_schemas_and_unsolicited_calls() {
+    struct Restricted;
+    impl Tools for Restricted {
+        fn allows_tool(&self, name: &str) -> bool {
+            name == "list"
+        }
+        fn execute(&self, _: &ToolRequest) -> ToolResult {
+            panic!("disabled tool reached the worker")
+        }
+    }
+    struct Model;
+    impl Provider for Model {
+        fn tools(&self, _: &dyn Tools) -> Vec<&'static str> {
+            vec!["search", "list", "edit_prompt", "shell", "web_search"]
+        }
+        fn stream(&self, request: &ModelRequest) -> anyhow::Result<Stream> {
+            assert_eq!(request.tools, ["list"]);
+            Invalid(r#"{"tool":"search","path":"x","query":"y"}"#, true).stream(request)
+        }
+    }
+    let err = agent::run(
+        "test".into(),
+        &Model,
+        &Restricted,
+        &AtomicBool::new(false),
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("tool unavailable"));
+}
+
+#[test]
 fn progress_and_call_share_a_budget_and_cannot_trigger_two_dispatches() -> anyhow::Result<()> {
     const CALL: &str = r#"{"tool":"search","path":"x","query":"y"}"#;
     struct Narrated(bool);

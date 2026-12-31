@@ -55,6 +55,8 @@ mod state;
 mod stream;
 #[cfg(feature = "gateway")]
 mod terminal;
+#[cfg(feature = "gateway")]
+mod tool_policy;
 #[cfg(any(feature = "remote-worker", feature = "remote-provider"))]
 mod uplink;
 #[cfg(feature = "gateway")]

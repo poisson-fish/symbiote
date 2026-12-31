@@ -10,6 +10,8 @@ CREATE TABLE IF NOT EXISTS grants (
     actor TEXT NOT NULL REFERENCES accounts(name), segment TEXT NOT NULL,
     worker TEXT NOT NULL, permission TEXT NOT NULL, PRIMARY KEY(actor,segment,worker,permission)
 );
+CREATE INDEX IF NOT EXISTS workspace_web_grants ON grants(worker,permission)
+    WHERE permission IN ('web_search','fetch_page','browser');
 CREATE TABLE IF NOT EXISTS workers (
     name TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, cert BLOB NOT NULL,
     invite TEXT, expires INTEGER,
@@ -29,6 +31,11 @@ BEGIN
 END;
 CREATE VIEW IF NOT EXISTS available_workspaces AS
     SELECT w.* FROM workspaces w JOIN workers m ON w.machine=m.name WHERE m.invite IS NULL;
+-- A gateway-side ceiling applies to every principal, including on paired workers.
+CREATE TABLE IF NOT EXISTS workspace_tools (
+    binding TEXT PRIMARY KEY REFERENCES workspaces(binding) ON DELETE CASCADE,
+    policy TEXT NOT NULL
+);
 -- An independent identity namespace. Worker permissions never join these rows.
 CREATE TABLE IF NOT EXISTS providers (
     name TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, cert BLOB NOT NULL,

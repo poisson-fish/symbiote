@@ -68,7 +68,11 @@ impl Op {
             ensure!(rights.contains("approve"), "approval denied");
         }
         let p = self.app.hub.peer(worker)?;
-        ensure!(p.tools.iter().any(|t| t == tool), "disabled");
+        ensure!(
+            p.tools.iter().any(|t| t == tool)
+                && tool_policy::Policy::load(db, &p.root)?.allows(tool),
+            "disabled"
+        );
         Ok(p)
     }
     fn endpoints(&self, db: &Connection, r: &CopyFile) -> Result<(Peer, Peer)> {

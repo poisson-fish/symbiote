@@ -26,6 +26,10 @@ pub(super) struct Model {
 }
 
 impl Model {
+    pub fn offers_tool(&self, name: &str) -> bool {
+        self.profile.tools(None).contains(&name)
+    }
+
     pub fn context_tokens(&self) -> u64 {
         self.profile.context_tokens
     }

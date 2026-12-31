@@ -2,6 +2,8 @@
 use super::*;
 use crate::protocol::{MAX_PREVIEW, SearchHit};
 use reqwest::{Url, header};
+use rusqlite::{Connection, OptionalExtension};
+use serde_json::{Value, json};
 use std::{
     net::{IpAddr, SocketAddr},
     time::Instant,
@@ -13,6 +15,39 @@ pub(super) struct Web {
     search: Option<Search>,
     pages: bool,
     browser: bool,
+    #[serde(skip)]
+    managed: Option<Managed>,
+}
+
+#[derive(Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+struct Managed {
+    key: Option<Uuid>,
+    pages: bool,
+}
+
+impl Managed {
+    fn load(db: &Connection) -> Result<Self> {
+        let raw: Option<String> = db
+            .query_row(
+                "SELECT value FROM settings WHERE name='web-tools'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw
+            .map(|s| serde_json::from_str(&s))
+            .transpose()?
+            .unwrap_or_default())
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Change {
+    key: Option<String>,
+    #[serde(default)]
+    remove_key: bool,
+    pages: Option<bool>,
 }
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +63,91 @@ fn brave() -> String {
 }
 
 impl Web {
+    pub fn configured(&self, dir: &Path, db: &Connection, managed: bool) -> Result<Self> {
+        let mut web = self.clone();
+        if managed {
+            let config = Managed::load(db)?;
+            if web.search.is_none()
+                && let Some(id) = config.key
+            {
+                let search = Search {
+                    name: "brave".into(),
+                    endpoint: brave(),
+                    secret_file: dir.join(id.to_string()),
+                };
+                // A missing or damaged credential must not break unrelated tools.
+                if secret(&search).is_ok() {
+                    web.search = Some(search);
+                }
+            }
+            web.pages |= config.pages;
+            web.managed = Some(config);
+        }
+        Ok(web)
+    }
+
+    pub fn current(&self, db: &Connection, tool: &str) -> Result<bool> {
+        let Some(saved) = &self.managed else {
+            return Ok(true);
+        };
+        let now = Managed::load(db)?;
+        Ok(match tool {
+            "web_search" => saved.key == now.key,
+            "fetch_page" => saved.pages == now.pages,
+            _ => true,
+        })
+    }
+
+    pub fn describe(&self, dir: &Path, db: &Connection) -> Result<Value> {
+        let web = self.configured(dir, db, true)?;
+        Ok(json!({
+            "search": web.search.as_ref().map(|s| &s.name),
+            "external_search": self.search.is_some(),
+            "has_key": web.managed.as_ref().is_some_and(|m| m.key.is_some()),
+            "pages": web.pages, "external_pages": self.pages, "browser": self.browser
+        }))
+    }
+
+    pub fn change(&self, dir: &Path, db: &mut Connection, change: Change) -> Result<()> {
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let mut config = Managed::load(&tx)?;
+        let old = config.key;
+        if let Some(pages) = change.pages {
+            ensure!(!self.pages, "Page retrieval is configured on the agent");
+            config.pages = pages;
+        }
+        if change.remove_key {
+            ensure!(change.key.is_none(), "Choose replace or remove");
+            config.key = None;
+        }
+        if let Some(key) = &change.key {
+            ensure!(self.search.is_none(), "Search is configured on the agent");
+            validate_key(key)?;
+            let id = Uuid::new_v4();
+            create(&dir.join(id.to_string()), key.as_bytes())?;
+            config.key = Some(id);
+        }
+        // Only the random file ID enters SQLite. Retire the prior key after
+        // the transaction commits so a failed replacement leaves it usable.
+        let save = || -> Result<()> {
+            tx.execute(
+                "INSERT OR REPLACE INTO settings VALUES('web-tools',?)",
+                [serde_json::to_string(&config)?],
+            )?;
+            tx.commit()?;
+            Ok(())
+        };
+        let result = save();
+        if old != config.key
+            && let Some(id) = if result.is_ok() { old } else { config.key }
+            && let Err(err) = fs::remove_file(dir.join(id.to_string()))
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("Search key cleanup failed: {}", err.kind());
+        }
+        result
+    }
+
     pub fn prepare(&mut self) -> Result<()> {
         if let Some(s) = &self.search {
             name(&s.name)?;
@@ -160,11 +280,16 @@ impl Web {
 fn secret(s: &Search) -> Result<String> {
     let value = String::from_utf8(read(&s.secret_file)?)?;
     let value = value.trim();
+    validate_key(value)?;
+    Ok(value.to_owned())
+}
+
+fn validate_key(value: &str) -> Result<()> {
     ensure!(
         (1..=4096).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_graphic()),
-        "invalid search credential"
+        "Enter a search key of up to 4096 characters without spaces"
     );
-    Ok(value.to_owned())
+    Ok(())
 }
 
 fn destination(raw: &str) -> Result<Url> {
@@ -370,6 +495,60 @@ fn page(data: &str) -> Result<ToolResult> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_keys_are_private_replaceable_and_never_retargeted() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let dir = &temp.path().canonicalize()?;
+        let mut db = state::init(dir)?;
+        let base = Web::default();
+        let change = |v| serde_json::from_value::<Change>(v).unwrap();
+        base.change(
+            dir,
+            &mut db,
+            change(json!({"key":"fixture-one","pages":true})),
+        )?;
+        let first = base.configured(dir, &db, true)?;
+        let search = first.search.as_ref().unwrap();
+        assert_eq!(search.endpoint, brave());
+        assert_eq!(secret(search)?, "fixture-one");
+        assert!(first.enabled("fetch_page") && !first.enabled("browser"));
+        assert!(!base.configured(dir, &db, false)?.enabled("web_search"));
+        let public = base.describe(dir, &db)?;
+        assert_eq!(public["search"], "brave");
+        assert!(!public.to_string().contains("fixture-one"));
+        assert!(
+            !public
+                .to_string()
+                .contains(&Managed::load(&db)?.key.unwrap().to_string())
+        );
+        assert!(
+            serde_json::from_value::<Change>(json!({"endpoint":"https://example.org"})).is_err()
+        );
+        for value in [
+            json!({"key":"bad key"}),
+            json!({"key":""}),
+            json!({"key":"x","remove_key":true}),
+        ] {
+            assert!(base.change(dir, &mut db, change(value)).is_err());
+        }
+        assert!(first.current(&db, "web_search")?);
+        base.change(dir, &mut db, change(json!({"key":"fixture-two"})))?;
+        assert!(!first.current(&db, "web_search")? && first.current(&db, "fetch_page")?);
+        assert!(!search.secret_file.exists());
+        let second = base.configured(dir, &db, true)?;
+        let path = &second.search.as_ref().unwrap().secret_file;
+        assert_eq!(read(path)?, b"fixture-two");
+        base.change(
+            dir,
+            &mut db,
+            change(json!({"remove_key":true,"pages":false})),
+        )?;
+        assert!(!path.exists());
+        assert!(!second.current(&db, "fetch_page")?);
+        assert!(!base.configured(dir, &db, true)?.enabled("web_search"));
+        Ok(())
+    }
 
     #[test]
     fn search_is_reviewed_and_yields_bounded_public_sources() -> Result<()> {

@@ -17,6 +17,12 @@ Optional tools default to off. A build or an advertised tool does not establish 
 
 ## Gateway web tools
 
+For a Nexus-managed agent, open **Machine settings → Tools → Web services**. Save a Brave Search API key or enable public page retrieval. Nexus sends the key over the encrypted management session. The agent keeps it in a private file outside the workspaces. The dashboard can replace or remove the key and never receives it back. Replacement and removal affect all workers on that agent. A locally configured search provider or page setting takes precedence.
+
+Select a workspace, check the desired web tools, then select **Save permissions**. This enables owner access for that workspace. Other users still need their own grants. In **Model providers**, enable the same tools under **Public web** on a hosted profile and open a new session. The isolated browser requires the [local installation and startup checks](#browser-dependencies). Search and page retrieval work independently. No agent restart is needed for changes made in Nexus.
+
+### File configuration
+
 Enable each tool independently. Merge the following `web` entry into the private [gateway configuration](gateway.md#start-the-gateway). Omit unused settings. The search key is an owner-only regular file containing the token.
 
 ```json
