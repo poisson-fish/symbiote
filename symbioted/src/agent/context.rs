@@ -5,8 +5,16 @@ use crate::metadata::{Report, Section, WorkerQuery};
 use serde_json::{Value, json};
 use std::{net::IpAddr, time::Instant};
 
-pub(super) fn task_guidance(instruction: &mut String, tools: &[&str]) {
-    instruction.push_str(" Use only currently offered tools, one at a time, through structured calls. Never write tool calls as text. Check each result and answer as soon as you have enough evidence. State what remains unverified. Only the owner can approve actions. Never repeat an action with an unknown outcome.");
+// Return the start of the action instructions. Evidence and approval
+// guidance still applies when the gateway closes tools for a final answer.
+pub(super) fn task_guidance(instruction: &mut String, tools: &[&str]) -> usize {
+    let web = tools.contains(&"web_search") || tools.contains(&"fetch_page");
+    instruction.push_str(" State what remains unverified. Only the owner can approve actions. Never repeat an action with an unknown outcome.");
+    if web {
+        instruction.push_str(" Cite source URLs and distinguish snippets from pages you read.");
+    }
+    let start = instruction.len();
+    instruction.push_str(" Use only currently offered tools, one at a time, through structured calls. Never write tool calls as text. Check each result and answer as soon as you have enough evidence.");
     if tools
         .iter()
         .any(|t| matches!(*t, "patch" | "create" | "shell" | "powershell"))
@@ -31,9 +39,10 @@ pub(super) fn task_guidance(instruction: &mut String, tools: &[&str]) {
             instruction.push_str(guidance);
         }
     }
-    if tools.contains(&"web_search") || tools.contains(&"fetch_page") {
-        instruction.push_str(" Use web tools for public facts that need verification. Keep queries and URLs free of private data. Cite source URLs and distinguish snippets from pages you read.");
+    if web {
+        instruction.push_str(" Use web tools for public facts that need verification. Keep queries and URLs free of private data.");
     }
+    start
 }
 
 // Sample once for the turn. Ignore optional data if including it would

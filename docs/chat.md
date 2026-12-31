@@ -92,6 +92,8 @@ The gateway counts each tool it dispatches. With enough budget, 32 calls leave r
 
 In the provider editor, **Context tokens** limits one request including its reserved reply. **Run tokens** covers cumulative input and output for one turn. Leave it blank to match context. Repeated instructions, schemas and earlier results count again on each request, so a turn can run out of tokens before it reaches the tool limit. The optional **Model calls per run** cap includes corrections and the answer. Leave it empty to avoid an additional model call cap.
 
+When a tool request and its follow-up would exceed the budget, the gateway tries shortening older file reads, directory listings and recursive searches to their first row. Shortened results are marked as truncated. The latest result, action outcomes and transcript stay intact. If the request still cannot fit, the gateway asks for an answer using the evidence already collected. It can shorten that reply or omit older file results where the provider allows it.
+
 Upgrade both the chat host and any provider hosts. Updated agents treat the old browser editor’s saved value of eight model calls as its former default. If you need that exact cap, enter eight again in the updated provider editor. Other saved caps and explicit file profile `limits.steps` values still apply. Changing a budget keeps the existing chat destination.
 
 For a fleet-shared profile the hosting machine counts one unit for each local user turn and one for each incoming fleet inference, including follow-ups, against one UTC daily allowance. An unshared profile keeps the per-actor daily turn allowance. Streamed usage, when supported, lets the gateway reconcile estimates against provider-reported counts.
@@ -103,7 +105,7 @@ The agent offers a tool only when the connected worker, workspace policy, user g
 | Worker tools | Availability |
 | --- | --- |
 | `list`, `read`, `search` | Enable file reads for the provider. List a directory, read up to 32 lines or find the first literal match in a file. |
-| `grep` | Opt in alongside file reads to search below a directory for a literal string. Results include relative paths and line numbers. A truncated result can be narrowed to a subdirectory. |
+| `grep` | Opt in alongside file reads to search below a directory for a literal string. Files share an 8 MiB scan budget. Results include relative paths and line numbers. If the result is truncated, narrow the directory or use `search` on a specific file. |
 | `create` | Opt in alongside patch access to propose a new file in an existing directory on macOS or Linux. Creation refuses to overwrite an existing path. |
 | `patch` | Replace one exact match in an existing file on macOS or Linux. |
 | `test` | Run Linux Python unit tests or [named Docker test runners](gateway.md#named-test-runners) configured on the worker. |
@@ -119,9 +121,11 @@ The gateway allows one correction per turn for a complete, recognized file, rang
 
 Later turns mark unfinished replies and can carry short, permission-filtered action outcomes. These include whether a change was applied and whether a command exited successfully. If the gateway cannot confirm the outcome of an action, it restricts the session to reads. Check the call ID and verify the workspace or external destination before starting a new session for further changes.
 
-If a provider writes a tool request such as `<atem:function_calls>` in workspace answer text, the gateway hides the request and pauses the turn. Any preceding progress stays visible. No action runs, even if the same reply also includes a structured call.
+If a provider writes a tool request such as `<atem:function_calls>` in workspace answer text, the gateway hides the request. Any preceding progress stays visible. No action runs, even if the same reply also includes a structured call.
 
-Check the model server’s chat template and tool-call parser with a reply that includes progress text before a call. Chat Completions should put the progress in `delta.content` and the call in `delta.tool_calls`. Native Messages should use separate `text` and `tool_use` blocks. For file-based Chat Completions profiles, also [enable replay](gateway.md#send-a-png-and-reuse-context) to allow progress before a structured call. Use Markdown code spans or fences when quoting tool syntax.
+If an answer-only reply contains just tool markup, the gateway can ask once for a text-only summary of completed results. This extra model call counts against the same limits and may incur a charge. The gateway sends no tools, private reasoning or failed reply in that request. If the reply already contained visible prose, included a structured call, or there is no budget for recovery, the turn pauses. The notice explains why tools were closed.
+
+If the provider sent tool markup while tools were available, the turn pauses. Check the model server’s chat template and tool-call parser with a reply that includes progress text before a call. Chat Completions should put the progress in `delta.content` and the call in `delta.tool_calls`. Native Messages should use separate `text` and `tool_use` blocks. For file-based Chat Completions profiles, also [enable replay](gateway.md#send-a-png-and-reuse-context) to allow progress before a structured call. Use Markdown code spans or fences when quoting tool syntax.
 
 The model server controls reasoning. The provider editor sends no reasoning switch or effort level. The inference host can reuse tool IDs, a tool preamble, `reasoning_content` and Gemini thought signatures within one turn. Private continuation fields stay in memory on that host and are excluded from the transcript. Remote hosts release this state after a final response or after ten idle minutes. A separate `reasoning` field is ignored. Leading `<think>` text sent as ordinary message content is part of the transcript.
 

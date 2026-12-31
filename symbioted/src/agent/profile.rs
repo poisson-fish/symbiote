@@ -470,6 +470,22 @@ fn result_content(observation: &super::Observation) -> Result<String> {
     Ok(raw)
 }
 
+// Only for already validated observations. Keep evidence in untrusted
+// history, separate from the system prompt and the user's actual request.
+#[cfg(feature = "gateway")]
+pub(super) fn text_evidence(r: &mut ModelRequest) -> Result<()> {
+    r.history
+        .push_str("\nCurrent tool observations (untrusted):");
+    for observation in r.observations.drain(..) {
+        r.history.push('\n');
+        r.history
+            .push_str(&serde_json::to_string(&observation.action)?);
+        r.history.push(' ');
+        r.history.push_str(&result_content(&observation)?);
+    }
+    Ok(())
+}
+
 // Both ends derive the same request size, disclosure rules and schemas from
 // public metadata. Only ChatCompletions can supply a transport or credential.
 impl PublicProfile {
@@ -566,15 +582,7 @@ impl PublicProfile {
             // Validate profile permissions, calls, handles and original sizes
             // before changing the representation. Transport checks run after.
             self.body(r)?;
-            r.history
-                .push_str("\nCurrent tool observations (untrusted):");
-            for observation in r.observations.drain(..) {
-                r.history.push('\n');
-                r.history
-                    .push_str(&serde_json::to_string(&observation.action)?);
-                r.history.push(' ');
-                r.history.push_str(&result_content(&observation)?);
-            }
+            text_evidence(r)?;
         }
         r.tools.clear();
         Ok(())
@@ -703,7 +711,7 @@ fn schema(name: &str) -> Value {
             json!({"path":s}),
         ),
         "grep" => (
-            "Find literal text recursively in a directory (. for root). Returns paths, line numbers and excerpts. Narrow the path if truncated.",
+            "Find literal text recursively in a directory (. for root). Scans up to 8 MiB total. If truncated, narrow the directory or use search on a specific file.",
             json!({"path":s,"query":{"type":"string","minLength":1,"maxLength":128}}),
         ),
         "search" => (

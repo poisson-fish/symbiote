@@ -48,6 +48,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.server.requests.append((request, self.headers.get("Authorization")))
         self.server.native = (self.path, self.headers.get("x-api-key"), self.headers.get("anthropic-version"))
         answer = self.server.replies.get(timeout=4)
+        if callable(answer):
+            answer = answer(json.loads(request))
         if isinstance(answer, threading.Event):
             answer.set()
             self.connection.settimeout(3)
@@ -571,7 +573,103 @@ class TestProvider(Fixture):
         self.assertEqual([e["type"] for e in events], ["delta", "notice", "finished"])
         self.assertEqual(events[0]["text"], "Progress.")
         self.assertIn("No tools were available", events[1]["message"])
+        self.assertIn("Model call limit", events[1]["message"])
         self.assertNotIn("hidden-arguments", json.dumps(events))
+
+    def test_long_read_turn_keeps_tools_on_request_35(self):
+        path = self.work / "Challenge.lean"
+        path.write_text("".join(f"theorem fixture_{i:05d} : True := by trivial\n"
+                                for i in range(1, 37732)) + "theorem target : True := by sorry\n")
+        # These independently hit the context and cumulative run reservations
+        # on request 35 with full previews. A tool-less template leaks markup.
+        for context, budget in [(15200, 1000000), (32000, 270000)]:
+            self.profile.update(context_tokens=context, limits=dict(run_tokens=budget),
+                                features=["read", "grep", "replay"])
+            self.state = self.root / f"state-{context}"
+            self.open()
+            begin = len(self.server.requests)
+            for i in range(34):
+                start = 37680 if i == 33 else 1 + i * 32
+                args = json.dumps(dict(path=path.name, start=start, count=32))
+                self.server.replies.put(tool("read", args).replace('"id1"', f'"read_{i}"'))
+            self.server.replies.put(lambda r: (
+                tool("grep", json.dumps(dict(path=".", query="sorry"))) if r.get("tools")
+                else text("<atem:function_calls>hidden</atem:function_calls>")))
+            self.server.replies.put(text("Found it on line 37732."))
+            self.submit("Audit this file.", tool_call_limit=0)
+            events = self.finish()
+            self.stop(self.proc)
+            usage = events[-1]["usage"]
+            requests = [raw for raw, _ in self.server.requests[begin:]]
+            self.assertEqual(len(requests), 36)
+            self.assertEqual(usage["model_calls"], 36)
+            self.assertEqual(usage["estimated_input_tokens"], sum((len(r) + 3) // 4 for r in requests))
+            self.assertLessEqual(usage["estimated_input_tokens"] + usage["estimated_output_tokens"], budget)
+            self.assertTrue(all((len(r) + 3) // 4 + 1024 <= context for r in requests))
+            history = json.loads(requests[34])["messages"]
+            calls = [m["tool_calls"][0]["id"] for m in history if m["role"] == "assistant"]
+            results = [m for m in history if m["role"] == "tool"]
+            self.assertEqual(calls, [f"read_{i}" for i in range(34)])
+            self.assertEqual([m["tool_call_id"] for m in results], calls)
+            first, last = [json.loads(m["content"]) for m in (results[0], results[-1])]
+            self.assertTrue(first["truncated"])
+            self.assertEqual(len(first["lines"]), 1)
+            receipts = [e["result"] for e in events if e["type"] == "tool_finished"]
+            self.assertEqual(len(receipts), 35)
+            self.assertGreater(len(receipts[0]["lines"]), 1)
+            self.assertEqual(last["lines"], [row["text"] for row in receipts[33]["lines"]])
+            self.assertEqual(receipts[34]["hits"][0]["number"], 37732)
+
+    def test_hidden_terminal_request_gets_at_most_one_text_only_report(self):
+        self.profile.update(context_tokens=16384, features=["read", "replay"])
+        (self.work / "evidence.txt").write_text("verified")
+        leaked = text('<atem:function_calls><atem:invoke name="shell">hidden</atem:invoke>')
+        for cap, budget, response, reason in [
+            (0, 3000, text("Found evidence.txt."), "complete"),
+            (1, 16384, leaked, "paused"),
+        ]:
+            self.profile["limits"] = dict(run_tokens=budget)
+            self.state = self.root / f"report-{cap}"
+            self.open()
+            begin = len(self.server.requests)
+            self.server.replies.put(event({"reasoning_content": "private-thought"}) +
+                                    tool("list", '{"path":"."}'))
+            self.server.replies.put(leaked)
+            self.server.replies.put(response)
+            self.submit("Check files", tool_call_limit=cap)
+            events = self.finish(reason)
+            self.stop(self.proc)
+            self.assertEqual(events[-1]["usage"]["model_calls"], 3)
+            self.assertEqual(events[-1]["usage"]["reported_input_tokens"], 84)
+            self.assertEqual(sum(e["type"] == "tool_started" for e in events), 1)
+            _, final, report = [json.loads(r) for r, _ in self.server.requests[begin:]]
+            self.assertNotIn("tools", final)
+            self.assertNotIn("tools", report)
+            self.assertIn("private-thought", json.dumps(final))
+            self.assertFalse(any(m["role"] in ("assistant", "tool") for m in report["messages"]))
+            self.assertEqual(report["messages"][-1]["content"], "Check files")
+            self.assertIn("evidence.txt", report["messages"][-2]["content"])
+            self.assertNotIn("evidence.txt", report["messages"][0]["content"])
+            self.assertIn("Tool call limit" if cap else "Run token budget", json.dumps(events))
+            for secret in ["private-thought", "atem:", "hidden"]:
+                self.assertNotIn(secret, json.dumps([report, events]))
+
+    def test_terminal_report_respects_step_output_and_run_limits(self):
+        for i, limits in enumerate([dict(steps=2), dict(output_bytes=170), dict(run_tokens=3000)]):
+            self.profile.update(context_tokens=16384, limits=limits)
+            self.state = self.root / f"limited-{i}"
+            self.open()
+            self.server.replies.put(tool("list", '{"path":"."}'))
+            leaked = text("<tool_call>hidden</tool_call>")
+            if "run_tokens" in limits:
+                # Actual prompt usage can leave too little for another request.
+                leaked = leaked.replace('"prompt_tokens":42', '"prompt_tokens":2500')
+            self.server.replies.put(leaked)
+            self.submit(tool_call_limit=1)
+            events = self.finish("paused")
+            self.assertEqual(events[-1]["usage"]["model_calls"], 2)
+            self.assertNotIn("hidden", json.dumps(events))
+            self.stop(self.proc)
 
     def test_seven_read_windows_leave_room_for_answer(self):
         lines = [f"let value_{i:03} = inputs[{i:03}];" for i in range(224)]
@@ -620,7 +718,10 @@ class TestProvider(Fixture):
                 first = prompts[0]["content"]
                 self.assertIn("reported_shell", first)
                 self.assertIn("logical_cores", first)
-                self.assertTrue(prompts[1]["content"].startswith(first))
+                snapshot = first[first.index("Worker host snapshot"):]
+                self.assertIn(snapshot, prompts[1]["content"])
+                self.assertIn("Use only currently offered tools", first)
+                self.assertNotIn("Use only currently offered tools", prompts[1]["content"])
             self.assertNotIn("reported_shell", json.dumps(events))
             self.stop(self.proc)
         for file in self.state.iterdir():

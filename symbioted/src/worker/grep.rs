@@ -3,7 +3,6 @@
 use super::*;
 use crate::protocol::GrepHit;
 
-const FILE_BYTES: u64 = 512 * 1024;
 const ENTRIES: usize = 4096;
 const DEPTH: u8 = 24;
 const HITS: usize = 16;
@@ -87,17 +86,25 @@ impl Scan<'_> {
     }
 
     fn search(&mut self, file: File, size: u64, path: &str) -> Result<()> {
+        // A single large source file may use the remaining scan budget.
+        // Stop early on binary data so it cannot crowd out later files.
         let mut data = Vec::new();
-        file.take(FILE_BYTES.min(self.bytes))
-            .read_to_end(&mut data)?;
-        self.bytes -= data.len() as u64;
+        let mut file = file.take(self.bytes);
+        while self.bytes > 0 {
+            let start = data.len();
+            let n = file.by_ref().take(512 * 1024).read_to_end(&mut data)?;
+            self.bytes -= n as u64;
+            if data[start..].contains(&0) {
+                return Ok(());
+            }
+            if n == 0 || data.len() as u64 >= size {
+                break;
+            }
+        }
         if data.len() as u64 != size {
             self.truncated = true;
             // A partial line is never evidence of a match.
             data.truncate(data.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
-        }
-        if data.contains(&0) {
-            return Ok(());
         }
         let Ok(text) = std::str::from_utf8(&data) else {
             return Ok(());
@@ -144,6 +151,28 @@ mod tests {
                 query: "needle".into(),
             },
         })
+    }
+
+    #[test]
+    fn recursive_search_reaches_late_lines_within_the_shared_scan_budget() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut data = "theorem example : True := by trivial\n".repeat(37_731);
+        data.push_str("needle\n");
+        fs::write(root.join("Challenge.lean"), &data)?;
+        let worker = Worker::open(root)?;
+        assert!(matches!(grep(&worker, "."),
+            ToolResult::Grep { hits, truncated: false }
+            if hits.len() == 1 && hits[0].number == 37_732));
+
+        // A partial line at the aggregate boundary cannot supply a hit.
+        let mut bounded = vec![b'x'; SCAN_BYTES as usize - data.len() - 6];
+        bounded.extend_from_slice(b"needle continued\nneedle\n");
+        fs::write(root.join("later"), bounded)?;
+        assert!(matches!(grep(&worker, "."),
+            ToolResult::Grep { hits, truncated: true }
+            if hits.len() == 1 && hits[0].number == 37_732));
+        Ok(())
     }
 
     #[test]

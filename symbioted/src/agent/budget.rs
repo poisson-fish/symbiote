@@ -1,12 +1,61 @@
 //! Admission is based on rendered input, independently of transport framing.
 //! New actions must leave space to report their results.
 use super::*;
+use std::borrow::Cow;
 
 const ANSWER: &str = "\nNo more tools. Answer the user now using only the available evidence. \
     Summarize findings and unfinished work. Do not request or simulate calls, print tool markup \
     or promise further actions.";
 const MIN_REPLY: u64 = 128;
 const MIN_OUTPUT: usize = 128;
+
+// Use the worker's existing partial-preview representation. Keep every
+// action, vendor continuation, result type and first row. In particular,
+// never turn a match into an empty result or shorten an effect receipt.
+fn shorten(result: &mut ToolResult) {
+    fn first<T>(rows: &mut Vec<T>, truncated: &mut bool) {
+        if rows.len() > 1 {
+            rows.truncate(1);
+            *truncated = true;
+        }
+    }
+    match result {
+        ToolResult::Read { lines, truncated } => first(lines, truncated),
+        ToolResult::Grep { hits, truncated } => first(hits, truncated),
+        ToolResult::List { entries, truncated } => first(entries, truncated),
+        _ => (),
+    }
+}
+
+// Try the smallest view first, then binary-search for the longest recent
+// suffix that fits. Only shorten previous file previews in the model view.
+// Keep the latest evidence and the original observations for cycle checks.
+fn compact(
+    request: &ModelRequest,
+    fit: impl Fn(&mut ModelRequest) -> Result<Option<u64>>,
+) -> Result<Option<(ModelRequest, u64)>> {
+    let mut best = None;
+    let mut low = 1;
+    let mut high = request.observations.len().saturating_sub(1);
+    while low <= high {
+        let count = if best.is_none() {
+            high
+        } else {
+            low.midpoint(high)
+        };
+        let mut view = request.clone();
+        for observation in &mut view.observations[..count] {
+            shorten(&mut observation.result);
+        }
+        if let Some(tokens) = fit(&mut view)? {
+            best = Some((view, tokens));
+            high = count - 1;
+        } else {
+            low = count + 1;
+        }
+    }
+    Ok(best)
+}
 
 pub(super) fn input(
     provider: &dyn Provider,
@@ -20,6 +69,91 @@ pub(super) fn input(
     )
 }
 
+pub(super) struct Step<'a> {
+    pub request: Cow<'a, ModelRequest>,
+    pub input: u64,
+    pub closing: Option<&'static str>,
+}
+
+// The run budget covers both the tool request and its follow-up. Context
+// and transport limits apply to each request separately.
+pub(super) fn next<'a>(
+    provider: &dyn Provider,
+    request: &'a mut ModelRequest,
+    remaining: u64,
+    mut closing: Option<&'static str>,
+    compact_history: impl FnOnce() -> Option<String>,
+    finish_prompt: impl FnOnce(&mut String),
+) -> Result<Option<Step<'a>>> {
+    let context = provider.limits().context_tokens;
+    let available = context.min(remaining);
+    let working = if request.tools.is_empty() || closing.is_some() {
+        available
+    } else {
+        context.min(remaining / 2)
+    };
+    let mut cost = input(provider, request, working)?;
+    if cost.is_none()
+        && !request.history.is_empty()
+        && let Some(history) = compact_history()
+    {
+        request.history = history;
+        cost = input(provider, request, working)?;
+    }
+    if !request.tools.is_empty() && closing.is_none() && cost.is_none() {
+        if let Some((shorter, input)) = compact(request, |view| input(provider, view, working))? {
+            return Ok(Some(Step {
+                request: Cow::Owned(shorter),
+                input,
+                closing: None,
+            }));
+        }
+        closing = Some(if !provider.fits_transport(request) {
+            "The provider request reached the transport size limit."
+        } else if working < context {
+            "Run token budget too low for another tool and an answer."
+        } else {
+            "Context window too small for another tool request."
+        });
+    }
+    if closing.is_some() && !request.tools.is_empty() {
+        finish_prompt(&mut request.instruction);
+        cost = answer(provider, request, available)?;
+    }
+    Ok(cost.map(|input| Step {
+        request: Cow::Borrowed(request),
+        input,
+        closing,
+    }))
+}
+
+// A completed, entirely hidden final reply can be replaced once with a
+// standalone text report. No tool schemas, tool turns, private continuation
+// or failed response text are part of this request.
+pub(super) fn report(
+    provider: &dyn Provider,
+    previous: &ModelRequest,
+    available: u64,
+    output_left: usize,
+) -> Result<Option<ModelRequest>> {
+    if !previous.tools.is_empty()
+        || previous.observations.is_empty()
+        || output_left < MIN_OUTPUT.min(provider.limits().available_bytes(0))
+    {
+        return Ok(None);
+    }
+    let prepare = |request: &mut ModelRequest| {
+        profile::text_evidence(request)?;
+        request.instruction.push_str(" Write a plain-language report from the recorded results. If the evidence is incomplete, explain what is still unknown.");
+        fit_reply(provider, request, available)
+    };
+    let mut request = previous.clone();
+    if prepare(&mut request)?.is_some() {
+        return Ok(Some(request));
+    }
+    Ok(compact(previous, prepare)?.map(|(report, _)| report))
+}
+
 // Keep the full reply allowance when possible. A short final report is still
 // useful when the original allowance no longer fits the cumulative budget.
 pub(super) fn answer(
@@ -29,6 +163,13 @@ pub(super) fn answer(
 ) -> Result<Option<u64>> {
     let mut final_request = request.clone();
     let cost = fit_answer(provider, &mut final_request, available)?;
+    if cost.is_none()
+        && let Some((shorter, tokens)) =
+            compact(request, |view| fit_answer(provider, view, available))?
+    {
+        *request = shorter;
+        return Ok(Some(tokens));
+    }
     if cost.is_none() && request.observations.len() > 1 && provider.can_trim_observations() {
         // Drop only complete, older file-read pairs from this model view.
         // Keep the latest evidence, all effects, and any source of a handle.
@@ -64,6 +205,14 @@ fn fit_answer(
     provider.prepare_answer(request)?;
     request.tools.clear();
     request.instruction.push_str(ANSWER);
+    fit_reply(provider, request, available)
+}
+
+fn fit_reply(
+    provider: &dyn Provider,
+    request: &mut ModelRequest,
+    available: u64,
+) -> Result<Option<u64>> {
     let tokens = estimate(provider.input_bytes(request)?);
     let room = available.saturating_sub(tokens);
     if room < MIN_REPLY.min(request.reply_tokens) {
@@ -138,6 +287,44 @@ mod tests {
                 truncated: false,
             },
         }
+    }
+
+    #[test]
+    fn frame_pressure_shortens_only_the_oldest_needed_preview() -> Result<()> {
+        struct Framed(usize);
+        impl Provider for Framed {
+            fn fits_transport(&self, request: &ModelRequest) -> bool {
+                serde_json::to_vec(request).unwrap().len() <= self.0
+            }
+            fn can_trim_observations(&self) -> bool {
+                false // All call/result pairs must survive.
+            }
+            fn stream(&self, _: &ModelRequest) -> Result<Stream> {
+                panic!("sizing must not call the provider")
+            }
+        }
+        let mut request = example()?;
+        request.tools.push("list".into());
+        let list = |name: &str| Observation {
+            action: Tool::List { path: name.into() },
+            result: ToolResult::List {
+                entries: vec!["first".into(), "second".into()],
+                truncated: false,
+            },
+        };
+        request.observations = vec![list("a"), list("b"), list("c")];
+        let original = serde_json::to_vec(&request)?;
+        let frame = Framed(original.len() - 1);
+        let step = next(&frame, &mut request, 16384, None, || None, |_| panic!())?.unwrap();
+        assert!(step.closing.is_none());
+        assert!(frame.fits_transport(&step.request));
+        assert_eq!(step.request.observations.len(), 3);
+        assert!(matches!(&step.request.observations[0].result,
+            ToolResult::List {entries, truncated:true} if entries == &["first"]));
+        assert_eq!(step.request.observations[1].result, list("b").result);
+        assert_eq!(step.request.observations[2].result, list("c").result);
+        assert_eq!(serde_json::to_vec(&request)?, original);
+        Ok(())
     }
 
     #[test]
