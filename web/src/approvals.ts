@@ -45,7 +45,7 @@ export function timeLeft(seconds: number) {
   return Math.max(seconds, 0) + "s left"
 }
 export type SaveSettings = (settings: ApprovalSettings, confirmTurbo: boolean) => Promise<void>
-export type Selection = { version: number; profile: Profile }
+export type Selection = { version: number; profile: Profile; turboUntil?: number }
 export const defaults = (): ApprovalSettings => ({
   default: "restricted",
   version: 0,

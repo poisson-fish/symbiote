@@ -12,6 +12,7 @@ export interface Account {
   segments: string[]
   csrf: string
   confirmActions?: boolean
+  verifiedTurbo?: boolean
 }
 export interface Model {
   subscription?: string
@@ -220,6 +221,7 @@ export interface Connection {
   share(session: string, actor: string, role: string): Promise<void>
   open(route: Route): Promise<string>
   chooseApproval(session: string, expected: number, profile: Profile): Promise<Selection>
+  lockTurbo?(session: string): Promise<void>
   saveApprovals(settings: ApprovalSettings, confirmTurbo: boolean): Promise<ApprovalSettings>
   send(
     session: string,

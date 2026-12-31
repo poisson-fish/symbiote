@@ -22,6 +22,7 @@ use tokio_rustls::{
     rustls::{ServerConfig, version::TLS13},
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
+use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -220,22 +221,44 @@ struct Call {
     destination: Option<String>,
 }
 
+enum Verification {
+    None,
+    Change,
+    Review(protocol::SessionId, protocol::RunId, protocol::CallId),
+}
+
 impl Call {
-    fn requires_confirmation(&self, reviews: &Reviews) -> Result<bool> {
+    fn verification(&self, reviews: &Reviews) -> Result<Verification> {
         Ok(match self.path.split('?').next() {
-            Some("providers" | "share") => true,
-            Some("approval-profile") => serde_json::from_slice::<approvals::Select>(
-                &STANDARD.decode(self.body.as_deref().context("missing approval profile")?)?,
-            )?
-            .requires_confirmation(),
-            Some("command") => matches!(
-                decode::<protocol::Command>(
-                    &STANDARD.decode(self.body.as_deref().context("missing command")?)?
-                )?,
-                protocol::Command::Decide { session, approve: true, .. } if !reviews.active(session)
-            ),
-            _ => false,
+            Some("providers" | "share") => Verification::Change,
+            Some("approval-profile") => {
+                let selection = serde_json::from_slice::<approvals::Select>(
+                    &STANDARD.decode(self.body.as_deref().context("missing approval profile")?)?,
+                )?;
+                if selection.requires_confirmation() {
+                    Verification::Change
+                } else {
+                    Verification::None
+                }
+            }
+            Some("command") => match decode::<protocol::Command>(
+                &STANDARD.decode(self.body.as_deref().context("missing command")?)?,
+            )? {
+                protocol::Command::Decide {
+                    session,
+                    run,
+                    call,
+                    approve: true,
+                } if !reviews.active(session) => Verification::Review(session, run, call),
+                _ => Verification::None,
+            },
+            _ => Verification::None,
         })
+    }
+
+    #[cfg(test)]
+    fn requires_confirmation(&self, reviews: &Reviews) -> Result<bool> {
+        Ok(!matches!(self.verification(reviews)?, Verification::None))
     }
 
     fn request(self, user: &Login, origin: &str) -> Result<Request<Body>> {
@@ -244,7 +267,13 @@ impl Call {
         let path = self.path.split('?').next().unwrap_or_default();
         let post = matches!(
             path,
-            "approval-profile" | "organize" | "share" | "command" | "image" | "providers"
+            "approval-profile"
+                | "lock-turbo"
+                | "organize"
+                | "share"
+                | "command"
+                | "image"
+                | "providers"
         );
         ensure!(
             (post || matches!(path, "discover" | "sessions" | "pending" | "events"))
@@ -300,19 +329,90 @@ type Frames = mpsc::Sender<Value>;
 #[derive(Clone)]
 pub(super) struct Confirmed(());
 
-// Owned by one browser-to-agent TLS connection. No cookie, reconnect or
-// second tab inherits a review window. Only a successful positive decision
-// with a fresh proof can open one, and subsequent decisions never renew it.
+const WINDOW: Duration = Duration::from_secs(15 * 60);
+
+// An admitted run keeps only its original grant. A new connection or a
+// later unlock cannot revive it. Management changes invalidate it immediately.
+#[derive(Clone)]
+pub(super) struct Turbo {
+    version: i64,
+    until: tokio::time::Instant,
+    expires_ms: u64,
+    cancelled: CancellationToken,
+    policy: tokio::sync::watch::Receiver<u64>,
+}
+
+impl Turbo {
+    pub(super) fn remaining(&self) -> Duration {
+        if self.cancelled.is_cancelled() || self.policy.has_changed().unwrap_or(true) {
+            return Duration::ZERO;
+        }
+        // Monotonic clocks can pause across system sleep. Bound the window
+        // by wall time too, without allowing a clock rollback to extend it.
+        self.until
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(Duration::from_millis(self.expires_ms.saturating_sub(now())))
+    }
+}
+
+// Each authenticated stream has separate manual and automatic windows.
+// A verified manual decision can never grant automatic execution.
 #[derive(Default, Clone)]
-pub(super) struct Reviews(Arc<std::sync::Mutex<HashMap<Uuid, tokio::time::Instant>>>);
+pub(super) struct Reviews {
+    manual: Arc<std::sync::Mutex<HashMap<Uuid, tokio::time::Instant>>>,
+    turbo: Arc<std::sync::Mutex<HashMap<Uuid, Turbo>>>,
+    closed: CancellationToken,
+}
 
 impl Reviews {
+    pub(super) fn turbo(&self, chat: protocol::SessionId, version: i64) -> Option<Turbo> {
+        self.turbo
+            .lock()
+            .unwrap()
+            .get(&chat.into())
+            .filter(|g| g.version == version && !g.remaining().is_zero())
+            .cloned()
+    }
+
+    pub(super) fn unlock(
+        &self,
+        chat: protocol::SessionId,
+        version: i64,
+        _: Confirmed,
+        policy: tokio::sync::watch::Receiver<u64>,
+    ) -> Turbo {
+        let mut grants = self.turbo.lock().unwrap();
+        grants.retain(|_, g| !g.remaining().is_zero());
+        if let Some(g) = grants.get(&chat.into())
+            && g.version == version
+        {
+            return g.clone();
+        }
+        let grant = Turbo {
+            version,
+            until: tokio::time::Instant::now() + WINDOW,
+            expires_ms: now() + WINDOW.as_millis() as u64,
+            cancelled: self.closed.child_token(),
+            policy,
+        };
+        if let Some(old) = grants.insert(chat.into(), grant.clone()) {
+            old.cancelled.cancel();
+        }
+        grant
+    }
+
+    pub(super) fn lock(&self, chat: protocol::SessionId) {
+        if let Some(grant) = self.turbo.lock().unwrap().remove(&chat.into()) {
+            grant.cancelled.cancel();
+        }
+    }
+
     fn active(&self, chat: protocol::SessionId) -> bool {
         !self.remaining(chat).is_zero()
     }
 
     pub(super) fn remaining(&self, chat: protocol::SessionId) -> Duration {
-        self.0
+        self.manual
             .lock()
             .unwrap()
             .get(&Uuid::from(chat))
@@ -321,12 +421,10 @@ impl Reviews {
     }
 
     pub(super) fn approved(&self, chat: protocol::SessionId, _: Confirmed) {
-        let mut chats = self.0.lock().unwrap();
+        let mut chats = self.manual.lock().unwrap();
         let now = tokio::time::Instant::now();
         chats.retain(|_, until| *until > now);
-        chats
-            .entry(chat.into())
-            .or_insert(now + Duration::from_secs(15 * 60));
+        chats.entry(chat.into()).or_insert(now + WINDOW);
     }
 }
 
@@ -357,6 +455,7 @@ struct Challenge {
     nonce: String,
     proof: oneshot::Receiver<String>,
     key: Arc<hmac::Key>,
+    review: Option<(u64, CancellationToken)>,
 }
 
 impl Challenge {
@@ -367,15 +466,28 @@ impl Challenge {
                 nonce: state::token(),
                 proof,
                 key,
+                review: None,
             },
             send,
         )
     }
 
     async fn verify(self, id: u32, tx: &Frames) -> Result<Confirmed> {
-        tx.send(json!({"id":id,"status":428,"challenge":self.nonce}))
-            .await?;
-        let tag = timeout(Duration::from_secs(90), self.proof).await??;
+        let (expires, resolved) = self.review.unwrap_or((u64::MAX, CancellationToken::new()));
+        let remaining =
+            Duration::from_millis(expires.saturating_sub(now())).min(Duration::from_secs(90));
+        ensure!(
+            !remaining.is_zero() && !resolved.is_cancelled(),
+            "review ended"
+        );
+        let tag = tokio::select! {
+            biased;
+            _ = resolved.cancelled() => bail!("review ended"),
+            result = timeout(remaining, async {
+                tx.send(json!({"id":id,"status":428,"challenge":self.nonce})).await?;
+                Ok::<_,anyhow::Error>(self.proof.await?)
+            }) => result??,
+        };
         ensure!(tag.len() == 44, "invalid confirmation");
         hmac::verify(&self.key, self.nonce.as_bytes(), &STANDARD.decode(tag)?)
             .map_err(|_| anyhow::anyhow!("invalid confirmation"))?;
@@ -399,7 +511,7 @@ impl Operation {
     ) -> Result<()> {
         let confirmed = if let Some(challenge) = challenge {
             let Ok(marker) = challenge.verify(id, &tx).await else {
-                tx.send(json!({"id":id,"status":403,"error":"Confirmation failed or expired","end":true})).await?;
+                tx.send(json!({"id":id,"status":410,"error":"Confirmation failed or expired","end":true})).await?;
                 return Ok(());
             };
             Some(marker)
@@ -556,6 +668,7 @@ pub(super) async fn serve(
         "updates_v1": true,
         "management_v1": owner.is_some(),
         "confirm_actions": user.account,
+        "turbo_v1": user.account,
         "desktop": app.manager.managed,
         "managed": app.manager.managed,
         "native_picker": app.manager.native_picker
@@ -574,6 +687,8 @@ pub(super) async fn serve(
     let mut tasks = JoinSet::new();
     let mut pending = HashMap::<u32, Pending>::new();
     let reviews = Reviews::default();
+    // Runs and blocking request handlers may outlive this TLS connection.
+    let _disconnect = reviews.closed.clone().drop_guard();
     let mut last = 0;
     let mut watch = tokio::time::interval(Duration::from_secs(2));
     loop {
@@ -603,7 +718,7 @@ pub(super) async fn serve(
                 }
                 if events {
                     segments=accounts::segments(&db,&user.actor)?;
-                    tx.try_send(json!({"updated":true,"segments":segments}))?;
+                    tx.try_send(json!({"updated":true,"segments":segments,"turbo_locked":true}))?;
                 }
             }
             Some(done)=tasks.join_next()=>{pending.remove(&done??);},
@@ -640,7 +755,7 @@ pub(super) async fn serve(
                     tx.try_send(json!({"id":id,"status":429,"end":true}))?;
                     continue;
                 }
-                let (operation, sensitive) = if let Some(data)=manage{
+                let (operation, verification) = if let Some(data)=manage{
                     let Some(owner)=owner.clone() else{
                         tx.try_send(json!({"id":id,"status":403,"end":true}))?;
                         continue;
@@ -649,27 +764,39 @@ pub(super) async fn serve(
                         tx.try_send(json!({"id":id,"status":400,"end":true}))?;
                         continue;
                     };
-                    let sensitive = cmd.requires_confirmation();
-                    (Operation::Manage(owner, cmd), sensitive)
+                    let verification = if cmd.requires_confirmation() { Verification::Change } else { Verification::None };
+                    (Operation::Manage(owner, cmd), verification)
                 } else {
                     let call:Call=serde_json::from_value(msg)?;
                     debug_assert_eq!(id,call.id);
-                    let sensitive = user.account && call.requires_confirmation(&reviews)?;
+                    let verification = if user.account { call.verification(&reviews)? } else { Verification::None };
                     let mut req=call.request(&user,&app.cfg.origin)?;
                     if user.account {
                         req.extensions_mut().insert(reviews.clone());
+                        if req.uri().path() == "/v1/approval-profile" {
+                            req.extensions_mut().insert(app.manager.changes.subscribe());
+                        }
                     }
                     if let Some(owner) = owner.clone() {
                         req.extensions_mut().insert(owner);
                     }
-                    (Operation::Chat(req), sensitive)
+                    (Operation::Chat(req), verification)
                 };
-                let (challenge,proof) = if sensitive {
+                let (challenge,proof) = if !matches!(verification, Verification::None) {
                     let Some(key)=confirm_key.clone() else {
                         tx.try_send(json!({"id":id,"status":403,"error":"Update Nexus to confirm this action","end":true}))?;
                         continue;
                     };
-                    let (challenge,proof) = Challenge::new(key);
+                    let (mut challenge,proof) = Challenge::new(key);
+                    if let Verification::Review(session, run, call) = verification {
+                        let live = app.live.lock().unwrap().get(&session.to_string()).cloned();
+                        let Some(lifetime) = live.filter(|r| r.run == run && r.client.actor == user.actor)
+                            .and_then(|r| r.review_lifetime(call)) else {
+                            tx.try_send(json!({"id":id,"status":410,"end":true}))?;
+                            continue;
+                        };
+                        challenge.review = Some(lifetime);
+                    }
                     (Some(challenge), Some(proof))
                 } else { (None,None) };
                 let cancel=tokio_util::sync::CancellationToken::new();
@@ -804,6 +931,61 @@ mod tests {
             .is_err()
         );
         Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn turbo_is_scoped_fixed_and_revocable_even_after_run_admission() {
+        let chat = protocol::SessionId::random();
+        let other = protocol::SessionId::random();
+        let reviews = Reviews::default();
+        let disconnect = reviews.closed.clone().drop_guard();
+        let (policy, _) = tokio::sync::watch::channel(0);
+        let unlock = || reviews.unlock(chat, 1, Confirmed(()), policy.subscribe());
+        reviews.approved(other, Confirmed(()));
+        assert!(reviews.turbo(other, 1).is_none());
+        let first = unlock();
+        assert!(!reviews.active(chat));
+        assert!(reviews.turbo(chat, 1).is_some());
+        assert!(reviews.turbo(chat, 2).is_none());
+        assert!(reviews.turbo(other, 1).is_none());
+        assert!(Reviews::default().turbo(chat, 1).is_none());
+        tokio::time::advance(Duration::from_secs(899)).await;
+        assert_eq!(unlock().remaining(), Duration::from_secs(1));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(reviews.turbo(chat, 1).is_none());
+        let second = unlock();
+        assert!(first.remaining().is_zero());
+        reviews.lock(chat);
+        assert!(second.remaining().is_zero());
+        let third = unlock();
+        policy.send_replace(1);
+        assert!(third.remaining().is_zero());
+        let fourth = unlock();
+        assert!(!fourth.remaining().is_zero());
+        drop(disconnect);
+        assert!(fourth.remaining().is_zero());
+        assert!(unlock().remaining().is_zero());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn live_review_ends_verification_on_resolution_or_deadline() {
+        let key = Arc::new(hmac::Key::new(hmac::HMAC_SHA256, &[1; 32]));
+        for (limit, cancel) in [(30_000, false), (u64::MAX, false), (u64::MAX, true)] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let (mut challenge, proof) = Challenge::new(key.clone());
+            let resolved = CancellationToken::new();
+            challenge.review = Some((now().saturating_add(limit), resolved.clone()));
+            let start = tokio::time::Instant::now();
+            let task = tokio::spawn(async move { challenge.verify(1, &tx).await });
+            assert_eq!(rx.recv().await.unwrap()["status"], 428);
+            if cancel {
+                resolved.cancel();
+            }
+            assert!(task.await.unwrap().is_err());
+            let expected = if cancel { 0 } else { limit.min(90_000) };
+            assert!(start.elapsed().as_millis().abs_diff(expected.into()) < 100);
+            assert!(proof.send(String::new()).is_err());
+        }
     }
 
     #[tokio::test(start_paused = true)]

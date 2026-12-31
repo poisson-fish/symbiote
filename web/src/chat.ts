@@ -71,8 +71,7 @@ export function createChat(
   const spaces = () => library().collections
   const session = createMemo(() => sessions().find((s) => s.session === id()))
   const approval = createMemo<Profile>(
-    () =>
-      session()?.approval?.profile ?? (id() ? "restricted" : (draftApproval() ?? byId(approvalSettings()))),
+    () => session()?.approval?.profile ?? draftApproval() ?? (id() ? "restricted" : byId(approvalSettings())),
   )
   const targets = createMemo(() => chatTargets(data()))
   const workers = createMemo(() => targets().filter((w) => w !== data()?.chat_only))
@@ -408,11 +407,26 @@ export function createChat(
     setLibrary((prev) => ({
       ...prev,
       sessions: prev.sessions.map((item) =>
-        item.session === selected && (item.approval?.version ?? 0) < approval.version
+        item.session === selected &&
+        ((item.approval?.version ?? 0) < approval.version ||
+          (item.approval?.version === approval.version && approval.turboUntil !== undefined))
           ? { ...item, approval }
           : item,
       ),
     }))
+  }
+  async function lockTurbo() {
+    if (!connection.lockTurbo || !ready() || savingProfile() || !id()) return
+    const epoch = version
+    setSavingProfile(true)
+    try {
+      await connection.lockTurbo(id())
+      if (version === epoch) void reload()
+    } catch {
+      if (version === epoch) setError("Could not confirm Turbo was locked. Reload this tab to disconnect.")
+    } finally {
+      if (version === epoch) setSavingProfile(false)
+    }
   }
   async function chooseApproval(next: Profile) {
     if (!supportsProfiles() || blocked() || active() || chatOnly()) return
@@ -476,12 +490,16 @@ export function createChat(
         : undefined
     let approvalVersion = session()?.approval?.version
     let selected = id()
+    let submitted = false
     setError("")
     setSending(true)
     try {
       if (!selected) {
         selected = await connection.open(routeValue)
         if (epoch !== version) return
+        // Opening the empty session precedes verification. If it is
+        // cancelled, retain the draft choice without claiming it was saved.
+        setDraftApproval(desired)
         setId(selected)
         if (group())
           await connection.change({
@@ -493,11 +511,16 @@ export function createChat(
           })
       }
       if (epoch !== version) return
-      if (desired && approvalVersion === undefined) {
-        const saved = await connection.chooseApproval(selected, 0, desired)
+      const unlock =
+        account.verifiedTurbo &&
+        desired === "turbo" &&
+        (session()?.approval?.turboUntil ?? 0) <= performance.now()
+      if (desired && (approvalVersion === undefined || unlock)) {
+        const saved = await connection.chooseApproval(selected, approvalVersion ?? 0, desired)
         if (epoch !== version) return
         approvalVersion = saved.version
       }
+      submitted = true
       await connection.send(
         selected,
         message,
@@ -514,7 +537,11 @@ export function createChat(
       }
       return true
     } catch (e) {
-      if (epoch === version) setError((e as Error).message + " Check session history before resending.")
+      if (epoch === version)
+        setError(
+          (e as Error).message +
+            (submitted ? " Check session history before resending." : " Message not sent."),
+        )
     } finally {
       if (epoch === version) {
         setSending(false)
@@ -530,8 +557,13 @@ export function createChat(
     setError("")
     try {
       await connection.action(id(), approve)
-    } catch {
-      if (epoch === version) setError("Action unavailable or changed. Refresh to check its outcome.")
+    } catch (e) {
+      if (epoch === version) {
+        setError(e instanceof Error ? e.message : "Check the current action and its outcome.")
+        // The parser consumed the review when creating the decision. Reopen
+        // only the read stream to revalidate any still-live request.
+        if (approve !== undefined) void reload()
+      }
     } finally {
       if (epoch === version) setBusy(false)
     }
@@ -648,6 +680,7 @@ export function createChat(
     approvalSettings,
     supportsProfiles,
     chooseApproval,
+    lockTurbo,
     saveApprovals,
     async inspect(worker: string, key: string) {
       const source = workers().find((w) => w.worker === worker)
@@ -686,8 +719,16 @@ export function createChat(
         if (version === epoch) void reload()
       }
     },
-    gatewayUpdated: (next: string[]) => {
+    gatewayUpdated: (next: string[], turboLocked = false) => {
       account.segments = next
+      // Active turns keep their stream open during a management change.
+      if (turboLocked)
+        setLibrary((prev) => ({
+          ...prev,
+          sessions: prev.sessions.map((s) =>
+            s.approval?.turboUntil ? { ...s, approval: { ...s.approval, turboUntil: undefined } } : s,
+          ),
+        }))
       if (!next.includes(segment())) {
         if (segment()) {
           clearChat()

@@ -66,6 +66,13 @@ struct Pending {
     action: Action,
     review: Review,
     expires: u64,
+    resolved: tokio_util::sync::CancellationToken,
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.resolved.cancel();
+    }
 }
 
 // Only the execution boundary can introduce an uncertain side effect.
@@ -122,6 +129,7 @@ pub(super) struct Live {
     remote: Option<Arc<super::provider::Remote>>,
     automatic_tools: bool,
     nexus_account: bool,
+    turbo: Option<hosted::Turbo>,
     approval_profile: ApprovalProfile,
     profiled: bool,
     provider_approval: ApprovalMode,
@@ -199,6 +207,7 @@ impl Tools for Live {
 }
 
 pub(super) struct TurnOptions {
+    pub reviews: Option<hosted::Reviews>,
     pub tool_call_limit: Option<u32>,
     pub version: Option<i64>,
     pub timeout_seconds: Option<u32>,
@@ -294,11 +303,20 @@ pub(super) fn submit(
     ensure!(live.len() < 32, "busy");
     let mut prompt = None;
     let mut approval_profile = None;
+    let mut turbo = None;
     let mut timeout = options.timeout_seconds;
     let mut tool_call_limit = options.tool_call_limit;
     let event = match store.submit_checked(request, |db, run| {
         Scope::load(db, &client, id, true)?;
         approval_profile = super::approvals::pin(db, &client, id, run, options.version)?;
+        // A saved selection is shared by this actor's clients. A live
+        // authorization belongs only to the stream submitting this turn.
+        if nexus_account
+            && approval_profile == Some(ApprovalProfile::Preset(Preset::Turbo))
+            && let (Some(reviews), Some(version)) = (&options.reviews, options.version)
+        {
+            turbo = reviews.turbo(id, version);
+        }
         // Hosted clients supply the Nexus preference. Direct and terminal
         // clients inherit the account setting on the gateway.
         if timeout.is_none() || tool_call_limit.is_none() {
@@ -367,6 +385,7 @@ pub(super) fn submit(
         remote,
         automatic_tools,
         nexus_account,
+        turbo,
         profiled: approval_profile.is_some(),
         approval_profile: approval_profile.unwrap_or(ApprovalProfile::Preset(Preset::Unrestricted)),
         provider_approval,
@@ -676,6 +695,22 @@ impl Live {
             tool_policy::can_approve(rights, tool.name())
         }
     }
+    pub(super) fn review_lifetime(
+        &self,
+        call: CallId,
+    ) -> Option<(u64, tokio_util::sync::CancellationToken)> {
+        let pending = self.pending.lock().unwrap();
+        let p = pending.as_ref()?;
+        (p.call == call && p.expires > now() && !self.cancel.load(Ordering::Acquire))
+            .then(|| (p.expires, p.resolved.clone()))
+    }
+
+    fn turbo_active(&self) -> bool {
+        self.turbo
+            .as_ref()
+            .is_some_and(|g| !g.remaining().is_zero())
+    }
+
     pub fn pending(&self, db: &Connection, c: &Client) -> Option<Reply> {
         let p = self.pending.lock().unwrap();
         let p = p.as_ref()?;
@@ -807,26 +842,27 @@ impl Live {
         run_deadline: &mut Instant,
         deadline: &mut Instant,
     ) -> Result<bool> {
-        let db = open(&self.dir)?;
+        let mut db = open(&self.dir)?;
         ensure!(
             self.can_review(&self.check(Some(&a.tool))?, &a.tool),
             "no approval grant"
         );
-        // A session preference, even Turbo, cannot authorize side effects
-        // for a Nexus account. This also covers image submissions and edits
-        // of earlier turns, regardless of the provider or worker selected.
-        let automatic = !self.nexus_account
-            && (self.approval_profile.rule(a.tool.name()) == Rule::Auto
+        // Acquire the writer before checking the deadline. A grant can
+        // expire during worker preparation or while waiting on SQLite.
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let automatic = if self.nexus_account {
+            a.no_prompt && self.turbo_active()
+        } else {
+            self.approval_profile.rule(a.tool.name()) == Rule::Auto
                 || (matches!(a.tool, Tool::EditPrompt { .. })
                     && self.prompt.automatic()
                     && self.approval_profile.rule("edit_prompt") == Rule::Configured)
                 || a.approval == ApprovalMode::Unattended
-                || (a.approval == ApprovalMode::Task
-                    && self.task_approved.load(Ordering::Acquire)));
+                || (a.approval == ApprovalMode::Task && self.task_approved.load(Ordering::Acquire))
+        };
         let source = if automatic { "-automatic" } else { "" };
         // Publish an automatic decision atomically. A browser must never
         // see a reviewable pending proposal for an unattended action.
-        let tx = db.unchecked_transaction()?;
         let proposed = now();
         let start = Instant::now();
         ensure!(start < *deadline, "review preparation timed out");
@@ -843,6 +879,7 @@ impl Live {
                 proposed as i64,expires as i64
             ])?;
         if automatic {
+            ensure!(!self.nexus_account || self.turbo_active(), "Turbo ended");
             let approved = Store::decide_on(&tx, self.scope.id, self.run, call, "approved")?;
             tx.commit()?;
             return Ok(approved);
@@ -854,6 +891,7 @@ impl Live {
             action: a.clone(),
             review: review.clone(),
             expires,
+            resolved: tokio_util::sync::CancellationToken::new(),
         });
         while guard.is_some() {
             let remaining = expires.saturating_sub(now());
@@ -904,11 +942,14 @@ impl Live {
         let mut deadline = (*run_deadline).min(Instant::now() + Duration::from_secs(60));
         let rule = self.approval_profile.rule(tool.name());
         let mut action = Action {
-            no_prompt: !self.nexus_account
-                && (matches!(
+            no_prompt: if self.nexus_account {
+                self.turbo_active()
+            } else {
+                matches!(
                     self.approval_profile,
                     ApprovalProfile::Preset(Preset::Turbo)
-                ) || (rule == Rule::Auto && tool.effect() != Effect::Read)),
+                ) || (rule == Rule::Auto && tool.effect() != Effect::Read)
+            },
             actor: self.client.actor.clone(),
             client: self.client.id.clone(),
             segment: self.client.segment.clone(),

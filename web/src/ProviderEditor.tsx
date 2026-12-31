@@ -520,9 +520,11 @@ export function ProviderEditor(p: { chat: Chat }) {
                   </label>
                 </Show>
                 <p class="text-xs leading-5 text-muted">
-                  {c.account.confirmActions
-                    ? "Nexus requires confirmation for each edit, test, command and web request, even with Turbo."
-                    : "Turbo and custom approval profiles can approve enabled actions automatically, including commands set to ask every time."}
+                  {c.account.verifiedTurbo
+                    ? "Verified Turbo auto-approves enabled actions for 15 minutes, even with Ask every time. Other Nexus profiles require manual review."
+                    : c.account.confirmActions
+                      ? "This agent requires confirmation for each edit, test, command and web request, even with Turbo."
+                      : "Turbo and custom approval profiles can approve enabled actions automatically, including commands set to ask every time."}
                 </p>
                 <label class="flex items-center gap-2">
                   <input
@@ -602,11 +604,20 @@ export function ProviderEditor(p: { chat: Chat }) {
                       {machineWide()
                         ? "Also enable access in the workspace’s tool settings."
                         : "Requires gateway configuration and workspace grants."}{" "}
-                      {c.account.confirmActions ? "Confirm each web request in Nexus." : "Turbo and custom profiles can send requests automatically."}
+                      {c.account.verifiedTurbo
+                        ? "Verified Turbo can send web requests automatically."
+                        : c.account.confirmActions
+                          ? "Confirm each web request in Nexus."
+                          : "Turbo and custom profiles can send requests automatically."}
                     </p>
                     <Show when={webTools().includes("web_search") || spec?.web_search}>
                       <label class="flex items-center gap-2">
-                        <input class="!m-0 !size-4" type="checkbox" name="web_search" checked={spec?.web_search} />
+                        <input
+                          class="!m-0 !size-4"
+                          type="checkbox"
+                          name="web_search"
+                          checked={spec?.web_search}
+                        />
                         Search the web
                       </label>
                     </Show>

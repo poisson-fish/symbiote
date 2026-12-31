@@ -1,5 +1,5 @@
-import type { Audit } from "./approvals.ts"
-import type { Account, Connect, Discovery, Frame, Review, Route } from "./model"
+import type { Audit, Selection } from "./approvals.ts"
+import type { Account, Connect, Discovery, Frame, Library, Review, Route } from "./model"
 
 interface Wasm {
   reserve(len: number): number
@@ -66,6 +66,10 @@ export function chatConnection(
       check()
       if (response.status === 401) expired()
       if (!response.ok) {
+        if (response.status === 410)
+          throw Error(
+            "The request ended or verification expired. Check the current request before approving.",
+          )
         if (path.startsWith("approval-"))
           throw Error("Could not save the approval profile. Refresh to check access and recent changes.")
         if (path === "providers" && response.status === 400)
@@ -80,6 +84,13 @@ export function chatConnection(
         )
       }
       return response
+    }
+    // Display only. The grant never leaves the agent or travels in a turn.
+    function selection(value: Selection & { turbo_ms?: number }): Selection {
+      const { profile, version, turbo_ms } = value
+      return account.verifiedTurbo && profile === "turbo" && turbo_ms && turbo_ms > 0 && turbo_ms <= 900000
+        ? { profile, version, turboUntil: performance.now() + turbo_ms }
+        : { profile, version }
     }
     async function fresh(session: string) {
       const started = performance.now()
@@ -110,7 +121,13 @@ export function chatConnection(
         result.workers.sort((a, b) => (a.label || a.worker).localeCompare(b.label || b.worker))
         return result
       },
-      list: async () => (await api("sessions")).json(),
+      async list() {
+        const library: Library = await (await api("sessions")).json()
+        for (const item of library.sessions) {
+          if (item.approval) item.approval = selection(item.approval)
+        }
+        return library
+      },
       change: async (change) => (await api("organize", JSON.stringify(change))).json(),
       share: async (session, actor, role) => {
         await api("share", JSON.stringify({ session, actor, role }))
@@ -123,7 +140,15 @@ export function chatConnection(
         return body.session
       },
       async chooseApproval(session, expected, profile) {
-        return (await api("approval-profile", JSON.stringify({ session, expected, profile }))).json()
+        const unlock = account.verifiedTurbo && profile === "turbo"
+        const body = JSON.stringify({ session, expected, profile, ...(unlock && { unlock_turbo: true }) })
+        const saved = selection(await (await api("approval-profile", body)).json())
+        if (unlock && !saved.turboUntil)
+          throw Error("Turbo is locked. Check the current settings and try again.")
+        return saved
+      },
+      async lockTurbo(session) {
+        await api("lock-turbo", JSON.stringify({ session }))
       },
       async saveApprovals(settings, confirm_turbo) {
         return (await api("approval-settings", JSON.stringify({ settings, confirm_turbo }))).json()

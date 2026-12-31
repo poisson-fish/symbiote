@@ -284,7 +284,7 @@ test("scheduled feed renewal keeps the cursor, checks the target again and only 
   assert.deepEqual(frames.at(-1), { clearReview: true, clearReport: true })
 })
 
-test("workspace discovery combines bounded pages from the same host", async (t) => {
+function onlineBrowser(t: import("node:test").TestContext) {
   for (const [key, value] of [
     ["document", { hidden: false }],
     ["navigator", { onLine: true }],
@@ -296,6 +296,41 @@ test("workspace discovery combines bounded pages from the same host", async (t) 
       else Reflect.deleteProperty(globalThis, key)
     })
   }
+}
+
+test("Turbo requests explicit opt-in only with support, and trusts only a live agent receipt", async (t) => {
+  onlineBrowser(t)
+  for (const verifiedTurbo of [false, true]) {
+    let remaining = 60000
+    const connect = chatConnection(
+      { actor: "ari", csrf: "csrf", segments: ["lab"], confirmActions: true, verifiedTurbo },
+      () => assert.fail(),
+      <T>() => ({ after: 0 }) as T,
+      async (url, options) => {
+        const body = JSON.parse(String(options.body))
+        if (url === "/v1/lock-turbo") {
+          assert.deepEqual(body, { session: "one" })
+          remaining = 0
+          return new Response(null, { status: 204 })
+        }
+        assert.equal(url, "/v1/approval-profile")
+        assert.equal(body.unlock_turbo, verifiedTurbo && body.profile === "turbo" ? true : undefined)
+        return Response.json({ profile: body.profile, version: 2, turbo_ms: remaining })
+      },
+    )
+    const chat = connect("lab", new AbortController().signal)
+    assert.equal((await chat.chooseApproval("one", 1, "restricted")).turboUntil, undefined)
+    const saved = await chat.chooseApproval("one", 2, "turbo")
+    assert.equal(!!saved.turboUntil, verifiedTurbo)
+    if (verifiedTurbo) {
+      await chat.lockTurbo!("one")
+      await assert.rejects(chat.chooseApproval("one", 2, "turbo"), /Turbo is locked/)
+    }
+  }
+})
+
+test("workspace discovery combines bounded pages from the same host", async (t) => {
+  onlineBrowser(t)
   const connect = chatConnection(
     { actor: "ari", csrf: "csrf", segments: ["lab"] },
     () => assert.fail(),

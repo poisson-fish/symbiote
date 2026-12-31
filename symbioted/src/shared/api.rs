@@ -303,6 +303,7 @@ async fn serve_inner(
         .route("/v1/sessions", get(sessions))
         .route("/v1/providers", post(browser_profiles::change))
         .route("/v1/approval-profile", post(super::approvals::choose))
+        .route("/v1/lock-turbo", post(lock_turbo))
         .route("/v1/approval-settings", post(super::approvals::save))
         .route("/v1/organize", post(super::chat::change))
         .route("/v1/pending", get(pending))
@@ -614,6 +615,7 @@ fn apply(
             runs::Prompt::New(text),
             None,
             runs::TurnOptions {
+                reviews: access.map(|a| a.reviews),
                 version: approval_version,
                 timeout_seconds: approval_timeout_seconds,
                 tool_call_limit,
@@ -634,6 +636,7 @@ fn apply(
             runs::Prompt::Revise(revision),
             None,
             runs::TurnOptions {
+                reviews: access.map(|a| a.reviews),
                 version: approval_version,
                 timeout_seconds: approval_timeout_seconds,
                 tool_call_limit,
@@ -697,6 +700,7 @@ fn apply(
 // One ordinary, bounded submit line followed by a binary PNG. Never put an
 // image, file path or capability in the command protocol or the event store.
 async fn image(State(app): State<Arc<App>>, req: Request) -> Response {
+    let reviews = req.extensions().get::<hosted::Reviews>().cloned();
     let headers = req.headers();
     let Ok((_, c)) = app.client(headers) else {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -752,6 +756,7 @@ async fn image(State(app): State<Arc<App>>, req: Request) -> Response {
             runs::Prompt::New(text),
             Some((&choice, bytes)),
             runs::TurnOptions {
+                reviews,
                 version: approval_version,
                 timeout_seconds: approval_timeout_seconds,
                 tool_call_limit,
@@ -1064,15 +1069,21 @@ fn discovery_page(
 }
 async fn sessions(
     State(app): State<Arc<App>>,
+    reviews: Option<axum::Extension<hosted::Reviews>>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, StatusCode> {
     let (db, c) = app.client(&headers).map_err(|_| StatusCode::UNAUTHORIZED)?;
-    session_list(&app, &db, &c)
+    session_list(&app, &db, &c, reviews.as_deref())
         .map(Json)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
 }
 
-fn session_list(app: &App, db: &Connection, c: &Client) -> Result<Value> {
+fn session_list(
+    app: &App,
+    db: &Connection,
+    c: &Client,
+    reviews: Option<&hosted::Reviews>,
+) -> Result<Value> {
     let tx = db.unchecked_transaction()?;
     let mut catalog = Catalog::new(app, &tx, c)?;
     let mut q = tx.prepare(
@@ -1104,7 +1115,9 @@ fn session_list(app: &App, db: &Connection, c: &Client) -> Result<Value> {
             item["owned"] = json!(scope.owner == c.actor);
             item["latest"] = json!(latest);
             item["generation"] = json!(scope.generation);
-            item["approval"] = json!(super::approvals::current(&tx, c, scope.id)?);
+            item["approval"] = super::approvals::current(&tx, c, scope.id)?
+                .map(|s| s.status(scope.id, reviews))
+                .unwrap_or(Value::Null);
             // Only derive a preview after all the replay checks above.
             let first = next_event(&tx, scope.id, 0)?.and_then(|e| match e.kind {
                 EventKind::User { text, .. } => Some(
@@ -1142,6 +1155,17 @@ fn session_list(app: &App, db: &Connection, c: &Client) -> Result<Value> {
 #[derive(Deserialize)]
 struct SessionQuery {
     session: SessionId,
+}
+
+async fn lock_turbo(
+    reviews: Option<axum::Extension<hosted::Reviews>>,
+    Json(q): Json<SessionQuery>,
+) -> StatusCode {
+    let Some(axum::Extension(reviews)) = reviews else {
+        return StatusCode::FORBIDDEN;
+    };
+    reviews.lock(q.session);
+    StatusCode::NO_CONTENT
 }
 
 async fn pending(

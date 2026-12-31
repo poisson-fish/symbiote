@@ -89,6 +89,10 @@ pub(super) struct Select {
     session: SessionId,
     expected: i64,
     profile: Profile,
+    // Older dashboards only ask to save the profile. Their confirmation
+    // must never silently start automatic execution.
+    #[serde(default)]
+    unlock_turbo: bool,
 }
 
 impl Select {
@@ -120,6 +124,18 @@ impl Select {
 pub(super) struct Selection {
     version: i64,
     profile: Profile,
+}
+
+impl Selection {
+    pub(super) fn status(&self, id: SessionId, reviews: Option<&hosted::Reviews>) -> Value {
+        let mut value = json!(self);
+        if self.profile == Profile::Preset(Preset::Turbo)
+            && let Some(grant) = reviews.and_then(|r| r.turbo(id, self.version))
+        {
+            value["turbo_ms"] = json!(grant.remaining().as_millis() as u64);
+        }
+        value
+    }
 }
 
 pub fn current(db: &Connection, c: &Client, id: SessionId) -> Result<Option<Selection>> {
@@ -210,10 +226,26 @@ fn update<T>(
 pub(super) async fn choose(
     State(app): State<Arc<App>>,
     confirmed: Option<axum::Extension<hosted::Confirmed>>,
+    reviews: Option<axum::Extension<hosted::Reviews>>,
+    policy: Option<axum::Extension<tokio::sync::watch::Receiver<u64>>>,
     headers: HeaderMap,
     Json(data): Json<Select>,
-) -> Result<Json<Selection>, StatusCode> {
-    update(&app, &headers, |db, c| {
+) -> Result<Json<Value>, StatusCode> {
+    let session = data.session;
+    let unlock = data.unlock_turbo;
+    let reviews = reviews.as_deref();
+    let Json(selection) = update(&app, &headers, |db, c| {
+        if unlock {
+            ensure!(
+                data.profile == Profile::Preset(Preset::Turbo)
+                    && c.nexus_account(db)?
+                    && reviews.is_some()
+                    && policy
+                        .as_ref()
+                        .is_some_and(|p| !p.has_changed().unwrap_or(true)),
+                "Turbo unavailable"
+            );
+        }
         if data.requires_confirmation() && c.nexus_account(db)? {
             ensure!(
                 confirmed.is_some(),
@@ -221,7 +253,21 @@ pub(super) async fn choose(
             );
         }
         select(db, c, data)
-    })
+    })?;
+    // Only the committed selection may authorize subsequent runs.
+    if let Some(reviews) = reviews {
+        if unlock {
+            reviews.unlock(
+                session,
+                selection.version,
+                confirmed.ok_or(StatusCode::FORBIDDEN)?.0,
+                policy.ok_or(StatusCode::FORBIDDEN)?.0,
+            );
+        } else {
+            reviews.lock(session);
+        }
+    }
+    Ok(Json(selection.status(session, reviews)))
 }
 
 pub(super) async fn save(
@@ -432,6 +478,7 @@ mod tests {
                     session: id,
                     expected,
                     profile: Profile::Preset(p),
+                    unlock_turbo: false,
                 },
             )
         };

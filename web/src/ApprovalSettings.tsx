@@ -180,7 +180,7 @@ export function ApprovalEditor(props: { nexus?: boolean; settings: ApprovalSetti
                 </strong>
                 <p>
                   {props.nexus
-                    ? "Paired clients can run actions automatically. Nexus account sessions still require confirmation. "
+                    ? "On updated agents, verify once per chat to auto-approve enabled actions for 15 minutes. Independently paired clients can run them automatically without this step. "
                     : "New chats can change files, run commands and send data to external services without asking. "}
                   Host commands can reach files and credentials outside your workspace. Unintended changes,
                   data loss or disclosure are possible.
@@ -203,7 +203,7 @@ export function ApprovalEditor(props: { nexus?: boolean; settings: ApprovalSetti
             <p class="text-xs leading-5 text-muted">
               Existing chats keep their selection and revision.{" "}
               {props.nexus
-                ? "Each edit, command, test and web request needs your approval, even with Turbo. Verify once per chat for 15 minutes of one-click approvals."
+                ? "On updated agents, Turbo runs enabled actions automatically for 15 minutes after verification in that chat. Lock Turbo or reload to stop. Other profiles and older agents still require a click for each permitted change, command, test and web request."
                 : "Turbo skips approval prompts. If a worker requires independent consent, Turbo cannot run that action."}
             </p>
             <Show when={props.settings.approval_timeout_seconds !== undefined}>
@@ -253,9 +253,13 @@ export function ApprovalEditor(props: { nexus?: boolean; settings: ApprovalSetti
                         </Show>
                       </strong>
                       <div class="mt-1 text-xs leading-5 text-muted">
-                        {props.nexus && (p === "turbo" || p === "unrestricted")
-                          ? "Automatic approvals only apply to independently paired clients."
-                          : typeof p === "string" ? descriptions[p] : "Custom · v" + p.revision}
+                        {props.nexus && p === "turbo"
+                          ? "Verify once to auto-approve enabled actions for 15 minutes on this connection."
+                          : props.nexus && p === "unrestricted"
+                            ? "Configured automatic approvals apply only to independently paired clients."
+                            : typeof p === "string"
+                              ? descriptions[p]
+                              : "Custom · v" + p.revision}
                       </div>
                     </div>
                     <button
@@ -345,10 +349,11 @@ export function ApprovalEditor(props: { nexus?: boolean; settings: ApprovalSetti
               )}
             </For>
             <p class="text-xs leading-5 text-muted">
-              {props.nexus ? "Nexus account sessions still require confirmation. " : "Auto-approved actions run without asking. "}
-              Host commands can access files, the network and
-              credentials even when other tools are blocked. Saved changes apply when you next select this
-              profile.
+              {props.nexus
+                ? "In Nexus account chats, custom profiles still require manual review. "
+                : "Auto-approved actions run without asking. "}
+              Host commands can access files, the network and credentials even when other tools are blocked.
+              Saved changes apply when you next select this profile.
             </p>
             <div class="flex gap-2">
               <button

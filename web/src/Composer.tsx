@@ -1,4 +1,4 @@
-import { descriptions, profiles, revisionName, type Profile } from "./approvals"
+import { descriptions, profiles, revisionName, timeLeft, type Profile } from "./approvals"
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js"
 import {
   ArrowUp,
@@ -60,11 +60,13 @@ function Chip(props: { file: Attachment; remove: () => void; disabled: boolean }
 function ProfilePicker(props: { chat: Chat }) {
   const c = props.chat
   const title = (p: Profile) =>
-    c.account.confirmActions && (p === "turbo" || p === "unrestricted" || typeof p !== "string")
-      ? "Nexus requires confirmation for each edit, command, test and web request."
-      : typeof p === "string"
-        ? descriptions[p]
-        : revisionName(p)
+    p === "turbo" && c.account.verifiedTurbo
+      ? "Verify to auto-approve enabled actions in this chat for 15 minutes."
+      : c.account.confirmActions && (p === "turbo" || p === "unrestricted" || typeof p !== "string")
+        ? "Nexus requires confirmation for each edit, command, test and web request."
+        : typeof p === "string"
+          ? descriptions[p]
+          : revisionName(p)
   const key = (p: Profile) => (typeof p === "string" ? revisionName(p) : p.id + ":" + p.revision)
   // An older revision can still be pinned after the template was edited or removed.
   const choices = () => {
@@ -107,6 +109,43 @@ function ProfilePicker(props: { chat: Chat }) {
     </label>
   )
 }
+
+function NexusApprovalStatus({ chat }: { chat: Chat }) {
+  const [seconds, setSeconds] = createSignal(0)
+  createEffect(() => {
+    const until = chat.session()?.approval?.turboUntil
+    if (!until) return void setSeconds(0)
+    const tick = () => setSeconds(Math.max(0, Math.ceil((until - performance.now()) / 1000)))
+    tick()
+    const timer = window.setInterval(tick, 1000)
+    onCleanup(() => clearInterval(timer))
+  })
+  return (
+    <div class="mb-1 flex flex-wrap items-center gap-x-3 px-1 text-xs text-soft">
+      <Show
+        when={chat.approval() === "turbo" && chat.account.verifiedTurbo}
+        fallback={<span>Nexus requires a click for each action that needs approval.</span>}
+      >
+        <Show
+          when={seconds() > 0}
+          fallback={
+            <span>
+              {chat.active()
+                ? "Turbo locked. Review the remaining actions individually."
+                : "Turbo locked. Verify on send to auto-approve actions in this chat for 15 minutes."}
+            </span>
+          }
+        >
+          <span class="text-amber-200">Turbo auto-approval · {timeLeft(seconds())}</span>
+          <button class="underline" type="button" onClick={() => void chat.lockTurbo()}>
+            Lock Turbo
+          </button>
+        </Show>
+      </Show>
+    </div>
+  )
+}
+
 export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") => void }) {
   const c = props.chat
   let input!: HTMLInputElement, field!: HTMLTextAreaElement
@@ -139,6 +178,19 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
   })
   return (
     <div class="column pb-4 md:pb-6">
+      <Show
+        when={
+          c.ready() &&
+          c.account.confirmActions &&
+          c.supportsProfiles() &&
+          c.worker() &&
+          !c.chatOnly() &&
+          !c.history() &&
+          !["restricted", "read_only"].includes(String(c.approval()))
+        }
+      >
+        <NexusApprovalStatus chat={c} />
+      </Show>
       <Show when={c.error()}>
         <div
           role="alert"
