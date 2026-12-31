@@ -654,8 +654,12 @@ impl Run<'_> {
                     &mut emit,
                     if tools_exhausted {
                         "Tool call limit reached. The model returned a tool request as text instead of an answer. This call did not run."
+                    } else if answer_only {
+                        "The model wrote a tool request during the final answer. This call did not run. No tools were available for that reply."
+                    } else if completion.pending.is_some() || completion.rejected.is_some() {
+                        "The provider sent both a structured tool call and tool markup in the message text. This call did not run. Check the model server’s chat template and tool-call parser for duplicate output."
                     } else {
-                        "The model returned a tool request as text. This call did not run. Check the provider’s tool-call parser."
+                        "The provider sent a tool request as plain text. This call did not run. Check that the model server’s tool-call parser returns structured calls (tool_calls or tool_use) separately from progress text."
                     },
                 );
             }

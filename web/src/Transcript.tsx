@@ -26,47 +26,10 @@ import {
 } from "lucide-solid"
 import type { Chat } from "./chat"
 import { CopyButton, Markdown } from "./Markdown"
-import { splitAnswer, type Line, type Review } from "./model"
+import { turns, type Block, type Line, type Review } from "./model"
 import mark from "./mark.png"
 
-type Step = Line | { label: "Progress"; text: string }
-type Turn = {
-  approvals: ApprovalRecord[]
-  change?: ProfileChange
-  request?: Line
-  steps: Step[]
-  notices: Line[]
-  answer?: Line
-  end?: Line
-}
-function turns(lines: Line[]) {
-  const list: Turn[] = []
-  for (const l of lines) {
-    if (l.change) {
-      list.push({ steps: [], notices: [], approvals: [], change: l.change })
-      continue
-    }
-    if (!list.length || l.label === "Request" || list.at(-1)?.change)
-      list.push({ steps: [], notices: [], approvals: [] })
-    const turn = list.at(-1)!
-    if (l.label === "Request") turn.request = l
-    else if (l.label === "Assistant")
-      turn.answer = turn.answer ? { ...l, text: turn.answer.text + l.text } : l
-    else if (l.label === "Run") turn.end = l
-    else if (l.label === "Notice") turn.notices.push(l)
-    else {
-      // The next event identifies the preceding text as a tool preamble.
-      if ((l.label === "Tool" || l.label === "Action" || l.label === "Approval") && turn.answer) {
-        turn.steps.push({ label: "Progress", text: turn.answer.text })
-        turn.answer = undefined
-      }
-      if (l.approval) turn.approvals.push(l.approval)
-      else turn.steps.push(l)
-    }
-  }
-  return list
-}
-function stepName(line: Step) {
+function stepName(line: Line) {
   if (line.label === "Tool") {
     try {
       const input = JSON.parse(line.text)
@@ -79,20 +42,18 @@ function stepName(line: Step) {
   }
   return line.label
 }
-function Activity(props: { turn: Turn; active: boolean; pending: boolean }) {
-  // The audit feed replaces an Action with its approval record.
+function Activity(props: { steps: Line[]; approvals: number; active: boolean; pending: boolean }) {
   const count = () =>
-    props.turn.approvals.length +
-    props.turn.steps.filter((s) => s.label === "Tool" || s.label === "Action").length
-  const last = () => props.turn.steps.at(-1)
+    props.approvals + props.steps.filter((s) => s.label === "Tool" || s.label === "Action").length
+  const last = () => props.steps.at(-1)
   return (
-    <Show when={props.turn.steps.length || (props.active && !props.turn.answer)}>
+    <Show when={props.steps.length || props.active}>
       <details class="activity">
         <summary class="flex w-fit items-center gap-2">
           <Brain size={16} class={props.active ? "animate-pulse text-lilac" : ""} />
           {props.pending
             ? "Waiting for approval"
-            : props.active && !props.turn.answer
+            : props.active
               ? last()?.label === "Tool"
                 ? "Running " + stepName(last()!)
                 : "Thinking…"
@@ -104,7 +65,7 @@ function Activity(props: { turn: Turn; active: boolean; pending: boolean }) {
           <ChevronRight class="chev" size={14} />
         </summary>
         <div class="ml-2 mt-3 space-y-3 border-l border-edge pl-4">
-          <For each={props.turn.steps} fallback={<span>Waiting for the gateway response…</span>}>
+          <For each={props.steps} fallback={<span>Waiting for the gateway response…</span>}>
             {(line) => (
               <article data-kind={line.label}>
                 <div class="flex items-center gap-2 text-sm text-soft capitalize">
@@ -268,6 +229,58 @@ function ApprovalHistory(props: { item: ApprovalRecord; chat: Chat }) {
   )
 }
 
+function TurnBlock(props: { block: Block; chat: Chat; active: boolean }) {
+  const c = props.chat
+  const group = () => (props.block.kind === "activity" ? props.block : undefined)
+  const approvals = () => group()?.approvals ?? []
+  const message = () => (props.block.kind === "message" ? props.block : undefined)
+  return (
+    <>
+      <Show when={group()}>
+        <Activity
+          steps={group()?.steps ?? []}
+          approvals={approvals().length}
+          active={props.active}
+          pending={props.active && !!c.review()}
+        />
+        <Index each={approvals()}>{(item) => <ApprovalHistory chat={c} item={item()} />}</Index>
+        <Show
+          when={
+            props.active &&
+            c.ready() &&
+            c.review() &&
+            !approvals().some((a) => a.call === c.review()?.call)
+          }
+        >
+          <Approval chat={c} review={c.review()!} />
+        </Show>
+      </Show>
+      <Show when={message()?.note}>
+        {(note) => (
+          <details class="activity">
+            <summary class="flex w-fit items-center gap-2">
+              <Brain size={16} />
+              {props.active && !message()?.answer ? "Thinking…" : "Thinking"}
+              <ChevronRight size={14} class="chev" />
+            </summary>
+            <div class="mt-2 border-l border-edge pl-3 whitespace-pre-wrap">{note()}</div>
+          </details>
+        )}
+      </Show>
+      <Show when={message()?.answer}>
+        {(answer) => (
+          <article data-kind="Assistant" class="mb-3.5">
+            <Markdown text={answer()} />
+          </article>
+        )}
+      </Show>
+      <Show when={props.block.kind === "notice" && props.block.text}>
+        {(text) => <p class="my-2 text-sm text-amber-200">{text()}</p>}
+      </Show>
+    </>
+  )
+}
+
 function ProfileEvent(props: { entry: ProfileChange }) {
   return (
     <div
@@ -310,7 +323,7 @@ const chatSuggestions = [
 ]
 export function Transcript(props: { chat: Chat; draft: (text: string) => void; pick: () => void }) {
   const c = props.chat
-  const list = createMemo(() => turns(c.lines()))
+  const list = createMemo(() => turns(c.lines(), c.active()))
   const [bottom, setBottom] = createSignal(true)
   let scroll!: HTMLDivElement
   let anchor: { id: string; offset: number } | undefined
@@ -404,7 +417,10 @@ export function Transcript(props: { chat: Chat; draft: (text: string) => void; p
               </Show>
               <Index each={list()}>
                 {(turn, i) => {
-                  const output = createMemo(() => splitAnswer(turn().answer?.text || ""))
+                  const answer = () => {
+                    const last = turn().blocks.at(-1)
+                    return last?.kind === "message" ? last.answer : ""
+                  }
                   const running = () => i === list().length - 1 && c.active()
                   const reuse = () => props.draft(turn().request?.text || "")
                   const failed = () => turn().end && !turn().end?.text.startsWith("Complete")
@@ -450,49 +466,20 @@ export function Transcript(props: { chat: Chat; draft: (text: string) => void; p
                             </Show>
                           </div>
                           <div class="mt-3 sm:pl-[42px]">
-                            <Activity turn={turn()} active={running()} pending={running() && !!c.review()} />
-                            <Index each={turn().approvals}>
-                              {(item) => <ApprovalHistory chat={c} item={item()} />}
+                            <Index each={turn().blocks}>
+                              {(block, j) => (
+                                <TurnBlock
+                                  block={block()}
+                                  chat={c}
+                                  active={running() && j === turn().blocks.length - 1}
+                                />
+                              )}
                             </Index>
-                            <Show
-                              when={
-                                running() &&
-                                c.ready() &&
-                                c.review() &&
-                                !turn().approvals.some((a) => a.call === c.review()?.call)
-                              }
-                            >
-                              <Approval chat={c} review={c.review()!} />
-                            </Show>
-                            <Show when={output().note}>
-                              {(note) => (
-                                <details class="activity">
-                                  <summary class="flex w-fit items-center gap-2">
-                                    <Brain size={16} />
-                                    {running() && !output().answer ? "Thinking…" : "Thinking"}
-                                    <ChevronRight size={14} class="chev" />
-                                  </summary>
-                                  <div class="mt-2 border-l border-edge pl-3 whitespace-pre-wrap">
-                                    {note()}
-                                  </div>
-                                </details>
-                              )}
-                            </Show>
-                            <For each={turn().notices}>
-                              {(s) => <p class="my-2 text-sm text-amber-200">{s.text}</p>}
-                            </For>
-                            <Show when={output().answer}>
-                              {(answer) => (
-                                <article data-kind="Assistant">
-                                  <Markdown text={answer()} />
-                                </article>
-                              )}
-                            </Show>
                             <Show when={turn().end}>
                               {(end) => (
                                 <div class="mt-3 flex flex-wrap items-center gap-1 text-xs text-muted">
-                                  <Show when={output().answer}>
-                                    <CopyButton text={output().answer} />
+                                  <Show when={answer()}>
+                                    <CopyButton text={answer()} />
                                   </Show>
                                   <Show when={turn().request && !c.blocked() && !c.active()}>
                                     <button class="icon" title="Reuse prompt in composer" onClick={reuse}>

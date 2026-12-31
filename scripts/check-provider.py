@@ -544,7 +544,15 @@ class TestProvider(Fixture):
             events = self.finish("paused")
             self.assertEqual(sum(e["type"] == "tool_started" for e in events), int(terminal))
             self.assertEqual("".join(e["text"] for e in events if e["type"] == "delta"), "Mapping now.")
-            self.assertTrue(any("did not run" in e.get("message", "") for e in events))
+            notice, = [e["message"] for e in events if e["type"] == "notice"]
+            self.assertIn("did not run", notice)
+            if terminal:
+                self.assertIn("Tool call limit reached", notice)
+            elif extra:
+                self.assertIn("both a structured tool call and tool markup", notice)
+            else:
+                self.assertIn("tool_calls or tool_use", notice)
+            self.assertEqual(events[-1]["usage"]["model_calls"], 1 + int(terminal))
             self.assertNotIn("atem:", json.dumps(events))
             self.assertNotIn("src/physics", json.dumps(events))
         self.server.replies.put(text(f"Example: `{leaked}`"))
@@ -552,6 +560,18 @@ class TestProvider(Fixture):
         examples = self.finish()
         self.assertNotIn("src/physics", self.server.requests[-1][0].decode())
         self.assertIn(leaked, "".join(e["text"] for e in examples if e["type"] == "delta"))
+
+    def test_tool_markup_in_answer_only_reply_does_not_blame_the_parser(self):
+        self.profile["limits"] = {"steps": 1}
+        self.open()
+        self.server.replies.put(text("Progress.<tool_call>hidden-arguments</tool_call>"))
+        self.submit()
+        events = self.finish("paused")
+        self.assertNotIn("tools", json.loads(self.server.requests[-1][0]))
+        self.assertEqual([e["type"] for e in events], ["delta", "notice", "finished"])
+        self.assertEqual(events[0]["text"], "Progress.")
+        self.assertIn("No tools were available", events[1]["message"])
+        self.assertNotIn("hidden-arguments", json.dumps(events))
 
     def test_seven_read_windows_leave_room_for_answer(self):
         lines = [f"let value_{i:03} = inputs[{i:03}];" for i in range(224)]

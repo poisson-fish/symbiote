@@ -249,12 +249,59 @@ export function append(lines: Line[], next: Line, cap = 200): Line[] {
 }
 // Some providers explicitly include a thinking block in their public text.
 // Treat it as inert message content, never as a tool or approval event.
-export function splitAnswer(text: string) {
-  if (!text.startsWith("<think>")) return { answer: text }
-  const end = text.indexOf("</think>", 7)
+export function splitAnswer(text: string, streaming = false) {
+  const start = text.trimStart()
+  if (streaming && "<think>".startsWith(start)) return { answer: "" }
+  if (!start.startsWith("<think>")) return { answer: text }
+  const end = start.indexOf("</think>", 7)
   return end < 0
-    ? { note: text.slice(7), answer: "" }
-    : { note: text.slice(7, end), answer: text.slice(end + 8).trimStart() }
+    ? { note: start.slice(7), answer: "" }
+    : { note: start.slice(7, end), answer: start.slice(end + 8).trimStart() }
+}
+
+type ActivityGroup = { kind: "activity"; steps: Line[]; approvals: Approval[] }
+export type Block =
+  | ActivityGroup
+  | { kind: "message"; note?: string; answer: string }
+  | { kind: "notice"; text: string }
+type Turn = { request?: Line; change?: ProfileChange; blocks: Block[]; end?: Line }
+
+function activity(turn: Turn) {
+  const last = turn.blocks.at(-1)
+  if (last?.kind === "activity") return last
+  const group: ActivityGroup = { kind: "activity", steps: [], approvals: [] }
+  turn.blocks.push(group)
+  return group
+}
+
+// Live and replayed deltas are coalesced by append. A new call can extend
+// only the last activity group, never move a preceding message into it.
+export function turns(lines: Line[], active = false) {
+  const list: Turn[] = []
+  for (const line of lines) {
+    if (line.change) {
+      list.push({ blocks: [], change: line.change })
+      continue
+    }
+    if (!list.length || line.label === "Request" || list.at(-1)?.change) list.push({ blocks: [] })
+    const turn = list.at(-1)!
+    if (line.label === "Request") turn.request = line
+    else if (line.label === "Run") turn.end = line
+    else if (line.label === "Notice") turn.blocks.push({ kind: "notice", text: line.text })
+    else if (line.label === "Assistant") {
+      const message = splitAnswer(line.text, active && line === lines.at(-1))
+      if (message.note?.trim() || message.answer.trim()) turn.blocks.push({ kind: "message", ...message })
+    } else {
+      const group = activity(turn)
+      // The audit feed replaces an Action with its approval record.
+      if (line.approval) group.approvals.push(line.approval)
+      else group.steps.push(line)
+    }
+  }
+  const current = list.at(-1)
+  if (active && current && !current.change && !current.end && current.blocks.at(-1)?.kind !== "message")
+    activity(current)
+  return list
 }
 
 export interface Attachment {

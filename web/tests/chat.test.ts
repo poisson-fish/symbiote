@@ -2,6 +2,7 @@ import { test } from "node:test"
 import assert from "node:assert/strict"
 import {
   splitAnswer,
+  turns,
   append,
   attach,
   bytes,
@@ -151,6 +152,60 @@ test("only a leading public thinking block is separated from streamed text", () 
   assert.deepEqual(splitAnswer("<think>progress"), { note: "progress", answer: "" })
   assert.deepEqual(splitAnswer("<think>progress</think> answer"), { note: "progress", answer: "answer" })
   assert.deepEqual(splitAnswer("quote <think>"), { answer: "quote <think>" })
+  assert.deepEqual(splitAnswer("\n<thi", true), { answer: "" })
+  assert.deepEqual(splitAnswer("<thi"), { answer: "<thi" })
+})
+
+test("streamed commentary stays between runs of consecutive tools in one turn", () => {
+  let lines: Line[] = []
+  let sequence = 0
+  function emit(label: Line["label"], text: string) {
+    lines = append(lines, { label, text, sequence: ++sequence })
+  }
+  emit("Request", "Investigate")
+  emit("Assistant", "<thi")
+  emit("Assistant", "nk>first</think> Checking ")
+  emit("Assistant", "**files**.")
+  const first = { kind: "message", note: "first", answer: "Checking **files**." }
+  assert.deepEqual(turns(lines, true)[0].blocks, [first])
+  emit("Tool", "list")
+  emit("Result", "files")
+  emit("Assistant", " \n")
+  emit("Tool", "read")
+  emit("Result", "contents")
+  emit("Assistant", "\n<think>second</think> Testing.")
+  emit("Action", "test")
+  const active = turns(lines, true)[0].blocks
+  assert.deepEqual(active, [
+    first,
+    { kind: "activity", steps: [lines[2], lines[3], lines[5], lines[6]], approvals: [] },
+    { kind: "message", note: "second", answer: "Testing." },
+    { kind: "activity", steps: [lines[8]], approvals: [] },
+  ])
+  emit("Result", "passed")
+  emit("Assistant", "All done.")
+  emit("Run", "Complete")
+  const replay = turns(lines)
+  assert.equal(replay.length, 1)
+  assert.equal(replay[0].end?.text, "Complete")
+  assert.deepEqual(replay[0].blocks, [
+    ...active.slice(0, 3),
+    { kind: "activity", steps: [lines[8], lines[9]], approvals: [] },
+    { kind: "message", answer: "All done." },
+  ])
+})
+
+test("a pause leaves commentary before the notice and creates no phantom tool call", () => {
+  const [turn] = turns([
+    { label: "Request", text: "Inspect", sequence: 1 },
+    { label: "Assistant", text: "Looking.", sequence: 2 },
+    { label: "Notice", text: "This call did not run.", sequence: 3 },
+    { label: "Run", text: "Paused", sequence: 4 },
+  ])
+  assert.deepEqual(turn.blocks, [
+    { kind: "message", answer: "Looking." },
+    { kind: "notice", text: "This call did not run." },
+  ])
 })
 
 test("scheduled feed renewal keeps the cursor, checks the target again and only sends GETs", async (t) => {
@@ -284,6 +339,10 @@ test("approval replay replaces pending in place, preserves turn order and export
   assert.equal(merged[0].turn?.actor, "ari")
   assert.match(merged[1].text, /Denied 1970-01-01T00:00:02.000Z · Did not run/)
   assert.match(merged[3].text, /sam switched from Restricted to Build · v2/)
+  const [first, change, next] = turns(merged)
+  assert.deepEqual(first.blocks, [{ kind: "activity", steps: [], approvals: [merged[1].approval] }])
+  assert.equal(change.change?.actor, "sam")
+  assert.equal(next.request?.text, "Check this")
   assert.equal(log.merge([{ ...lines[1], run: "another" }])[0].label, "Action")
 })
 

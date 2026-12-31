@@ -45,7 +45,7 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         model="test",
         destination="local",
         outbound="workspace",
-        features=["read", "host", "patch"],
+        features=["read", "host", "patch", "replay"],
         context_tokens=16384,
         limits=dict(seconds=3),
     )
@@ -117,6 +117,57 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         page.locator("#prompt:enabled").fill(text)
         page.press("#prompt", "Enter")
 
+    # Hold back the next inference while checking that earlier text and
+    # expanded groups survive live updates and the completed turn replays.
+    timeline = page.locator("#timeline")
+    messages = timeline.locator("[data-kind=Assistant]")
+    summaries = timeline.locator(".activity > summary")
+    server.replies.put(
+        provider["event"]({"content": "<thi"})
+        + provider["event"]({"content": "nk>First note</think>Checking **files**."})
+        + provider["tool"]("list", '{"path":"."}')
+    )
+    server.replies.put(provider["tool"]("read", '{"path":"fixture.txt","start":1,"count":1}'))
+    send("inspect files")
+    expect(messages).to_have_text(["Checking files."])
+    expect(messages.locator("strong")).to_be_visible()
+    expect(summaries).to_contain_text(["Thinking", "2 tool calls"])
+    summaries.nth(1).click()
+    server.replies.put(
+        provider["event"]({"content": "<think>Second note</think>Looking for matches."})
+        + provider["tool"]("search", '{"path":"fixture.txt","query":"original"}')
+    )
+    expect(messages.last).to_have_text("Looking for matches.")
+    expect(timeline.locator(".activity[open] [data-kind=Tool]")).to_have_count(2)
+    server.replies.put(provider["text"]("Finished inspecting."))
+    for replay in (False, True):
+        if replay:
+            page.reload()
+        expect(messages).to_have_text(["Checking files.", "Looking for matches.", "Finished inspecting."])
+        expect(timeline.locator(".activity > summary, [data-kind=Assistant]")).to_contain_text(
+            [
+                "Thinking",
+                "Checking files.",
+                "2 tool calls",
+                "Thinking",
+                "Looking for matches.",
+                "1 tool call",
+                "Finished inspecting.",
+            ]
+        )
+        expect(timeline.locator("[data-kind=Request]")).to_have_count(1)
+        expect(timeline.locator("[data-kind=Tool]")).to_have_count(3)
+        assert "<think>" not in timeline.text_content()
+    print("PASS live commentary, consecutive tools, independent thinking blocks and replay")
+
+    server.replies.put(provider["text"]("Inspecting now.<tool_call>hidden-arguments</tool_call>"))
+    send("check malformed tool output")
+    expect(timeline).to_contain_text("This call did not run.")
+    expect(messages.last).to_have_text("Inspecting now.")
+    expect(timeline.locator("[data-kind=Tool]")).to_have_count(3)
+    assert "hidden-arguments" not in timeline.text_content()
+    print("PASS progress survives a paused tool request without showing raw arguments")
+
     server.replies.put(
         provider["tool"]("shell", json.dumps(dict(script="printf fixture-private-command > result")))
     )
@@ -132,7 +183,7 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
     expect(records.first).to_contain_text("Succeeded")
     assert (work / "result").read_text() == "fixture-private-command"
     assert not page.locator("#review").count()
-    expect(page.locator("#timeline")).to_contain_text("1 tool call")
+    expect(summaries.last).to_contain_text("1 tool call")
     assert "fixture-private-command" not in page.locator("#timeline").text_content()
     print("PASS automatic command with no prompts")
 
@@ -150,10 +201,17 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
     assert fixture.read_text() == "private-auto-change"
     pick.select_option(value="Restricted")
     page.locator("[data-kind=Profile]").filter(has_text="switched from Turbo to Restricted").wait_for()
-    server.replies.put(provider["tool"]("shell", json.dumps(dict(script="printf hidden > denied"))))
+    server.replies.put(
+        provider["event"]({"content": "I'll request approval."})
+        + provider["tool"]("shell", json.dumps(dict(script="printf hidden > denied")))
+    )
     send("try next")
     page.set_viewport_size(dict(width=375, height=800))
     page.locator("#deny").wait_for()
+    expect(messages.last).to_have_text("I'll request approval.")
+    expect(summaries.last).to_contain_text("Waiting for approval")
+    expect(summaries.last).to_contain_text("1 tool call")
+    expect(timeline.locator("#review")).to_have_count(1)
     expect(page.locator("#deny")).to_be_in_viewport()
     expect(page.locator("#allow")).to_have_text("Approve once")
     expect(page.locator("#detail")).to_contain_text("printf hidden")

@@ -149,6 +149,7 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
       lines.push({ label: "Approval", sequence: 2, approval, text: approvalText(approval) })
     }
     if (i === 0) {
+      push("Assistant", "I'll check how `listSessions()` retrieves and sorts the results.")
       push("Tool", '{"tool":"search","path":"src","query":"listSessions"}')
       push("Result", "src/store/sessions.ts:18")
       push("Tool", '{"tool":"read","path":"src/store/sessions.ts","start":18,"count":12}')
@@ -156,6 +157,7 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
         "Result",
         "SELECT id, title, updated_at FROM sessions WHERE workspace_id = ? ORDER BY updated_at DESC LIMIT 50",
       )
+      push("Assistant", "The query sorts by `updated_at`. I'll check whether the index covers that column.")
       push("Tool", '{"tool":"read","path":"migrations/001.sql","start":1,"count":32}')
       push("Result", "CREATE INDEX idx_sessions_workspace ON sessions(workspace_id);")
     }
