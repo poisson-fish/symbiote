@@ -1,3 +1,4 @@
+import { rulesFor } from "./approvals.ts"
 import type {
   Approval,
   Audit,
@@ -249,6 +250,39 @@ export const canSeeImages = (worker?: Worker, model?: Model) =>
     model.outbound === "workspace" &&
     model.features.includes("images")
   )
+
+// Discovery lists the union of tools for all models on the worker. A chat
+// also needs the selected provider's opt-in and a permitting approval profile.
+export function webSearchStatus(
+  data: Discovery | undefined,
+  worker: Worker | undefined,
+  model: Model | undefined,
+  approval: Profile,
+) {
+  if (!data || !worker || !model) return
+  const settings = data.provider_settings
+  const service = settings?.web_tools?.includes("web_search")
+  const offered = model.features.includes("web_search")
+  const permitted = worker.tools.includes("web_search")
+  if (!service && !offered && !permitted) return
+  if (data.chat_only === worker) return "Choose a workspace to use web search."
+  if (!worker.online || worker.enabled === false) return "Resume or reconnect this workspace."
+  if (model.destination !== "hosted" || model.subscription)
+    return "Choose a hosted API model that supports workspace tools."
+  if (service === false) return "Set up search on the chat host under Tools → Web services."
+  if (!offered || model.outbound !== "workspace") {
+    if (model.selector.includes("/")) return "Enable search on the machine sharing this model."
+    return "Enable Search the web in Model providers → Public web, then start a new chat."
+  }
+  if (!permitted) return "Check Search the web in this workspace’s tool settings and your account access."
+  if (rulesFor(approval).search === "block")
+    return "This approval profile blocks web search. Choose Restricted to review each query."
+  const limits = settings?.profiles.find((p) => p.id === model.selector)?.spec.run_limits
+  if ((limits?.model_calls ?? limits?.steps) === 1)
+    return "Allow at least two model calls per run for the search and the answer."
+  return "Enabled for this model and workspace."
+}
+
 export function routeFor(data?: Discovery, worker?: Worker, model?: Model): Route | undefined {
   if (
     !data ||

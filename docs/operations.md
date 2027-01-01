@@ -21,6 +21,10 @@ For a Nexus-managed agent, open **Machine settings → Tools → Web services**.
 
 Select a workspace, check the desired web tools, then select **Save permissions**. This enables owner access for that workspace. Other users still need their own grants. In **Model providers**, enable the same tools under **Public web** on a hosted profile and open a new session. The isolated browser requires the [local installation and startup checks](#browser-dependencies). Search and page retrieval work independently. No agent restart is needed for changes made in Nexus.
 
+If the model is shared across the fleet, save the search key and set workspace permissions on the **chat host**. Edit **Public web** on the machine sharing the model. Only the chat host needs a search key for that chat.
+
+If search is missing, check **Session details → Web search** for the selected model and workspace. **Live tools** combines all available models. The file tool `search` only searches a file. **No workspace** and **Read Only** both exclude `web_search`. Choose the configured workspace and **Restricted** to review each query. A provider limit of one model call per run also prevents tool use.
+
 ### File configuration
 
 Enable each tool independently. Merge the following `web` entry into the private [gateway configuration](gateway.md#start-the-gateway). Omit unused settings. The search key is an owner-only regular file containing the token.

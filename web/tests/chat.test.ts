@@ -7,6 +7,7 @@ import {
   attach,
   bytes,
   canSeeImages,
+  webSearchStatus,
   prompt,
   chatTargets,
   nextProfile,
@@ -66,6 +67,33 @@ test("changing folders keeps the exact model or requires a new choice", () => {
   assert.equal(nextProfile(next), "mock")
   assert.equal(nextProfile(worker), model.selector)
   assert.equal(nextProfile({ ...worker, models: [model, { ...model, selector: "another" }] }), "")
+})
+
+test("web search is specific to the chat host, workspace, model and approval profile", () => {
+  const hosted = { ...model, selector: "web-one", destination: "hosted", features: ["web_search"] }
+  const other = { ...hosted, selector: "web-two", features: ["read"] }
+  const folder = { ...worker, tools: ["search", "web_search"], models: [hosted, other] }
+  const chat = { ...folder, worker: "@chat", workspace_id: "@chat", tools: [] }
+  const machine = {
+    ...data,
+    workers: [folder],
+    chat_only: chat,
+    provider_settings: { profiles: [], presets: [], web_tools: ["web_search"] },
+  }
+  const status = (w = folder, m = hosted) => webSearchStatus(machine, w, m, "restricted")!
+  assert.match(status(), /Enabled/)
+  assert.match(status(chat), /Choose a workspace/)
+  assert.match(status({ ...folder, tools: ["search"] }), /workspace’s tool settings/)
+  assert.match(status(folder, other), /Public web/)
+  assert.match(status(folder, { ...other, selector: "fleet-host/web-two" }), /machine sharing/)
+  assert.match(status(folder, model), /hosted API/)
+  assert.match(webSearchStatus(machine, folder, hosted, "read_only")!, /blocks web search/)
+  const custom = { id: "private", name: "Private", revision: 1, rules: rulesFor("restricted") }
+  custom.rules.search = "block"
+  assert.match(webSearchStatus(machine, folder, hosted, custom)!, /blocks web search/)
+  assert.match(webSearchStatus(machine, folder, hosted, "turbo")!, /Enabled/)
+  const unconfigured = { ...machine, provider_settings: { ...machine.provider_settings, web_tools: [] } }
+  assert.match(webSearchStatus(unconfigured, folder, hosted, "restricted")!, /chat host/)
 })
 
 test("a new session requires an online authorized pair and an exact gateway choice", () => {

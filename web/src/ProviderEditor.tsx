@@ -202,6 +202,12 @@ export function ProviderEditor(p: { chat: Chat }) {
           const [hosted, setHosted] = createSignal(!spec || spec.destination === "hosted")
           const webTools = () => settings()?.web_tools ?? []
           const [shareFleetOn, setShareFleetOn] = createSignal(!!spec?.share_fleet)
+          // A fleet model can serve a different chat host. Only that host needs
+          // the search credential. Older agents omit web_tools altogether.
+          const showSearch = () =>
+            spec?.web_search ||
+            webTools().includes("web_search") ||
+            (settings()?.web_tools !== undefined && (machineWide() || shareFleetOn()))
           let key!: HTMLInputElement
           return (
             <form
@@ -597,7 +603,10 @@ export function ProviderEditor(p: { chat: Chat }) {
                     </label>
                   </fieldset>
                 </Show>
-                <Show when={hosted() && (webTools().length || spec?.web_search || spec?.fetch_page || spec?.browser)}>
+                <Show when={!hosted() && webTools().includes("web_search")}>
+                  <p class="text-xs text-muted">Web search requires a hosted model. This profile is local.</p>
+                </Show>
+                <Show when={hosted() && (webTools().length || showSearch() || spec?.fetch_page || spec?.browser)}>
                   <fieldset class="space-y-2 border-t border-edge pt-3">
                     <legend class="pr-2 font-medium">Public web</legend>
                     <p class="text-xs leading-5 text-muted">
@@ -610,7 +619,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                           ? "Confirm each web request in Nexus."
                           : "Turbo and custom profiles can send requests automatically."}
                     </p>
-                    <Show when={webTools().includes("web_search") || spec?.web_search}>
+                    <Show when={showSearch()}>
                       <label class="flex items-center gap-2">
                         <input
                           class="!m-0 !size-4"
@@ -620,6 +629,12 @@ export function ProviderEditor(p: { chat: Chat }) {
                         />
                         Search the web
                       </label>
+                      <Show when={!webTools().includes("web_search")}>
+                        <p class="text-xs leading-5 text-muted">
+                          Search is off on this machine. Set up search on the chat host under Tools → Web
+                          services. A shared model uses the chat host’s key.
+                        </p>
+                      </Show>
                     </Show>
                     <Show when={webTools().includes("fetch_page") || spec?.fetch_page}>
                       <label class="flex items-center gap-2">

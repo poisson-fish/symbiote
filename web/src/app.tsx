@@ -9,6 +9,7 @@ import {
   Cpu,
   Ellipsis,
   Folder,
+  Globe,
   Layers,
   Menu,
   MessageSquare,
@@ -27,7 +28,15 @@ import { createChat, type Chat } from "./chat"
 import { Composer } from "./Composer"
 import { Dialog, type Panel } from "./Dialogs"
 import { gateway } from "./gateway"
-import { titleOf, type Account, type Connect, type Session, type Collection, type FleetStatus } from "./model"
+import {
+  titleOf,
+  webSearchStatus,
+  type Account,
+  type Connect,
+  type Session,
+  type Collection,
+  type FleetStatus,
+} from "./model"
 import { Transcript } from "./Transcript"
 import mark from "./mark.png"
 import "./style.css"
@@ -36,6 +45,7 @@ type MachineLink = (worker?: string) => void
 
 function Details(props: { chat: Chat; gatewayName?: string; close: () => void; machine?: MachineLink }) {
   const c = props.chat
+  const search = () => webSearchStatus(c.data(), c.worker(), c.model(), c.approval())
   const usage = () => [...c.lines()].reverse().find((l) => l.usage)?.usage
   const tokens = (reported: number | undefined, estimate: number) =>
     reported?.toLocaleString() ?? "≈ " + estimate.toLocaleString()
@@ -136,6 +146,17 @@ function Details(props: { chat: Chat; gatewayName?: string; close: () => void; m
             </Show>
           </Show>
         </section>
+        <Show when={search()}>
+          {(status) => (
+            <section>
+              <h3>
+                <Globe />
+                Web search
+              </h3>
+              <p>{status()}</p>
+            </section>
+          )}
+        </Show>
         <Show when={usage()}>
           {(u) => (
             <section>
