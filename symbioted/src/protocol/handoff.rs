@@ -332,6 +332,7 @@ mod review {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(feature = "gateway", feature = "client"))]
     use super::*;
     use crate::protocol::Tool;
     use serde_json::{Value, json};
