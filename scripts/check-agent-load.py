@@ -20,7 +20,9 @@ def children(g, session):
 def at_capacity():
     # Keep the first inference open until every regular run slot is occupied.
     # Subsequent child completions and resumptions must not need another user slot.
-    with fixture(max_concurrent_requests=1) as g:
+    # Budget for all 96 inferences and their journal writes on slow disks,
+    # as in the parallel capacity test. Timeout behavior is tested separately.
+    with fixture(max_concurrent_requests=1, limits={"seconds": 40}) as g:
         held, release = threading.Event(), threading.Event()
 
         def respond(payload):

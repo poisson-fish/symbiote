@@ -97,16 +97,26 @@ class Gateway:
 
     def events(self, session, until="finished", export=False, after=0):
         found = []
-        with self.http(f"/v1/events?session={session}&after={after}&export={str(export).lower()}") as response:
-            for line in response:
-                if line.startswith(b"data:"):
-                    body = json.loads(line[5:])["body"]
-                    event = body.get("kind", body)
-                    found.append(event)
-                    if event["type"] == until:
-                        return found
-                    assert event["type"] != "finished", found
-        raise AssertionError(("early end of stream", found))
+        # As in the browser, reconnect only the read stream. Do not replay a
+        # command or skip a gap in the persisted transcript on reconnect.
+        for attempt in range(3):
+            url = f"/v1/events?session={session}&after={after}&export={str(export).lower()}"
+            with self.http(url) as response:
+                for line in response:
+                    if line.startswith(b"data:"):
+                        body = json.loads(line[5:])["body"]
+                        if "kind" in body:
+                            assert body["session"] == session and body["sequence"] == after + 1, body
+                            after = body["sequence"]
+                        event = body.get("kind", body)
+                        found.append(event)
+                        if event["type"] == until:
+                            return found
+                        assert event["type"] != "finished", found
+            if export or attempt == 2:
+                raise AssertionError(("early end of stream", after, found))
+            time.sleep(0.1)
+
 
     def review(self, approval, approve):
         return self.command("decide", session=approval["session"], run=approval["run"],
