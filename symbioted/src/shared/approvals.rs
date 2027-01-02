@@ -396,9 +396,9 @@ pub fn next(
                 let outcome = r.get::<_,Option<String>>(12)?.unwrap_or(r.get(8)?);
                 let outcome = match outcome.as_str() {
                     "sent" if finished.is_some() => "unknown",
-                    "applied" | "executed" | "exit 0" | "nonzero exit" | "terminated" | "retrieved"
+                    "applied" | "executed" | "exit 0" | "nonzero exit" | "terminated"
                     | "unknown" | "not accepted" | "denied" | "pending" | "sent" => outcome.as_str(),
-                    _ => "unknown",
+                    _ => crate::agent::history::web_outcome(&outcome).unwrap_or("unknown"),
                 };
                 let record = json!({
                     "kind":"approval", "call":call, "run":r.get::<_,String>(10)?,

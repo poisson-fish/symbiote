@@ -127,6 +127,7 @@ pub(crate) fn read_credential(path: &Path, workspace: Option<&Path>) -> Result<S
 
 fn http(builder: reqwest::ClientBuilder) -> Result<Client> {
     Ok(builder
+        .http1_only()
         .no_proxy()
         .pool_max_idle_per_host(0)
         .redirect(reqwest::redirect::Policy::none())

@@ -1408,7 +1408,9 @@ checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
+ "futures-channel",
  "futures-core",
+ "h2",
  "http",
  "http-body",
  "httparse",
@@ -2613,6 +2615,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
+ "h2",
  "http",
  "http-body",
  "http-body-util",
@@ -3292,7 +3295,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "symbiote"
-version = "0.1.0-alpha.23"
+version = "0.1.0-alpha.24"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3312,7 +3315,7 @@ dependencies = [
 
 [[package]]
 name = "symbiote-mobile"
-version = "0.1.0-alpha.23"
+version = "0.1.0-alpha.24"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -3324,7 +3327,7 @@ dependencies = [
 
 [[package]]
 name = "symbiote-web"
-version = "0.1.0-alpha.23"
+version = "0.1.0-alpha.24"
 dependencies = [
  "anyhow",
  "ring",
@@ -3337,7 +3340,7 @@ dependencies = [
 
 [[package]]
 name = "symbiote-windows"
-version = "0.1.0-alpha.23"
+version = "0.1.0-alpha.24"
 dependencies = [
  "anyhow",
  "tokio",
@@ -3346,7 +3349,7 @@ dependencies = [
 
 [[package]]
 name = "symbioted"
-version = "0.1.0-alpha.23"
+version = "0.1.0-alpha.24"
 dependencies = [
  "anyhow",
  "axum",
@@ -3357,6 +3360,7 @@ dependencies = [
  "futures-util",
  "h2",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
  "png",

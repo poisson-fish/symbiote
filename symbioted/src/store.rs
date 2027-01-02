@@ -318,7 +318,8 @@ impl Store {
         // the immutable workspace identity of the original session.
         let sql = if shared {
             "SELECT CASE WHEN a.decision!='approved' THEN 'denied'
-                         WHEN a.outcome='retrieved' THEN a.outcome ELSE c.status END
+                         WHEN a.tool IN ('fetch_page','web_search','browser') THEN a.outcome
+                         ELSE c.status END
              FROM approvals a JOIN runs r ON r.id=a.run
              JOIN scopes s ON s.session=r.session AND s.worker=a.target
              LEFT JOIN calls c ON c.call=a.call AND c.run=a.run

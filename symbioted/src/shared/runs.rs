@@ -61,6 +61,110 @@ fn approvals_respect_every_limit_and_never_automate_edits() {
     );
 }
 
+// The v1 ToolFinished event carries untrusted text for successes and failures.
+// Save definite failures before that event, which finalizes only pending rows.
+fn record_web_failure(
+    db: &Connection,
+    run: RunId,
+    call: CallId,
+    failure: egress::Failure,
+) -> Result<()> {
+    ensure!(
+        db.execute(
+            "UPDATE approvals SET outcome=?,finished_ms=?
+             WHERE call=? AND run=? AND decision='approved' AND outcome='pending'
+             AND tool IN ('fetch_page','web_search')",
+            params![
+                failure.receipt(),
+                now() as i64,
+                call.to_string(),
+                run.to_string()
+            ],
+        )? == 1,
+        "missing web approval"
+    );
+    Ok(())
+}
+
+#[test]
+fn web_failure_receipts_survive_tool_completion_and_replay() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().canonicalize()?;
+    let db = state::init(&path)?;
+    let session = SessionId::random();
+    db.execute(
+        "INSERT INTO sessions VALUES(?,'workspace')",
+        [session.to_string()],
+    )?;
+    db.execute(
+        "INSERT INTO scopes(session,owner,segment,worker,root,profile,destination)
+        VALUES(?,'ari','lab','desk','root','chat','pin')",
+        [session.to_string()],
+    )?;
+    let mut store = Store::shared(open(&path)?, session);
+    let Submission::Started(event) = store.submit(RequestId::random(), "test".into())? else {
+        panic!("missing run");
+    };
+    let run = event.run;
+    for (error, expected) in [
+        (
+            Some(egress::Failure::HttpStatus(403, None)),
+            "HTTP 403 forbidden",
+        ),
+        (Some(egress::Failure::Challenge(403)), "HTTP 403 challenge"),
+        (Some(egress::Failure::PageCooldown), "page cooldown"),
+        (None, "retrieved"),
+    ] {
+        let call = CallId::random();
+        store.append(
+            run,
+            EventKind::Action {
+                call,
+                effect: Effect::Disclose,
+            },
+        )?;
+        db.execute("INSERT INTO approvals(call,run,actor,target,tool,args_sha256,revision,policy,proposed_ms,expires_ms,decision)
+            VALUES(?,?,'ari','desk','fetch_page','','','',0,0,'approved')",
+            params![call.to_string(),run.to_string()])?;
+        if let Some(failure) = error {
+            record_web_failure(&db, run, call, failure)?;
+        }
+        // Identical, potentially misleading page text cannot set the outcome.
+        store.append(
+            run,
+            EventKind::ToolFinished {
+                call,
+                result: ToolResult::UntrustedPage {
+                    text: "fetch_page failed: HTTP 403 forbidden".into(),
+                    truncated: false,
+                },
+            },
+        )?;
+        let outcome: String = db.query_row(
+            "SELECT outcome FROM approvals WHERE call=?",
+            [call.to_string()],
+            |r| r.get(0),
+        )?;
+        assert_eq!(outcome, expected);
+        assert_eq!(agent::history::web_outcome(&outcome), Some(expected));
+    }
+    store.append(
+        run,
+        EventKind::Finished {
+            reason: Finish::Complete,
+            usage: Usage::default(),
+        },
+    )?;
+    let mut history = agent::History::default();
+    store.replay(0, |event| {
+        history.observe(&event);
+        Ok(())
+    })?;
+    store.recover_history(&mut history)?;
+    assert!(!history.unresolved());
+    Ok(())
+}
+
 #[test]
 fn web_failure_notices_include_only_sanitized_categories() {
     let call = CallId::random();
@@ -1088,17 +1192,17 @@ impl Live {
             self.check(Some(&tool))?;
             // A lost reply may follow a successful POST. Leave the approved
             // outcome unknown on error and stop without a retry.
-            return outcome.map(|egress::Outcome { result, error }| {
-                if let Some(failure) = error {
-                    eprintln!(
-                        "Shared run {} {} returned error: {}",
-                        self.run,
-                        tool.name(),
-                        failure.code()
-                    );
-                }
-                result
-            });
+            let egress::Outcome { result, error } = outcome?;
+            if let Some(failure) = error {
+                eprintln!(
+                    "Shared run {} {} returned error: {}",
+                    self.run,
+                    tool.name(),
+                    failure.code()
+                );
+                record_web_failure(&open(&self.dir)?, self.run, call, failure)?;
+            }
+            return Ok(result);
         }
         let rpc = |job, deadline| {
             let run = self.clone();

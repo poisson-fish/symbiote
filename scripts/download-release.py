@@ -52,7 +52,7 @@ def download(tag, target, output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tag", help="exact desired version, e.g. v0.1.0-alpha.23")
+    parser.add_argument("tag", help="exact desired version, e.g. v0.1.0-alpha.24")
     parser.add_argument("--target", choices=TARGETS, help="defaults to the native full package")
     parser.add_argument("--output", type=Path, default=Path.cwd(), help="existing private directory")
     args = parser.parse_args()

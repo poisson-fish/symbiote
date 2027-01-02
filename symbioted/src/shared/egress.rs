@@ -1,5 +1,6 @@
 //! Gateway-only disclosure. No DNS, provider access or browser launch during review.
 mod html;
+mod pacing;
 
 use super::*;
 use crate::protocol::{MAX_PREVIEW, SearchHit};
@@ -15,7 +16,8 @@ const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ERROR_BYTES: usize = 64 * 1024;
 const SEARCH_COUNT: u8 = 8;
 const USER_AGENT: &str = "Symbiote/0.1 (+https://symbiote.nexus)";
-const PAGE_ACCEPT: &str = "text/markdown, text/html;q=0.9, text/plain;q=0.8";
+const PAGE_ACCEPT: &str =
+    "text/html, application/xhtml+xml;q=0.9, text/markdown;q=0.8, text/plain;q=0.7";
 
 // Closed-vocabulary Brave Search API error codes. Raw error bodies never leave the gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +85,9 @@ pub(super) enum Failure {
     Transport,
     Redirect,
     HttpStatus(u16, Option<SearchError>),
+    Challenge(u16),
+    PageBusy,
+    PageCooldown,
     EncodedResponse,
     UnsupportedType,
     ResponseTooLarge,
@@ -93,6 +98,18 @@ pub(super) enum Failure {
 }
 
 impl Failure {
+    pub(super) fn receipt(self) -> &'static str {
+        match self {
+            Self::HttpStatus(403, _) => "HTTP 403 forbidden",
+            Self::HttpStatus(429, _) => "HTTP 429 rate limited",
+            Self::Challenge(403) => "HTTP 403 challenge",
+            Self::Challenge(_) => "site challenge",
+            Self::PageCooldown => "page cooldown",
+            Self::PageBusy => "page busy",
+            _ => "web error",
+        }
+    }
+
     pub(super) fn code(self) -> String {
         match self {
             Self::Credential => "credential".into(),
@@ -104,6 +121,9 @@ impl Failure {
             Self::Redirect => "redirect".into(),
             Self::HttpStatus(code, Some(err)) => format!("http_{code}_{}", err.code()),
             Self::HttpStatus(code, None) => format!("http_{code}"),
+            Self::Challenge(code) => format!("http_{code}_challenge"),
+            Self::PageBusy => "page_busy".into(),
+            Self::PageCooldown => "page_cooldown".into(),
             Self::EncodedResponse => "encoded_response".into(),
             Self::UnsupportedType => "unsupported_type".into(),
             Self::ResponseTooLarge => "response_too_large".into(),
@@ -132,7 +152,10 @@ impl std::fmt::Display for Failure {
             Self::HttpStatus(404, None) => f.write_str("HTTP 404 not found"),
             Self::HttpStatus(429, None) => f.write_str("HTTP 429 rate limited"),
             Self::HttpStatus(code, None) => write!(f, "HTTP {code}"),
-            Self::EncodedResponse => f.write_str("compressed response unsupported"),
+            Self::Challenge(code) => write!(f, "HTTP {code} site verification challenge"),
+            Self::PageBusy => f.write_str("page fetch busy, no request sent for this hop"),
+            Self::PageCooldown => f.write_str("page cooldown, no request sent for this hop"),
+            Self::EncodedResponse => f.write_str("unsupported content encoding"),
             Self::UnsupportedType => f.write_str("unsupported content type"),
             Self::ResponseTooLarge => f.write_str("response exceeded 4 MiB limit"),
             Self::InvalidResponse => f.write_str("invalid response format"),
@@ -158,6 +181,8 @@ pub(super) struct Web {
     browser: bool,
     #[serde(skip)]
     managed: Option<Managed>,
+    #[serde(skip)]
+    pacing: pacing::Pages,
 }
 
 #[derive(Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -367,7 +392,7 @@ impl Web {
                         let key = secret(s).map_err(|_| Failure::Credential)?;
                         let body = search_body(query)?;
                         let url = destination(&s.endpoint).map_err(|_| Failure::Destination)?;
-                        let fetched = fetch(url, Request::Search(&key, body), &live).await?;
+                        let fetched = self.fetch(url, Request::Search(&key, body), &live).await?;
                         if fetched.body.contains(&key) {
                             return Err(Failure::CredentialEcho.into());
                         }
@@ -379,7 +404,7 @@ impl Web {
                     }
                     Tool::FetchPage { url } => {
                         let url = destination(url).map_err(|_| Failure::Destination)?;
-                        let fetched = fetch(url, Request::Page, &live).await?;
+                        let fetched = self.fetch(url, Request::Page, &live).await?;
                         render_page(&fetched)
                     }
                     Tool::Browser {
@@ -388,7 +413,7 @@ impl Web {
                         submit,
                     } => {
                         let url = destination(url).map_err(|_| Failure::Destination)?;
-                        let fetched = fetch(url.clone(), Request::Html, &live).await?;
+                        let fetched = self.fetch(url.clone(), Request::Html, &live).await?;
                         let text = super::browser::inspect(&fetched.body, tool, &live)
                             .map_err(|_| Failure::Browser)?;
                         if *submit {
@@ -398,7 +423,7 @@ impl Web {
                                     .map(|f| (&f.name, &f.value))
                                     .collect::<Vec<_>>(),
                             )?;
-                            let reply = fetch(url, Request::Submit(form), &live).await?;
+                            let reply = self.fetch(url, Request::Submit(form), &live).await?;
                             render_page(&reply)
                         } else {
                             page(&text)
@@ -555,6 +580,18 @@ fn recoverable_error(tool: &Tool, failure: Failure) -> Option<ToolResult> {
         }),
         (
             Tool::FetchPage { .. },
+            Failure::HttpStatus(403 | 429, _)
+            | Failure::Challenge(_)
+            | Failure::PageBusy
+            | Failure::PageCooldown,
+        ) => Some(ToolResult::UntrustedPage {
+            text: format!(
+                "fetch_page failed: {failure}. Do not retry now. Use a different public source."
+            ),
+            truncated: false,
+        }),
+        (
+            Tool::FetchPage { .. },
             Failure::HttpStatus(..)
             | Failure::UnsupportedType
             | Failure::EncodedResponse
@@ -579,12 +616,31 @@ fn transport_failure(err: reqwest::Error) -> Failure {
     }
 }
 
-fn is_encoded(headers: &header::HeaderMap) -> bool {
-    headers.get(header::CONTENT_ENCODING).is_some_and(|value| {
-        !value
-            .to_str()
-            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("identity"))
-    })
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Identity,
+    Gzip,
+}
+
+fn encoding(
+    headers: &header::HeaderMap,
+    request: &Request<'_>,
+) -> std::result::Result<Encoding, Failure> {
+    let mut values = headers.get_all(header::CONTENT_ENCODING).iter();
+    let Some(first) = values.next() else {
+        return Ok(Encoding::Identity);
+    };
+    let value = first.to_str().map_err(|_| Failure::EncodedResponse)?.trim();
+    if values.next().is_some() {
+        return Err(Failure::EncodedResponse);
+    }
+    if value.eq_ignore_ascii_case("identity") {
+        Ok(Encoding::Identity)
+    } else if matches!(request, Request::Page) && value.eq_ignore_ascii_case("gzip") {
+        Ok(Encoding::Gzip)
+    } else {
+        Err(Failure::EncodedResponse)
+    }
 }
 
 fn content_mime(headers: &header::HeaderMap) -> Option<String> {
@@ -604,24 +660,23 @@ fn check_response(
     status: reqwest::StatusCode,
     headers: &header::HeaderMap,
     request: &Request<'_>,
-) -> std::result::Result<ContentType, Failure> {
+) -> std::result::Result<(ContentType, Encoding), Failure> {
     if !status.is_success() {
         return Err(Failure::HttpStatus(status.as_u16(), None));
     }
-    if is_encoded(headers) {
-        return Err(Failure::EncodedResponse);
-    }
+    let encoding = encoding(headers, request)?;
     let mime = content_mime(headers).ok_or(Failure::UnsupportedType)?;
-    match (request, mime.as_str()) {
-        (Request::Search(..), "application/json") => Ok(ContentType::Json),
-        (Request::Html, "text/html") => Ok(ContentType::Html),
-        (Request::Page | Request::Submit(..), "text/plain") => Ok(ContentType::Plain),
-        (Request::Page | Request::Submit(..), "text/markdown") => Ok(ContentType::Markdown),
+    let content_type = match (request, mime.as_str()) {
+        (Request::Search(..), "application/json") => ContentType::Json,
+        (Request::Html, "text/html") => ContentType::Html,
+        (Request::Page | Request::Submit(..), "text/plain") => ContentType::Plain,
+        (Request::Page | Request::Submit(..), "text/markdown") => ContentType::Markdown,
         (Request::Page | Request::Submit(..), "text/html" | "application/xhtml+xml") => {
-            Ok(ContentType::Html)
+            ContentType::Html
         }
-        _ => Err(Failure::UnsupportedType),
-    }
+        _ => return Err(Failure::UnsupportedType),
+    };
+    Ok((content_type, encoding))
 }
 
 fn parse_search_error(data: &[u8]) -> Option<SearchError> {
@@ -672,7 +727,10 @@ fn build_request(
         }
         Request::Submit(body) => client
             .post(url)
-            .header(header::ACCEPT, PAGE_ACCEPT)
+            .header(
+                header::ACCEPT,
+                "text/markdown, text/html;q=0.9, text/plain;q=0.8",
+            )
             .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(body.clone()),
         Request::Html => client.get(url).header(header::ACCEPT, "text/html"),
@@ -680,7 +738,14 @@ fn build_request(
     };
     builder
         .header(header::USER_AGENT, USER_AGENT)
-        .header(header::ACCEPT_ENCODING, "identity")
+        .header(
+            header::ACCEPT_ENCODING,
+            if matches!(request, Request::Page) {
+                "gzip"
+            } else {
+                "identity"
+            },
+        )
         .build()
         .map_err(|_| Failure::Transport)
 }
@@ -704,75 +769,157 @@ fn append_chunk(
     Ok(())
 }
 
-async fn fetch(mut url: Url, request: Request<'_>, live: &impl Fn() -> bool) -> Result<Fetched> {
-    for hop in 0..=3 {
-        validate(&url).map_err(|_| Failure::Destination)?;
-        if !live() {
-            return Err(Failure::Stopped.into());
+fn decode_body(
+    data: Vec<u8>,
+    encoding: Encoding,
+    live: &impl Fn() -> bool,
+) -> std::result::Result<String, Failure> {
+    // Keep reqwest auto-decompression off. Enforce the same cap on both
+    // transferred and expanded bytes without trusting server length hints.
+    let data = match encoding {
+        Encoding::Identity => data,
+        Encoding::Gzip => {
+            let mut decoder = flate2::read::MultiGzDecoder::new(data.as_slice());
+            let mut output = Vec::new();
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                let n = decoder
+                    .read(&mut buffer)
+                    .map_err(|_| Failure::InvalidResponse)?;
+                if n == 0 {
+                    break;
+                }
+                append_chunk(&mut output, &buffer[..n], live)?;
+            }
+            output
         }
-        let domain = url.domain().ok_or(Failure::Destination)?;
-        let addr = resolve(domain).await?;
-        // Fresh client with a single approved address per hop. No ambient
-        // proxy, cookie jar, redirects, pooled connection or automatic retry.
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .resolve(domain, addr)
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|_| Failure::Transport)?;
-        let req = build_request(&client, url.clone(), &request)?;
-        if !public(addr.ip()) {
-            return Err(Failure::Destination.into());
-        }
-        if !live() {
-            return Err(Failure::Stopped.into());
-        }
-        let mut response = client.execute(req).await.map_err(transport_failure)?;
-        if response.remote_addr() != Some(addr) {
-            return Err(Failure::Destination.into());
-        }
-        if response.status().is_redirection() {
-            if !(hop < 3 && matches!(request, Request::Page)) {
+    };
+    String::from_utf8(data).map_err(|_| Failure::InvalidResponse)
+}
+
+async fn send_request(
+    url: &Url,
+    request: &Request<'_>,
+    live: &impl Fn() -> bool,
+) -> Result<reqwest::Response> {
+    let domain = url.domain().ok_or(Failure::Destination)?;
+    let addr = resolve(domain).await?;
+    // Fresh client with a single approved address per hop. No ambient
+    // proxy, cookie jar, redirects, pooled connection or automatic retry.
+    let builder = reqwest::Client::builder()
+        .no_proxy()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .resolve(domain, addr)
+        .timeout(Duration::from_secs(8));
+    let builder = if matches!(request, Request::Page) {
+        builder
+    } else {
+        builder.http1_only()
+    };
+    let client = builder.build().map_err(|_| Failure::Transport)?;
+    let req = build_request(&client, url.clone(), request)?;
+    if !public(addr.ip()) {
+        return Err(Failure::Destination.into());
+    }
+    if !live() {
+        return Err(Failure::Stopped.into());
+    }
+    let response = client.execute(req).await.map_err(transport_failure)?;
+    if response.remote_addr() != Some(addr) {
+        return Err(Failure::Destination.into());
+    }
+    Ok(response)
+}
+
+impl Web {
+    async fn fetch(
+        &self,
+        url: Url,
+        request: Request<'_>,
+        live: &impl Fn() -> bool,
+    ) -> Result<Fetched> {
+        self.fetch_with(url, request, live, async |url, request| {
+            send_request(url, request, live).await
+        })
+        .await
+    }
+
+    async fn fetch_with(
+        &self,
+        mut url: Url,
+        request: Request<'_>,
+        live: &impl Fn() -> bool,
+        mut send: impl AsyncFnMut(&Url, &Request<'_>) -> Result<reqwest::Response>,
+    ) -> Result<Fetched> {
+        let mut visited = Vec::new();
+        for hop in 0..=3 {
+            validate(&url).map_err(|_| Failure::Destination)?;
+            if visited.contains(&url) {
                 return Err(Failure::Redirect.into());
             }
-            let location = response
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-                .ok_or(Failure::Redirect)?;
-            url = url.join(location).map_err(|_| Failure::Redirect)?;
-            continue;
-        }
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let search_error = if matches!(request, Request::Search(..))
-                && !is_encoded(response.headers())
-                && matches!(
-                    content_mime(response.headers()).as_deref(),
-                    Some("application/json" | "application/problem+json")
-                ) {
-                read_search_error(&mut response, live).await?
+            visited.push(url.clone());
+            if !live() {
+                return Err(Failure::Stopped.into());
+            }
+            let mut permit = if matches!(request, Request::Page) {
+                let permit = self.pacing.acquire(&url).await?;
+                if !live() {
+                    return Err(Failure::Stopped.into());
+                }
+                Some(permit)
             } else {
                 None
             };
-            return Err(Failure::HttpStatus(status, search_error).into());
+            let mut response = send(&url, &request).await?;
+            if let Some(permit) = &mut permit {
+                permit.observe(response.status().as_u16(), response.headers())?;
+            }
+            if response.status().is_redirection() {
+                if !(hop < 3
+                    && matches!(request, Request::Page)
+                    && matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308))
+                {
+                    return Err(Failure::Redirect.into());
+                }
+                let location = response
+                    .headers()
+                    .get(header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or(Failure::Redirect)?;
+                url = url.join(location).map_err(|_| Failure::Redirect)?;
+                continue;
+            }
+            if !response.status().is_success() {
+                let status = response.status().as_u16();
+                let search_error = if matches!(request, Request::Search(..))
+                    && encoding(response.headers(), &request) == Ok(Encoding::Identity)
+                    && matches!(
+                        content_mime(response.headers()).as_deref(),
+                        Some("application/json" | "application/problem+json")
+                    ) {
+                    read_search_error(&mut response, live).await?
+                } else {
+                    None
+                };
+                return Err(Failure::HttpStatus(status, search_error).into());
+            }
+            let (content_type, encoding) =
+                check_response(response.status(), response.headers(), &request)?;
+            let mut data = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
+                append_chunk(&mut data, &chunk, live)?;
+            }
+            let body = decode_body(data, encoding, live)?;
+            return Ok(Fetched {
+                url,
+                content_type,
+                body,
+            });
         }
-        let content_type = check_response(response.status(), response.headers(), &request)?;
-        let mut data = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
-            append_chunk(&mut data, &chunk, live)?;
-        }
-        let body = String::from_utf8(data).map_err(|_| Failure::InvalidResponse)?;
-        return Ok(Fetched {
-            url,
-            content_type,
-            body,
-        });
+        Err(Failure::Redirect.into())
     }
-    Err(Failure::Redirect.into())
 }
 
 fn search_hits(data: &str) -> Result<ToolResult> {
@@ -1008,7 +1155,7 @@ mod tests {
         );
         assert_eq!(
             check_response(reqwest::StatusCode::OK, &ok_headers, &search),
-            Ok(ContentType::Json)
+            Ok((ContentType::Json, Encoding::Identity))
         );
 
         let mut page_headers = header::HeaderMap::new();
@@ -1022,7 +1169,7 @@ mod tests {
         );
         assert_eq!(
             check_response(reqwest::StatusCode::OK, &page_headers, &Request::Page),
-            Ok(ContentType::Html)
+            Ok((ContentType::Html, Encoding::Identity))
         );
         page_headers.insert(
             header::CONTENT_TYPE,
@@ -1030,7 +1177,7 @@ mod tests {
         );
         assert_eq!(
             check_response(reqwest::StatusCode::OK, &page_headers, &Request::Page),
-            Ok(ContentType::Markdown)
+            Ok((ContentType::Markdown, Encoding::Identity))
         );
 
         // Non-2xx status is reported even when Content-Type is absent.
@@ -1097,7 +1244,7 @@ mod tests {
     }
 
     #[test]
-    fn outbound_requests_include_user_agent_and_identity_encoding() -> Result<()> {
+    fn only_page_gets_prefer_html_and_advertise_gzip() -> Result<()> {
         let client = reqwest::Client::builder().no_proxy().build()?;
         let url = Url::parse("https://en.wikipedia.org/wiki/Rust")?;
         let page_req = build_request(&client, url.clone(), &Request::Page)?;
@@ -1108,14 +1255,24 @@ mod tests {
         assert_eq!(page_req.headers().get(header::ACCEPT).unwrap(), PAGE_ACCEPT);
         assert_eq!(
             page_req.headers().get(header::ACCEPT_ENCODING).unwrap(),
-            "identity"
+            "gzip"
         );
+        assert!(PAGE_ACCEPT.starts_with("text/html,"));
+        assert_eq!(page_req.method(), reqwest::Method::GET);
+        for name in ["authorization", "x-subscription-token", "referer", "cookie"] {
+            assert!(!page_req.headers().contains_key(name));
+        }
+        for request in [Request::Html, Request::Submit(String::new())] {
+            let req = build_request(&client, url.clone(), &request)?;
+            assert_eq!(req.headers()[header::ACCEPT_ENCODING], "identity");
+        }
 
         let search_req = build_request(
             &client,
             Url::parse(&brave())?,
             &Request::Search("secret-key", search_body("rust")?),
         )?;
+        assert_eq!(search_req.headers()[header::ACCEPT_ENCODING], "identity");
         assert_eq!(
             search_req.headers().get(header::USER_AGENT).unwrap(),
             USER_AGENT
@@ -1131,6 +1288,172 @@ mod tests {
                 .unwrap()
                 .is_sensitive()
         );
+        Ok(())
+    }
+
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn compressed_pages_enforce_decoded_limit_cancellation_and_encoding() {
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::CONTENT_ENCODING, "GZip".parse().unwrap());
+        assert_eq!(encoding(&headers, &Request::Page), Ok(Encoding::Gzip));
+        assert_eq!(
+            encoding(&headers, &Request::Html),
+            Err(Failure::EncodedResponse)
+        );
+        headers.append(header::CONTENT_ENCODING, "identity".parse().unwrap());
+        assert_eq!(
+            encoding(&headers, &Request::Page),
+            Err(Failure::EncodedResponse)
+        );
+        assert_eq!(
+            decode_body(gzip(b"abc"), Encoding::Gzip, &|| false),
+            Err(Failure::Stopped)
+        );
+        assert_eq!(
+            decode_body(b"bad".to_vec(), Encoding::Gzip, &|| true),
+            Err(Failure::InvalidResponse)
+        );
+        let mut data = gzip(&vec![b'a'; MAX_RESPONSE_BYTES]);
+        assert_eq!(
+            decode_body(data.clone(), Encoding::Gzip, &|| true)
+                .unwrap()
+                .len(),
+            MAX_RESPONSE_BYTES
+        );
+        data.extend(gzip(b"x"));
+        assert_eq!(
+            decode_body(data, Encoding::Gzip, &|| true),
+            Err(Failure::ResponseTooLarge)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn page_redirects_are_paced_checked_and_never_revisit_a_url() -> Result<()> {
+        let web = Web::default();
+        let url = destination("https://site.example/start")?;
+        let mut paths = Vec::new();
+        let start = tokio::time::Instant::now();
+        let fetched = web
+            .fetch_with(url.clone(), Request::Page, &|| true, async |url, _| {
+                paths.push(url.path().to_owned());
+                if url.path() == "/start" {
+                    return Ok(hyper::Response::builder()
+                        .status(301)
+                        .header("location", "/article")
+                        .body("")?
+                        .into());
+                }
+                Ok(hyper::Response::builder()
+                    .header("content-type", "text/html")
+                    .header("content-encoding", "gzip")
+                    .body(gzip(b"<main>Article body</main>"))?
+                    .into())
+            })
+            .await?;
+        assert_eq!(paths, ["/start", "/article"]);
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        assert_eq!(fetched.body, "<main>Article body</main>");
+        for (location, expected) in [
+            ("/start", Failure::Redirect),
+            ("https://127.0.0.1/", Failure::Destination),
+        ] {
+            let mut sends = 0;
+            let result = web
+                .fetch_with(url.clone(), Request::Page, &|| true, async |_, _| {
+                    sends += 1;
+                    Ok(hyper::Response::builder()
+                        .status(302)
+                        .header("location", location)
+                        .body("")?
+                        .into())
+                })
+                .await;
+            assert_eq!(result.err().unwrap().downcast::<Failure>()?, expected);
+            assert_eq!(sends, 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_challenges_and_backoff_do_not_send_followup_requests() -> Result<()> {
+        let url = destination("https://site.example/article")?;
+        for (code, header, expected, seconds) in [
+            (
+                200,
+                ("cf-mitigated", "challenge"),
+                Failure::Challenge(200),
+                60,
+            ),
+            (
+                403,
+                ("cf-mitigated", "challenge"),
+                Failure::Challenge(403),
+                60,
+            ),
+            (
+                403,
+                ("server", "private"),
+                Failure::HttpStatus(403, None),
+                60,
+            ),
+            (
+                429,
+                ("retry-after", "private"),
+                Failure::HttpStatus(429, None),
+                60,
+            ),
+            (
+                503,
+                ("retry-after", "12"),
+                Failure::HttpStatus(503, None),
+                12,
+            ),
+        ] {
+            let web = Web::default();
+            let mut sends = 0;
+            let mut send = async |_: &Url, _: &Request<'_>| {
+                sends += 1;
+                Ok(hyper::Response::builder()
+                    .status(code)
+                    .header(header.0, header.1)
+                    .header("content-type", "text/html")
+                    .body("private")?
+                    .into())
+            };
+            let failed = web
+                .fetch_with(url.clone(), Request::Page, &|| true, &mut send)
+                .await;
+            assert_eq!(failed.err().unwrap().downcast::<Failure>()?, expected);
+            let tool = Tool::FetchPage {
+                url: url.to_string(),
+            };
+            let result = recoverable_error(&tool, expected).unwrap();
+            assert!(!serde_json::to_string(&result)?.contains("private"));
+            tokio::time::advance(Duration::from_secs(seconds - 1)).await;
+            let other = web.pacing.acquire(&url.join("/other")?).await;
+            if expected == Failure::HttpStatus(403, None) {
+                drop(other?);
+            } else {
+                assert!(matches!(other, Err(Failure::PageCooldown)));
+            }
+            let blocked = web
+                .clone()
+                .fetch_with(url.clone(), Request::Page, &|| true, &mut send)
+                .await;
+            assert_eq!(
+                blocked.err().unwrap().downcast::<Failure>()?,
+                Failure::PageCooldown
+            );
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert_eq!(sends, 1);
+            drop(web.pacing.acquire(&url).await?);
+        }
         Ok(())
     }
 
@@ -1204,7 +1527,7 @@ mod tests {
         assert_eq!(
             fetch_403,
             ToolResult::UntrustedPage {
-                text: "fetch_page failed: HTTP 403 forbidden".into(),
+                text: "fetch_page failed: HTTP 403 forbidden. Do not retry now. Use a different public source.".into(),
                 truncated: false,
             }
         );

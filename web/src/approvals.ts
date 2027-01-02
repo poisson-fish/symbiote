@@ -140,6 +140,13 @@ export function outcome(a: Approval) {
     terminated: "Terminated",
     applied: "Applied",
     retrieved: "Retrieved",
+    "HTTP 403 forbidden": "HTTP 403 Forbidden",
+    "HTTP 429 rate limited": "HTTP 429 Rate limited",
+    "HTTP 403 challenge": "HTTP 403 · Site verification required",
+    "site challenge": "Site verification required",
+    "page cooldown": "Page on cooldown",
+    "page busy": "Page fetch busy",
+    "web error": "Web request failed",
     executed: "Executed",
   }
   return labels[a.outcome] ?? "Outcome unknown"

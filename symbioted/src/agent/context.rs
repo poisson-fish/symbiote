@@ -42,6 +42,9 @@ pub(super) fn task_guidance(instruction: &mut String, tools: &[&str]) -> usize {
     if web {
         instruction.push_str(" Use web tools for public facts that need verification. Keep queries and URLs free of private data.");
     }
+    if tools.contains(&"fetch_page") && tools.contains(&"web_search") {
+        instruction.push_str(" If a page is blocked, use web_search to find another public source. Never report a blocked page as read.");
+    }
     start
 }
 

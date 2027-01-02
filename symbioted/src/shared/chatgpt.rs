@@ -31,6 +31,7 @@ struct Tokens {
 
 fn client() -> Result<Client> {
     Ok(Client::builder()
+        .http1_only()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())

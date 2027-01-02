@@ -395,7 +395,7 @@ test("workspace discovery combines bounded pages from the same host", async (t) 
   )
 })
 
-import { AuditLog, defaults, rulesFor, timeLeft, type Approval } from "../src/approvals.ts"
+import { AuditLog, defaults, outcome, rulesFor, timeLeft, type Approval } from "../src/approvals.ts"
 
 test("approval replay replaces pending in place, preserves turn order and exports safe status", () => {
   const log = new AuditLog()
@@ -421,6 +421,11 @@ test("approval replay replaces pending in place, preserves turn order and export
     task: false,
     profile: "restricted",
   }
+  const page: Approval = { ...pending, tool: "fetch_page", decision: "approved" }
+  assert.equal(outcome({ ...page, outcome: "HTTP 403 forbidden" }), "HTTP 403 Forbidden")
+  assert.equal(outcome({ ...page, outcome: "HTTP 403 challenge" }), "HTTP 403 · Site verification required")
+  assert.equal(outcome({ ...page, outcome: "page cooldown" }), "Page on cooldown")
+  assert.equal(outcome({ ...page, outcome: "private detail" }), "Outcome unknown")
   log.add({ session, cursor: 1, record: { kind: "turn", actor: "ari", run: "a", profile: "restricted" } })
   log.add({ session, cursor: 2, record: pending })
   assert.match(log.merge(lines)[1].text, /Awaiting approval/)

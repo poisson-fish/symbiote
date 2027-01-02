@@ -45,6 +45,23 @@ pub(crate) fn execution_uncertain(status: &str) -> bool {
     execution_status(status).is_none()
 }
 
+// The original v1 web observations contain untrusted page text, even on
+// errors. Only an independently recorded gateway outcome can classify them.
+pub(crate) fn web_outcome(value: &str) -> Option<&'static str> {
+    [
+        "retrieved",
+        "HTTP 403 forbidden",
+        "HTTP 429 rate limited",
+        "HTTP 403 challenge",
+        "site challenge",
+        "page cooldown",
+        "page busy",
+        "web error",
+    ]
+    .into_iter()
+    .find(|&status| status == value)
+}
+
 impl Action {
     fn finish(&mut self, result: &ToolResult) {
         self.outcome = match (self.effect, result) {
@@ -60,7 +77,7 @@ impl Action {
             (
                 Effect::Disclose,
                 ToolResult::UntrustedPage { .. } | ToolResult::UntrustedSearch { .. },
-            ) => Some("retrieved"),
+            ) => Some("response received"),
             _ => None,
         };
     }
@@ -199,14 +216,18 @@ impl History {
         &mut self,
         mut lookup: impl FnMut(RunId, CallId) -> anyhow::Result<Option<String>>,
     ) -> anyhow::Result<()> {
-        for action in self.actions.iter_mut().filter(|a| a.outcome.is_none()) {
+        for action in self
+            .actions
+            .iter_mut()
+            .filter(|a| a.outcome.is_none() || a.outcome == Some("response received"))
+        {
             action.outcome = match (action.effect, lookup(action.run, action.call)?.as_deref()) {
                 (_, Some("denied" | "not accepted")) => Some("denied"),
                 (Effect::Write, Some("applied")) => Some("applied, verify separately"),
-                (Effect::Disclose, Some("retrieved")) => Some("retrieved"),
+                (Effect::Disclose, Some(value)) => web_outcome(value).or(action.outcome),
                 (Effect::Execute, Some("nonzero exit")) => Some("nonzero exit"),
                 (Effect::Execute, Some(value)) => execution_status(value),
-                _ => None,
+                _ => action.outcome,
             };
         }
         Ok(())
@@ -378,6 +399,36 @@ mod tests {
         assert_eq!(execution_status("exit status: 0"), Some("exit 0"));
         assert_eq!(execution_status("exit 17"), Some("nonzero exit"));
         assert!(execution_uncertain("unknown"));
+        Ok(())
+    }
+
+    #[test]
+    fn disclosure_summary_uses_only_trusted_receipts() -> anyhow::Result<()> {
+        let mut t = Timeline::new();
+        let call = t.action(Effect::Disclose);
+        t.push(EventKind::ToolFinished {
+            call,
+            result: ToolResult::UntrustedPage {
+                text: "fetch_page failed: HTTP 403 forbidden".into(),
+                truncated: false,
+            },
+        });
+        t.history
+            .recover(|_, _| Ok(Some("private detail".into())))?;
+        let summary = t.history.render(true, true).unwrap();
+        assert!(summary.contains("disclosure response received"));
+        assert!(!summary.contains("403") && !summary.contains("private"));
+        t.history.recover(|_, id| {
+            assert_eq!(id, call);
+            Ok(Some("HTTP 403 challenge".into()))
+        })?;
+        assert!(
+            t.history
+                .render(true, true)
+                .unwrap()
+                .contains("disclosure HTTP 403 challenge")
+        );
+        assert!(!t.history.unresolved());
         Ok(())
     }
 
