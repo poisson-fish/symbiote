@@ -57,6 +57,7 @@ struct Spec {
     #[serde(rename = "reply_tokens", skip_serializing)]
     _legacy_reply_tokens: Option<u32>,
     daily_runs: u32,
+    max_concurrent_requests: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     run_limits: Option<RunLimits>,
     #[serde(default)]
@@ -151,13 +152,27 @@ impl Spec {
         let mut profile = json!({
             "endpoint": self.endpoint, "destination": self.destination, "model": self.model,
             "context_tokens": self.context_tokens, "features": features,
+            "max_concurrent_requests": self.max_concurrent_requests.unwrap_or(0),
             "outbound": if workspace_data { "workspace" } else { "prompt_only" },
             "limits": {"run_tokens":run_tokens,"steps":steps}
         });
         if let Some(key) = key {
             profile["secret_file"] = json!(dir.join(Uuid::parse_str(key)?.to_string()));
         }
-        ChatCompletions::managed(id, profile)
+        let mut model = ChatCompletions::managed(id, profile)?;
+        let dir = dir.to_owned();
+        let id = id.to_owned();
+        model.schedule(&dir.join("shared.sqlite3"), move || {
+            let raw: String = state::open(&dir)?.query_row(
+                "SELECT config FROM browser_profiles WHERE id=?",
+                [&id],
+                |row| row.get(0),
+            )?;
+            Ok(serde_json::from_str::<Spec>(&raw)?
+                .max_concurrent_requests
+                .unwrap_or(0))
+        });
+        Ok(model)
     }
 }
 
@@ -293,16 +308,44 @@ pub(super) fn run_policy(
     client: &Client,
     id: &str,
 ) -> Result<(String, ApprovalMode, bool)> {
-    let (version, raw): (String, String) = db.query_row(
-        "SELECT version,config FROM browser_profiles WHERE segment=? AND id=?",
+    let (binding, key, raw): (String, Option<String>, String) = db.query_row(
+        "SELECT binding,key_id,config FROM browser_profiles WHERE segment=? AND id=?",
         params![client.segment, id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
-    let spec: Spec = serde_json::from_str(&raw)?;
+    let mut spec: Spec = serde_json::from_str(&raw)?;
+    // Editor revisions still change on every save. Live runs only need to
+    // stop for changes to the binding, credentials or execution policy.
+    spec.max_concurrent_requests = None;
+    // Older stored specs omit unchecked boxes and empty spending limits.
+    // The editor submits those defaults when changing only concurrency.
+    for opt in [
+        &mut spec.grep,
+        &mut spec.create,
+        &mut spec.worker_system,
+        &mut spec.worker_gpus,
+        &mut spec.worker_network,
+        &mut spec.web_search,
+        &mut spec.fetch_page,
+        &mut spec.browser,
+    ] {
+        opt.get_or_insert(false);
+    }
+    if let Some(limits) = &mut spec.run_limits {
+        limits.model_calls = limits
+            .model_calls
+            .or_else(|| limits.steps.filter(|n| n.get() != 8));
+        limits.steps = None;
+        if limits.model_calls.is_none() && limits.tokens.is_none() {
+            spec.run_limits = None;
+        }
+    }
+    let version = digest(serde_json::to_vec(&(binding, key, &spec))?);
     Ok((version, spec.command_approval, spec.share_fleet))
 }
 
-pub(super) fn version(db: &Connection, client: &Client, id: &str) -> Result<String> {
+#[cfg(test)]
+fn version(db: &Connection, client: &Client, id: &str) -> Result<String> {
     Ok(db.query_row(
         "SELECT version FROM browser_profiles WHERE segment=? AND id=?",
         params![client.segment, id],
@@ -372,7 +415,8 @@ pub(super) fn settings(dir: &Path, db: &Connection, c: &Client) -> Result<Value>
     let mut rows = q.query(params![uid, c.segment])?;
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        let spec: Spec = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        let mut spec: Spec = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        spec.max_concurrent_requests.get_or_insert(0);
         let workers = if managed {
             vec![]
         } else {
@@ -632,6 +676,8 @@ fn apply_checked(
             let old: Spec = serde_json::from_str(raw)?;
             // An older dashboard cannot edit independent limits. Preserve
             // them on key rotation or changes to unrelated options.
+            spec.max_concurrent_requests =
+                spec.max_concurrent_requests.or(old.max_concurrent_requests);
             spec.grep = spec.grep.or(old.grep.filter(|_| spec.read));
             spec.create = spec.create.or(old.create.filter(|_| spec.patch));
             spec.worker_system = spec.worker_system.or(old.worker_system);
@@ -648,6 +694,7 @@ fn apply_checked(
                 "Use a new profile for a new endpoint"
             );
         }
+        spec.max_concurrent_requests.get_or_insert(0);
         // Validate fully before writing any credential. Never deserialize
         // credential paths, trust anchors or arbitrary tool features here.
         spec.build(dir, &id, None)?;
@@ -787,7 +834,11 @@ mod tests {
         spec.grep = Some(true);
         spec.create = Some(true);
         let model = build(&spec)?;
-        assert_eq!(model.profile.tools(Some(&Fixture(false))), old);
+        assert!(old.contains(&"edit_lines"));
+        assert_eq!(
+            model.profile.tools(Some(&Fixture(false))),
+            ["list", "read", "search", "patch"]
+        );
         let names = model.profile.tools(Some(&Fixture(true)));
         assert!(names.contains(&"grep") && names.contains(&"create"));
         spec.read = false;
@@ -908,8 +959,22 @@ mod tests {
         assert_eq!(info["profiles"][0]["has_key"], true);
         assert!(resolve(dir, &db, &ari, "web-local").is_ok());
         let prior = version(&db, &ari, "web-local")?;
-        let (_, quota, binding) = resolve(dir, &db, &ari, "web-local")?;
+        let (live, quota, binding) = resolve(dir, &db, &ari, "web-local")?;
         assert_eq!(quota, 7);
+        let policy = run_policy(&db, &ari, "web-local")?;
+        let mut resize = input.clone();
+        resize["version"] = json!(prior);
+        resize["key"] = Value::Null;
+        resize["spec"]["max_concurrent_requests"] = json!(33);
+        assert!(apply(dir, &mut db, &ari, change(&resize)).is_err());
+        resize["spec"]["max_concurrent_requests"] = json!(32);
+        resize["spec"]["run_limits"] = json!({"tokens":null});
+        resize["spec"]["worker_network"] = json!(false);
+        apply(dir, &mut db, &ari, change(&resize))?;
+        assert_eq!(crate::agent::Provider::max_concurrent_requests(&live), 32);
+        assert_eq!(run_policy(&db, &ari, "web-local")?, policy);
+        assert_ne!(version(&db, &ari, "web-local")?, prior);
+        let info = settings(dir, &db, &ari)?;
         let key_file = |db: &Connection| -> Result<PathBuf> {
             Ok(dir.join(
                 db.query_row("SELECT key_id FROM browser_profiles", [], |r| {

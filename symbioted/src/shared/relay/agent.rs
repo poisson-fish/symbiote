@@ -9,7 +9,7 @@ use tokio::{io::DuplexStream, sync::mpsc, task::JoinSet, time::sleep};
 
 pub(crate) enum Incoming {
     Browser(DuplexStream, Option<String>, Option<u64>, Option<String>),
-    Fleet(DuplexStream, String),
+    Fleet(DuplexStream, String, FleetRoute),
     Client(DuplexStream),
     Peer(DuplexStream),
 }
@@ -101,12 +101,12 @@ async fn host(
                     .and_then(|h| h.to_str().ok())
                     .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
                     .map(str::to_owned);
-                let is_fleet = request.headers().get("symbiote-fleet")
-                    .and_then(|h|h.to_str().ok()).is_some_and(|v| v == "1");
+                let fleet = request.headers().get("symbiote-fleet")
+                    .and_then(|h|h.to_str().ok()).and_then(FleetRoute::parse)
+                    .filter(|_| matches!(route.via, Via::Nexus));
                 if let Ok((stream, pin)) = mux::Stream::accept(request, reply) {
                     let (dir, changes, tx) = (dir.to_owned(), changes.clone(), tx.clone());
                     let browser = pin == mux::BROWSER && matches!(route.via, Via::Nexus);
-                    let fleet = is_fleet && matches!(route.via, Via::Nexus);
                     streams.spawn(async move {
                         if browser {
                             let (mut pipe, socket) = tokio::io::duplex(MAX_FRAME);
@@ -116,9 +116,9 @@ async fn host(
                             }
                             return;
                         }
-                        if fleet {
+                        if let Some(role) = fleet {
                             let (mut pipe, socket) = tokio::io::duplex(MAX_FRAME);
-                            if tx.try_send(Incoming::Fleet(socket, pin)).is_ok() {
+                            if tx.try_send(Incoming::Fleet(socket, pin, role)).is_ok() {
                                 let mut stream = stream;
                                 let _ = tokio::io::copy_bidirectional(&mut stream, &mut pipe).await;
                             }

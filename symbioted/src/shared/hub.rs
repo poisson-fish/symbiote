@@ -45,6 +45,10 @@ pub(super) struct Peer {
     tx: tokio::sync::mpsc::Sender<Request>,
 }
 impl Peer {
+    pub(super) fn connected(&self) -> bool {
+        self.enabled.load(Relaxed) && !self.tx.is_closed()
+    }
+
     // Called from a blocking agent or inspection thread only.
     pub fn call(
         &self,
@@ -473,6 +477,7 @@ fn enroll(
                             | "search"
                             | "grep"
                             | "create"
+                            | "edit_lines"
                             | "powershell"
                             | "shell"
                             | "sandbox"

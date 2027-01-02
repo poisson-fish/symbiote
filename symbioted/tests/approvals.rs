@@ -137,6 +137,7 @@ fn consent_is_one_use_and_fails_closed() -> Result<()> {
         send(
             reader.get_ref(),
             &Command::Submit {
+                allow_delegation: false,
                 approval_version: None,
                 tool_call_limit: None,
                 approval_timeout_seconds: (mode == Mode::Timeout).then_some(1),
@@ -168,6 +169,7 @@ fn consent_is_one_use_and_fails_closed() -> Result<()> {
                         run,
                         call,
                         approve: mode != Mode::Deny,
+                        handoff: None,
                     };
                     if mode == Mode::ApproveTwice {
                         let barrier = Barrier::new(2);

@@ -19,6 +19,33 @@ const WINDOW: u32 = 64 * 1024;
 const FRAME: usize = 16 * 1024;
 const PATH: &str = "/link";
 pub(super) const BROWSER: &str = "browser-v1";
+// The authenticated coordinator assigns this role before the inner TLS
+// handshake. A request body can never change which service accepts it.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FleetRoute {
+    Provider,
+    Inspection,
+    Session,
+}
+
+#[allow(dead_code)]
+impl FleetRoute {
+    pub(crate) fn header(self) -> &'static str {
+        match self {
+            Self::Provider => "1",
+            Self::Inspection => "inspection",
+            Self::Session => "session",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        [Self::Provider, Self::Inspection, Self::Session]
+            .into_iter()
+            .find(|r| r.header() == value)
+    }
+}
+
 const PIN: &str = "symbiote-device";
 
 pub(super) type Sender = h2::client::SendRequest<Bytes>;
@@ -94,12 +121,12 @@ impl Stream {
     }
 
     pub async fn open(sender: Sender, pin: &str) -> Result<Self> {
-        Self::open_inner(sender, pin, None, None, None, false).await
+        Self::open_inner(sender, pin, None, None, None, None).await
     }
 
     #[allow(dead_code)]
-    pub(super) async fn open_fleet(sender: Sender, pin: &str) -> Result<Self> {
-        Self::open_inner(sender, pin, None, None, None, true).await
+    pub(super) async fn open_fleet(sender: Sender, pin: &str, route: FleetRoute) -> Result<Self> {
+        Self::open_inner(sender, pin, None, None, None, Some(route)).await
     }
 
     #[allow(dead_code)]
@@ -110,15 +137,7 @@ impl Stream {
         owner_until: Option<i64>,
         confirm_key: &str,
     ) -> Result<Self> {
-        Self::open_inner(
-            sender,
-            pin,
-            principal,
-            owner_until,
-            Some(confirm_key),
-            false,
-        )
-        .await
+        Self::open_inner(sender, pin, principal, owner_until, Some(confirm_key), None).await
     }
 
     async fn open_inner(
@@ -127,12 +146,12 @@ impl Stream {
         principal: Option<&str>,
         owner_until: Option<i64>,
         confirm_key: Option<&str>,
-        fleet: bool,
+        fleet: Option<FleetRoute>,
     ) -> Result<Self> {
         let mut request = Request::post("https://device.symbiote.invalid/link").header(PIN, pin);
-        if fleet {
+        if let Some(route) = fleet {
             ensure!(pin != BROWSER, "unexpected fleet browser pin");
-            request = request.header("symbiote-fleet", "1");
+            request = request.header("symbiote-fleet", route.header());
         }
         if let Some(value) = principal {
             ensure!(pin == BROWSER, "unexpected browser principal");

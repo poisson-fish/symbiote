@@ -333,6 +333,7 @@ pub fn serve(
                     call: proposal.call,
                     action: proposal.request.action.clone(),
                     review: proposal.review.clone(),
+                    handoff: None,
                     expires_ms,
                 };
                 pending = Some(proposal);
@@ -343,6 +344,7 @@ pub fn serve(
                 run,
                 call,
                 approve,
+                handoff: None,
             }) if session == id => {
                 if pending
                     .as_ref()
@@ -380,6 +382,7 @@ pub fn serve(
                 reply
             }
             Message::Command(Command::Submit {
+                allow_delegation: false,
                 approval_version: None,
                 approval_timeout_seconds,
                 tool_call_limit,

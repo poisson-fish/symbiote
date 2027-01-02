@@ -51,6 +51,8 @@ pub(super) struct App {
     pub auth: Accounts,
     pub hub: Hub,
     pub live: Mutex<HashMap<String, Arc<Live>>>,
+    pub agent_changed: std::sync::Condvar,
+    pub parallel_children: Arc<Semaphore>,
 }
 impl App {
     pub(super) fn client(&self, headers: &HeaderMap) -> Result<(Connection, Client)> {
@@ -265,6 +267,8 @@ async fn serve_inner(
         phones: Default::default(),
         attendance: Default::default(),
         live: Mutex::default(),
+        agent_changed: std::sync::Condvar::new(),
+        parallel_children: Arc::new(Semaphore::new(runs::MAX_RUNS)),
     });
     app.recover(&db)?;
     let clients = if direct {
@@ -413,10 +417,10 @@ async fn serve_inner(
                     });
                 }
                 relay::Incoming::Browser(..) => (),
-                relay::Incoming::Fleet(io, pin) if network == Network::Nexus => {
+                relay::Incoming::Fleet(io, pin, route) if network == Network::Nexus => {
                     let app = app.clone();
                     tokio::spawn(async move {
-                        if let Err(err) = fleet::serve(app, io, pin).await {
+                        if let Err(err) = fleet::serve(app, io, pin, route).await {
                             eprintln!("Fleet peer request failed: {err}");
                         }
                     });
@@ -477,7 +481,9 @@ fn select(
     ensure!(state::hosting(db)?, "Chat hosting paused");
     let worker = target.worker.context("select worker")?;
     let profile = target.profile.context("select profile")?;
-    let tx = db.unchecked_transaction()?;
+    // Acquire the writer before taking our snapshot. A queued conversation
+    // can append a notice between model discovery and session creation.
+    let tx = rusqlite::Transaction::new_unchecked(db, rusqlite::TransactionBehavior::Immediate)?;
     let rights = c.rights(&tx, &worker)?;
     let model = Catalog::new(app, &tx, c)?.get(&rights, &profile);
     let Some(model) = model else {
@@ -521,6 +527,8 @@ fn select(
             .query_row(
                 "SELECT session FROM scopes WHERE owner=? AND segment=? AND worker=? AND root=?
              AND profile=? AND provider_binding IS ? AND destination=?
+             AND NOT EXISTS(SELECT 1 FROM agent_origins WHERE session=scopes.session)
+             AND NOT EXISTS(SELECT 1 FROM agent_turns a WHERE a.child_session=scopes.session)
              AND NOT EXISTS(SELECT 1 FROM chat_views v WHERE v.session=scopes.session AND v.actor=scopes.owner AND v.archived)
              ORDER BY rowid DESC LIMIT 1",
                 params![
@@ -597,10 +605,12 @@ fn apply(
         "unexpected target"
     );
     match cmd {
+        Command::Agents { session } => runs::agents(&db, &c, session),
         Command::Open { session, .. } => Ok(Reply::Opened {
             session: select(app, &db, &c, session, target)?,
         }),
         Command::Submit {
+            allow_delegation,
             approval_version,
             approval_timeout_seconds,
             tool_call_limit,
@@ -615,6 +625,7 @@ fn apply(
             runs::Prompt::New(text),
             None,
             runs::TurnOptions {
+                allow_delegation,
                 reviews: access.map(|a| a.reviews),
                 version: approval_version,
                 timeout_seconds: approval_timeout_seconds,
@@ -622,6 +633,7 @@ fn apply(
             },
         ),
         Command::Revise {
+            allow_delegation,
             session,
             request,
             revision,
@@ -636,6 +648,7 @@ fn apply(
             runs::Prompt::Revise(revision),
             None,
             runs::TurnOptions {
+                allow_delegation,
                 reviews: access.map(|a| a.reviews),
                 version: approval_version,
                 timeout_seconds: approval_timeout_seconds,
@@ -647,6 +660,7 @@ fn apply(
             run,
             call,
             approve,
+            handoff,
         } => {
             Scope::load(&db, &c, session, true)?;
             let live = app.live.lock().unwrap();
@@ -660,7 +674,7 @@ fn apply(
                 };
                 ensure!(revision == Some(review.revision.as_str()), "changed review");
             }
-            active.decide(db, &c, call, approve, access)?;
+            active.decide(db, &c, call, approve, handoff, access)?;
             Ok(Reply::Ready)
         }
         Command::Cancel { session, run } => {
@@ -738,6 +752,7 @@ async fn image(State(app): State<Arc<App>>, req: Request) -> Response {
         let _slot = slot;
         let mut bytes = body.as_ref();
         let Some(Command::Submit {
+            allow_delegation,
             approval_version,
             approval_timeout_seconds,
             tool_call_limit,
@@ -756,6 +771,7 @@ async fn image(State(app): State<Arc<App>>, req: Request) -> Response {
             runs::Prompt::New(text),
             Some((&choice, bytes)),
             runs::TurnOptions {
+                allow_delegation,
                 reviews,
                 version: approval_version,
                 timeout_seconds: approval_timeout_seconds,
@@ -988,7 +1004,7 @@ fn discovery_page(
                                                 && m.allows_command(t)
                                         }))
                             }
-                            "create" => {
+                            "create" | "edit_lines" => {
                                 rights.contains("patch")
                                     && rights.contains("output")
                                     && rights.contains("approve")
@@ -1088,9 +1104,12 @@ fn session_list(
     let mut catalog = Catalog::new(app, &tx, c)?;
     let mut q = tx.prepare(
         "SELECT s.session, EXISTS(SELECT 1 FROM runs r WHERE r.session=s.session AND r.finished=0) AS active,
-                (SELECT id FROM runs r WHERE r.session=s.session ORDER BY rowid DESC LIMIT 1)
+                (SELECT id FROM runs r WHERE r.session=s.session ORDER BY rowid DESC LIMIT 1),
+                d.machine
          FROM scopes s LEFT JOIN shares x ON x.session=s.session AND x.actor=?1
+         LEFT JOIN agent_destinations d ON d.session=s.session
          WHERE s.segment=?2 AND (s.owner=?1 OR x.actor IS NOT NULL)
+         AND NOT EXISTS(SELECT 1 FROM agent_origins WHERE session=s.session)
          AND (?3 OR NOT EXISTS(SELECT 1 FROM chat_views v WHERE v.session=s.session AND v.actor=?1 AND v.archived))
          ORDER BY active DESC, coalesce((SELECT max(rowid) FROM runs r WHERE r.session=s.session),0) DESC,s.rowid DESC LIMIT 256")?;
     let rows = q.query_map(params![c.actor, c.segment, c.browser], |r| {
@@ -1098,11 +1117,12 @@ fn session_list(
             r.get::<_, String>(0)?,
             r.get::<_, bool>(1)?,
             r.get::<_, Option<String>>(2)?,
+            r.get::<_, Option<String>>(3)?,
         ))
     })?;
     let mut items = Vec::new();
     for row in rows {
-        let (id, active, latest) = row?;
+        let (id, active, latest, machine) = row?;
         let Ok(scope) = Scope::load(&tx, c, id.parse()?, false) else {
             continue;
         };
@@ -1111,11 +1131,20 @@ fn session_list(
             .map_or_else(|| "history only".into(), |m| m.selector);
         let mut item =
             json!({"session":id,"worker":scope.worker,"active":active,"profile":profile});
+        let parent = runs::parent(&tx, scope.id)?;
+        if let Some(parent) = parent {
+            item["parent_session"] = json!(parent);
+            if let Some(machine) = machine {
+                item["agent_machine"] = json!(machine);
+            }
+        }
         if c.browser {
             item["owned"] = json!(scope.owner == c.actor);
             item["latest"] = json!(latest);
             item["generation"] = json!(scope.generation);
-            item["approval"] = super::approvals::current(&tx, c, scope.id)?
+            // Child submits pin the parent's profile version. Live verification
+            // still belongs to the particular session on this connection.
+            item["approval"] = super::approvals::current(&tx, c, parent.unwrap_or(scope.id))?
                 .map(|s| s.status(scope.id, reviews))
                 .unwrap_or(Value::Null);
             // Only derive a preview after all the replay checks above.
@@ -1260,6 +1289,49 @@ fn next_event(db: &Connection, id: SessionId, after: u64) -> Result<Option<Event
         .optional()?;
     data.map(|d| decode(&d)).transpose()
 }
+
+// The right to read conversation history does not convey the right to
+// inspect another actor's file review. Apply the same rule on every feed.
+fn visible_event(
+    db: &Connection,
+    client: &Client,
+    scope: &Scope,
+    after: u64,
+    export: bool,
+) -> Result<Option<Event>> {
+    let mut event = next_event(db, scope.id, after)?;
+    if let Some(Event {
+        kind: EventKind::ToolFinished { call, file, .. },
+        run,
+        ..
+    }) = &mut event
+        && file.as_ref().is_some_and(|f| f.diff.is_some())
+    {
+        let rights = client.rights(db, &scope.worker)?;
+        let remote_owner = client.nexus_account(db)?
+            && client.actor == scope.owner
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM agent_destinations WHERE session=?
+                                   AND json_extract(target,'$.client')=?)",
+                params![scope.id.to_string(), client.id],
+                |r| r.get::<_, bool>(0),
+            )?;
+        if export
+            || (!remote_owner
+                && !["output", "approve", "patch"]
+                    .iter()
+                    .all(|key| rights.contains(*key)))
+            || !db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM approvals WHERE call=? AND run=? AND actor=?)",
+                params![call.to_string(), run.to_string(), client.actor],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            *file = None;
+        }
+    }
+    Ok(event)
+}
 #[derive(Deserialize)]
 struct Artifact {
     session: SessionId,
@@ -1274,10 +1346,12 @@ async fn artifact(
         let (db, c) = app.client(&headers)?;
         let scope = Scope::load(&db, &c, q.session, false)?;
         ensure!(c.rights(&db, &scope.worker)?.contains("output"), "denied");
-        let e = next_event(
+        let e = visible_event(
             &db,
-            q.session,
+            &c,
+            &scope,
             q.sequence.checked_sub(1).context("invalid sequence")?,
+            false,
         )?
         .context("missing")?;
         ensure!(
@@ -1345,7 +1419,13 @@ impl Feed {
         let tx = self.db.unchecked_transaction()?;
         let scope = Scope::load(&tx, &self.client, id, false)?;
         ensure!(self.cursor.matches(&scope), "transcript changed");
-        let event = next_event(&tx, id, self.cursor.after)?;
+        let event = visible_event(
+            &tx,
+            &self.client,
+            &scope,
+            self.cursor.after,
+            self.cursor.export,
+        )?;
         tx.commit()?;
         if let Some(event) = event {
             self.cursor.after = event.sequence;
@@ -1525,7 +1605,7 @@ fn sync_page(app: &App, db: &Connection, c: &Client, mut cursor: Cursor) -> Resu
     let mut size = 0;
     let mut more = true;
     for _ in 0..64 {
-        let Some(ev) = next_event(&tx, cursor.session, cursor.after)? else {
+        let Some(ev) = visible_event(&tx, c, &scope, cursor.after, cursor.export)? else {
             more = false;
             break;
         };

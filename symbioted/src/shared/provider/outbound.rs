@@ -32,6 +32,7 @@ struct Policy {
 #[serde(deny_unknown_fields)]
 struct Publication {
     billing_owner: String,
+    max_concurrent_requests: Option<u8>,
     subscription: Option<SubscriptionProfile>,
     #[serde(default)]
     quota: quota::Quota,
@@ -66,14 +67,35 @@ struct Grant {
 
 impl Publication {
     fn load(&self, path: &Path, name: &str) -> Result<ChatCompletions> {
-        match &self.subscription {
+        let mut adapter = match &self.subscription {
             Some(SubscriptionProfile::OllamaCloud {
                 model,
                 context_tokens,
                 limits,
             }) => ChatCompletions::ollama_cloud(name, model, *context_tokens, *limits),
             None => ChatCompletions::shared(path, name),
-        }
+        }?;
+        self.quota.validate()?;
+        let limit = self
+            .max_concurrent_requests
+            .or(adapter.explicit_max)
+            .or(self.quota.concurrent)
+            .unwrap_or(0);
+        ensure!(limit <= 32, "maximum concurrent requests must be 0–32");
+        adapter.profile.max_concurrent_requests = limit;
+        let name = name.to_owned();
+        let source = path.to_owned();
+        adapter.schedule(path, move || {
+            let policy = source.with_file_name("provider.json");
+            if !policy.try_exists()? {
+                return Ok(limit);
+            }
+            capacities(&policy)?
+                .get(&name)
+                .copied()
+                .context("profile removed")
+        });
+        Ok(adapter)
     }
 
     fn revision(&self, issuer: &str, model: &ChatCompletions) -> Result<String> {
@@ -170,7 +192,7 @@ impl Policy {
                 continue;
             }
             if publication.subscription.is_none() && !watched.contains_key(&path) {
-                watched.insert(path.clone(), digest(read(&path)?));
+                watched.insert(path.clone(), policy_digest(&path, &read(&path)?)?);
             }
             ensure!(profiles.len() < MAX_PROFILES, "too many profiles");
             let model = publication.load(&path, id)?;
@@ -194,9 +216,71 @@ impl Policy {
     }
 }
 
+// Exclude only scheduling inputs. Grants, quotas, credentials and endpoints
+// still invalidate all outstanding calls on a policy change.
+fn policy_digest(path: &Path, bytes: &[u8]) -> Result<String> {
+    let mut config: serde_json::Value = match path.file_name().and_then(|p| p.to_str()) {
+        Some("provider.json" | "profiles.json") => serde_json::from_slice(bytes)?,
+        _ => return Ok(digest(bytes)),
+    };
+    let file = path.ends_with("profiles.json");
+    let profiles = if file {
+        &mut config
+    } else {
+        &mut config["profiles"]
+    };
+    if let Some(profiles) = profiles.as_object_mut() {
+        for item in profiles.values_mut() {
+            let object = item.as_object_mut().context("invalid profile")?;
+            object.remove("max_concurrent_requests");
+            if !file && let Some(quota) = object.get_mut("quota").and_then(|v| v.as_object_mut()) {
+                quota.remove("concurrent");
+                if quota.is_empty() {
+                    object.remove("quota");
+                }
+            }
+        }
+    }
+    Ok(digest(serde_json::to_vec(&config)?))
+}
+
+fn capacities(policy: &Path) -> Result<BTreeMap<String, u8>> {
+    #[derive(Deserialize)]
+    struct Setting {
+        max_concurrent_requests: Option<u8>,
+    }
+    let cfg: Policy = serde_json::from_slice(&read(policy)?)?;
+    let path = policy.with_file_name("profiles.json");
+    let local: BTreeMap<String, Setting> = if path.try_exists()? {
+        serde_json::from_slice(&read(&path)?)?
+    } else {
+        BTreeMap::new()
+    };
+    let mut result = BTreeMap::new();
+    for (id, publication) in cfg.profiles {
+        publication.quota.validate()?;
+        let n = publication
+            .max_concurrent_requests
+            .or_else(|| {
+                local
+                    .get(&id)
+                    .filter(|_| publication.subscription.is_none())
+                    .and_then(|s| s.max_concurrent_requests)
+            })
+            .or(publication.quota.concurrent)
+            .unwrap_or(0);
+        ensure!(n <= 32, "maximum concurrent requests must be 0–32");
+        result.insert(id, n);
+    }
+    Ok(result)
+}
+
 fn current(files: &BTreeMap<PathBuf, String>) -> Result<()> {
     for (path, expected) in files {
-        ensure!(digest(read(path)?) == *expected, "provider policy changed");
+        ensure!(
+            policy_digest(path, &read(path)?)? == *expected,
+            "provider policy changed"
+        );
     }
     Ok(())
 }
@@ -231,7 +315,7 @@ pub(in crate::shared) async fn connect(
     );
     let cfg = uplink::client(&link, &issuer)?;
     let mut ws = uplink::dial(address, &issuer, cfg, "provider", relay.as_ref()).await?;
-    let mut watched = BTreeMap::from([(path, digest(data))]);
+    let mut watched = BTreeMap::from([(path.clone(), policy_digest(&path, &data)?)]);
     let invite = link.join("invite");
     // Never include deserializer errors, invitations or peer data in logs.
     let cadence = relay.map(|link| link.presence_seconds).unwrap_or_default();
@@ -308,10 +392,9 @@ async fn enroll<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(profiles)
 }
 
-// One HTTP reader per link. The single-slot channel and the credit window
+// One HTTP reader per admitted request. The single-slot channel and the credit window
 // keep the blocking adapter bounded without blocking heartbeats or cancel.
 struct Active {
-    id: Uuid,
     cancel: Arc<AtomicBool>,
     deadline: Instant,
     credit: usize,
@@ -363,7 +446,6 @@ impl Active {
         let cancel = Arc::new(AtomicBool::default());
         let (tx, rx) = mpsc::channel(1);
         let active = Self {
-            id,
             deadline,
             credit: WINDOW,
             cancel: cancel.clone(),
@@ -380,6 +462,22 @@ impl Active {
                 if control.stopped() {
                     return Err(ErrorCode::LimitReached);
                 }
+                let permit = model
+                    .acquire(control, &mut || {
+                        tx.blocking_send(Frame::Queued { id })?;
+                        Ok(())
+                    })
+                    .map_err(|_| {
+                        if control.stopped() {
+                            ErrorCode::LimitReached
+                        } else {
+                            ErrorCode::ProfileUnavailable
+                        }
+                    })?;
+                current(&watched).map_err(|_| ErrorCode::Revoked)?;
+                if control.stopped() {
+                    return Err(ErrorCode::LimitReached);
+                }
                 let reservation = quota.reserve(
                     &dir,
                     &request.profile,
@@ -393,6 +491,8 @@ impl Active {
                 if control.stopped() {
                     return Err(ErrorCode::LimitReached);
                 }
+                tx.blocking_send(Frame::Started { id })
+                    .map_err(|_| ErrorCode::InferenceFailed)?;
                 let mut usage = protocol::Usage::default();
                 let result = infer(
                     &model,
@@ -405,6 +505,7 @@ impl Active {
                             .map_err(|_| anyhow::anyhow!("stream closed"))
                     },
                 );
+                drop(permit);
                 reservation
                     .settle(usage, result.is_err())
                     .map_err(|_| ErrorCode::InferenceFailed)?;
@@ -482,11 +583,11 @@ impl Published<'_> {
     async fn check<S: AsyncRead + AsyncWrite + Unpin>(
         &self,
         ws: &mut WebSocketStream<S>,
-        active: &mut Option<Active>,
+        active: &mut BTreeMap<Uuid, Active>,
     ) -> Result<()> {
         if current(&self.watched).is_err() {
             // Stop the HTTP reader before waiting for any network write.
-            active.take();
+            active.clear();
             let _ = send(ws, &Frame::Revoked {}).await;
             bail!("policy changed");
         }
@@ -500,37 +601,51 @@ impl Published<'_> {
     ) -> Result<()> {
         let mut tick = interval(TICK);
         let mut presence = Presence::new(cadence);
-        let mut active: Option<Active> = None;
+        let mut active = BTreeMap::<Uuid, Active>::new();
+        let mut limits: BTreeMap<_, _> = self
+            .profiles
+            .iter()
+            .map(|p| (p.profile.name.clone(), p.profile.max_concurrent_requests))
+            .collect();
+        let config = self.dir.join("provider.json");
         let mut cache: Option<transfer::Snapshot> = None;
         loop {
             tokio::select! {
                 _ = tick.tick() => {
-                    presence.check(active.is_some())?;
+                    presence.check(!active.is_empty())?;
                     self.continuations.expire();
                     if cache.as_ref().is_some_and(transfer::Snapshot::expired) {
                         cache = None;
                     }
                     self.check(ws, &mut active).await?;
-                    let Some(task) = &active else { continue };
-                    if Instant::now() >= task.deadline {
-                        let id = task.id;
-                        active.take();
-                        presence.observe(true)?;
-                        send(ws, &Frame::Failed {id, code: ErrorCode::LimitReached}).await?;
-                        continue;
+                    if self.watched.contains_key(&config) {
+                        let settings = capacities(&config)?;
+                        for (name, old) in &mut limits {
+                            let value = *settings.get(name).context("publication removed")?;
+                            if *old != value {
+                                send(ws, &Frame::Capacity { profile: name.clone(), max_concurrent_requests: value }).await?;
+                                *old = value;
+                            }
+                        }
                     }
-                    send(ws, &Frame::Beat {}).await?;
+                    let expired: Vec<_> = active.iter().filter_map(|(id, a)|
+                        (Instant::now() >= a.deadline).then_some(*id)).collect();
+                    for id in expired {
+                        active.remove(&id);
+                        send(ws, &Frame::Failed {id, code: ErrorCode::LimitReached}).await?;
+                    }
+                    if !active.is_empty() { send(ws, &Frame::Beat {}).await?; }
                 }
-                due = presence.probe(), if active.is_none() => {
+                due = presence.probe(), if active.is_empty() => {
                     due?;
                     send(ws, &Frame::Beat {}).await?;
                 }
                 msg = receive(ws) => {
-                    presence.observe(active.is_some())?;
+                    presence.observe(!active.is_empty())?;
                     match msg? {
                         Frame::Beat {} => {},
                         Frame::Prepare {id, target, deadline_ms, image} => {
-                            ensure!(active.is_none(), "overlapping requests");
+                            ensure!(active.len() < MAX_IN_FLIGHT && !active.contains_key(&id), "overlapping requests");
                             self.check(ws, &mut active).await?;
                             let approved = self.authorized(&target).map_err(|_| anyhow::anyhow!("denied"))?;
                             let features = &approved.profile.features;
@@ -547,47 +662,52 @@ impl Published<'_> {
                                 Active::start(id, request, model, self)
                             });
                             match result {
-                                Ok(task) => active = Some(task),
+                                Ok(task) => { active.insert(id, task); },
                                 Err(code) => send(ws, &Frame::Failed {id, code}).await?,
                             }
                         }
                         Frame::Infer {id, request} => {
-                            ensure!(active.is_none(), "overlapping requests");
+                            ensure!(active.len() < MAX_IN_FLIGHT && !active.contains_key(&id), "overlapping requests");
                             self.check(ws, &mut active).await?;
                             let result = self.resolve(&request)
                                 .and_then(|model| Active::start(id, *request, model, self));
                             match result {
-                                Ok(task) => active = Some(task),
+                                Ok(task) => { active.insert(id, task); },
                                 Err(code) => send(ws, &Frame::Failed {id, code}).await?,
                             }
                         }
                         // Acknowledgments or a cancellation can cross the final frame.
-                        Frame::Ack {id} => if let Some(task) = &mut active {
-                            ensure!(task.id == id && task.credit < WINDOW, "invalid acknowledgment");
+                        Frame::Ack {id} => if let Some(task) = active.get_mut(&id) {
+                            ensure!(task.credit < WINDOW, "invalid acknowledgment");
                             task.credit += 1;
                         },
-                        Frame::Cancel {id} => if let Some(task) = active.take() {
-                            ensure!(task.id == id, "wrong request");
+                        Frame::Cancel {id} => if let Some(task) = active.remove(&id) {
                             drop(task);
                             send(ws, &Frame::Failed {id, code: ErrorCode::InferenceFailed}).await?;
                         },
                         _ => bail!("unexpected host frame"),
                     }
                 }
-                part = async { active.as_mut().unwrap().rx.recv().await },
-                    if active.as_ref().is_some_and(|a| a.credit > 0) => {
+                (id, part) = std::future::poll_fn(|cx| {
+                    for (&id, task) in &mut active {
+                        if task.credit > 0 && let std::task::Poll::Ready(frame) = task.rx.poll_recv(cx) {
+                            return std::task::Poll::Ready((id, frame));
+                        }
+                    }
+                    std::task::Poll::Pending
+                }) => {
                     self.check(ws, &mut active).await?;
-                    let task = active.as_mut().unwrap();
+                    let task = active.get_mut(&id).unwrap();
                     let frame = if Instant::now() >= task.deadline {
-                        Frame::Failed {id: task.id, code: ErrorCode::LimitReached}
+                        Frame::Failed {id, code: ErrorCode::LimitReached}
                     } else {
                         part.context("reader stopped")?
                     };
                     if matches!(frame, Frame::Delta {..}) {
                         task.credit -= 1;
-                    } else {
-                        active = None;
-                        presence.observe(true)?;
+                    } else if matches!(frame, Frame::Failed { .. } | Frame::Finished { .. }) {
+                        active.remove(&id);
+                        if active.is_empty() { presence.observe(true)?; }
                     }
                     send(ws, &frame).await?;
                 }
@@ -599,6 +719,47 @@ impl Published<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scheduling_limits_preserve_enrollment_quota_and_destination() -> Result<()> {
+        use serde_json::json;
+        let dir = tempfile::tempdir()?;
+        let policy = dir.path().join("provider.json");
+        let profile = dir.path().join("profiles.json");
+        create(
+            &profile,
+            &serde_json::to_vec(&json!({"local": {
+                "model":"model", "endpoint":"http://127.0.0.1/v1", "destination":"local",
+                "context_tokens":8192, "outbound":"prompt_only", "features":[]
+            }}))?,
+        )?;
+        let mut config = json!({
+            "enabled":true,"provider":"gpu","gateway":"100.64.0.42:9443","grants":[],
+            "profiles":{"local":{"billing_owner":"team","owner":null,"quota":{"concurrent":3,"daily_calls":25}}}
+        });
+        let load = |cfg: &serde_json::Value| -> Result<_> {
+            let policy: Policy = serde_json::from_value(cfg.clone())?;
+            let publication = &policy.profiles["local"];
+            let model = publication.load(&profile, "local")?;
+            Ok((
+                publication.revision("host", &model)?,
+                model.profile.max_concurrent_requests,
+            ))
+        };
+        let (pin, legacy) = load(&config)?;
+        assert_eq!(legacy, 3);
+        let hash = policy_digest(&policy, &serde_json::to_vec(&config)?)?;
+        config["profiles"]["local"]["max_concurrent_requests"] = json!(0);
+        assert_eq!(load(&config)?, (pin.clone(), 0));
+        assert_eq!(hash, policy_digest(&policy, &serde_json::to_vec(&config)?)?);
+        config["profiles"]["local"]["max_concurrent_requests"] = json!(32);
+        assert_eq!(load(&config)?, (pin, 32));
+        config["profiles"]["local"]["quota"]["daily_calls"] = json!(24);
+        assert_ne!(hash, policy_digest(&policy, &serde_json::to_vec(&config)?)?);
+        config["profiles"]["local"]["max_concurrent_requests"] = json!(33);
+        assert!(load(&config).is_err());
+        Ok(())
+    }
 
     #[test]
     fn subscription_requires_one_explicit_subscriber_even_across_aliases() -> Result<()> {
@@ -775,6 +936,14 @@ mod tests {
                 .await?;
             let delta = b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"x\"}}]}\n\n";
             socket.write_all(&delta.repeat(WINDOW * 3)).await?;
+            // Another session can queue on this link even when the current
+            // reader has exhausted its credits. Cancellation cannot create a charge.
+            let queued_id = Uuid::new_v4();
+            let mut queued = serde_json::to_value(&frame)?;
+            queued["id"] = json!(queued_id);
+            queued["request"]["session"] = json!(Uuid::new_v4());
+            send(&mut host, &serde_json::from_value::<Frame>(queued)?).await?;
+            let mut cancelled = false;
             let mut count = 0;
             let mut resumed = false;
             loop {
@@ -788,6 +957,13 @@ mod tests {
                             send(&mut host, &Frame::Cancel { id }).await?;
                         }
                     }
+                    Frame::Started { id: sent } if sent == id => (),
+                    Frame::Queued { id: sent } if sent == queued_id => {
+                        send(&mut host, &Frame::Cancel { id: sent }).await?;
+                    }
+                    Frame::Failed { id: sent, .. } if sent == queued_id => {
+                        cancelled = true;
+                    }
                     Frame::Delta { id: sent, .. } if sent == id => {
                         count += 1;
                         assert!(count <= WINDOW + usize::from(resumed));
@@ -797,6 +973,8 @@ mod tests {
                 }
             }
             assert_eq!(count, WINDOW + 1);
+            assert!(cancelled);
+            assert_eq!(fs::read_dir(dir.path().join("usage/.seen"))?.count(), 1);
             // Any remaining request bytes must be followed by EOF.
             socket.read_to_end(&mut vec![]).await?;
             send(&mut host, &frame).await?;

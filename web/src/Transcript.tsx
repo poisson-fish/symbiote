@@ -26,11 +26,13 @@ import {
   Terminal,
 } from "lucide-solid"
 import type { Chat } from "./chat"
+import { DelegationChoice, Handoff } from "./Subagents"
 import { CopyButton, Markdown } from "./Markdown"
 import { bytes, limit, turns, type Block, type Line, type Review, type TurnRevision } from "./model"
 import mark from "./mark.png"
 
 function stepName(line: Line) {
+  if (line.fileTitle) return line.fileTitle
   if (line.label === "Tool") {
     try {
       const input = JSON.parse(line.text)
@@ -43,22 +45,43 @@ function stepName(line: Line) {
   }
   return line.label
 }
-function Activity(props: { steps: Line[]; approvals: number; active: boolean; pending: boolean }) {
+function FileDetails(props: { line: Line }) {
+  const [open, setOpen] = createSignal(false)
+  return (
+    <details class="group" onToggle={(event) => setOpen(event.currentTarget.open)}>
+      <summary class="flex cursor-pointer items-center gap-2 break-all font-mono text-sm text-soft">
+        <ChevronRight class="shrink-0 group-open:rotate-90" size={14} />
+        {props.line.fileTitle}
+      </summary>
+      <Show when={open()}>
+        <pre class="output">{props.line.text}</pre>
+      </Show>
+    </details>
+  )
+}
+
+function Activity(props: {
+  steps: Line[]
+  approvals: number
+  active: boolean
+  pending: boolean
+  childReview: boolean
+}) {
   const count = () =>
     props.approvals + props.steps.filter((s) => s.label === "Tool" || s.label === "Action").length
-  const last = () => props.steps.at(-1)
+  const status = () => {
+    if (!props.active) return "Agent activity"
+    if (props.pending) return "Waiting for approval"
+    if (props.childReview) return "Subagent needs approval"
+    const last = props.steps.at(-1)
+    return last?.label === "Tool" && !last.fileTitle ? "Running " + stepName(last) : "Thinking…"
+  }
   return (
     <Show when={props.steps.length || props.active}>
       <details class="activity">
         <summary class="flex w-fit items-center gap-2">
           <Brain size={16} class={props.active ? "animate-pulse text-lilac" : ""} />
-          {props.pending
-            ? "Waiting for approval"
-            : props.active
-              ? last()?.label === "Tool"
-                ? "Running " + stepName(last()!)
-                : "Thinking…"
-              : "Agent activity"}
+          {status()}
           <Show when={count()}>
             <span class="text-dim">·</span>
             {count()} tool {count() === 1 ? "call" : "calls"}
@@ -69,11 +92,22 @@ function Activity(props: { steps: Line[]; approvals: number; active: boolean; pe
           <For each={props.steps} fallback={<span>Waiting for the gateway response…</span>}>
             {(line) => (
               <article data-kind={line.label}>
-                <div class="flex items-center gap-2 text-sm text-soft capitalize">
-                  <Terminal size={14} />
-                  {stepName(line)}
-                </div>
-                <pre class="output">{line.text}</pre>
+                <Show
+                  when={line.fileTitle}
+                  fallback={
+                    <>
+                      <div class="flex items-center gap-2 text-sm text-soft capitalize">
+                        <Terminal size={14} />
+                        {stepName(line)}
+                      </div>
+                      <pre class="output">{line.text}</pre>
+                    </>
+                  }
+                >
+                  <Show when={line.text} fallback={<span class="text-amber-200">{line.fileTitle}</span>}>
+                    <FileDetails line={line} />
+                  </Show>
+                </Show>
               </article>
             )}
           </For>
@@ -106,47 +140,57 @@ function Approval(props: { chat: Chat; review: Review; entry?: ApprovalRecord })
       id="review"
       data-kind="Approval"
       class="mx-auto max-h-[44dvh] overflow-auto rounded-2xl border border-amber-300/30 bg-[#221e1a] p-4 text-sm"
+      classList={{ "!max-h-[52dvh]": !!r.handoff }}
     >
       <div class="flex items-center gap-2 font-medium text-amber-200">
         <ShieldCheck size={17} /> Approval required{" "}
         <span class="ml-auto">{unlimited ? "No limit" : timeLeft(left())}</span>
       </div>
-      <h2 class="mt-2">{tools[r.tool] || r.tool}</h2>
-      <p class="my-2 text-xs text-soft">
-        {c.account.actor} / {c.segment()} / {c.worker()?.worker} / {c.target()}
-      </p>
-      <Show when={props.entry}>
-        {(a) => (
-          <p class="my-2 text-xs text-muted">
-            Requested <Timestamp ms={a().requested} /> · {a().profile && revisionName(a().profile!)}
-          </p>
-        )}
+      <Show
+        when={r.handoff}
+        fallback={
+          <>
+            <h2 class="mt-2">{tools[r.tool] || r.tool}</h2>
+            <p class="my-2 text-xs text-soft">
+              {c.account.actor} / {c.segment()} / {c.remoteMachine() || c.worker()?.worker} / {c.target()}
+            </p>
+            <Show when={props.entry}>
+              {(a) => (
+                <p class="my-2 text-xs text-muted">
+                  Requested <Timestamp ms={a().requested} /> · {a().profile && revisionName(a().profile!)}
+                </p>
+              )}
+            </Show>
+            <p>{r.limits}</p>
+            <pre id="detail" class="output">
+              {r.detail}
+            </pre>
+            <details class="my-3">
+              <summary>Exact arguments and revisions</summary>
+              <pre class="output">
+                {r.arguments + "\n\nRevision  " + r.revision + "\nPolicy  " + r.policy + "\nCall  " + r.call}
+              </pre>
+            </details>
+            <Show when={c.account.confirmActions}>
+              <p class="my-2 text-xs text-soft">
+                {verified() > 0
+                  ? `One-click approvals in this chat · ${timeLeft(verified())}. Reload to lock.`
+                  : "Verify with a passkey or password to unlock one-click approvals in this chat for 15 minutes."}
+              </p>
+            </Show>
+            <div class="sticky -bottom-4 -mx-4 -mb-4 flex justify-end gap-2 border-t border-amber-300/10 bg-[#221e1a] px-4 py-3">
+              <button class="btn" id="deny" onClick={() => c.action(false)}>
+                Deny
+              </button>
+              <button class="primary" id="allow" onClick={() => c.action(true)}>
+                {r.policy === "command-task" ? "Approve for this task" : "Approve once"}
+              </button>
+            </div>
+          </>
+        }
+      >
+        {(review) => <Handoff chat={c} review={review()} />}
       </Show>
-      <p>{r.limits}</p>
-      <pre id="detail" class="output">
-        {r.detail}
-      </pre>
-      <details class="my-3">
-        <summary>Exact arguments and revisions</summary>
-        <pre class="output">
-          {r.arguments + "\n\nRevision  " + r.revision + "\nPolicy  " + r.policy + "\nCall  " + r.call}
-        </pre>
-      </details>
-      <Show when={c.account.confirmActions}>
-        <p class="my-2 text-xs text-soft">
-          {verified() > 0
-            ? `One-click approvals in this chat · ${timeLeft(verified())}. Reload to lock.`
-            : "Verify with a passkey or password to unlock one-click approvals in this chat for 15 minutes."}
-        </p>
-      </Show>
-      <div class="sticky -bottom-4 -mx-4 -mb-4 flex justify-end gap-2 border-t border-amber-300/10 bg-[#221e1a] px-4 py-3">
-        <button class="btn" id="deny" onClick={() => c.action(false)}>
-          Deny
-        </button>
-        <button class="primary" id="allow" onClick={() => c.action(true)}>
-          {r.policy === "command-task" ? "Approve for this task" : "Approve once"}
-        </button>
-      </div>
     </section>
   )
 }
@@ -212,7 +256,11 @@ function ApprovalHistory(props: { item: ApprovalRecord; chat: Chat }) {
             <ChevronRight class="mt-1 text-muted group-open:rotate-90" size={15} />
           </summary>
           <div class="mt-3 space-y-1 border-t border-edge pt-3 text-xs leading-5 text-muted">
-            <p>Workspace · {props.chat.workspaceName(a().target)}</p>
+            <p>
+              {props.chat.remoteMachine()
+                ? "Remote machine · " + props.chat.remoteMachine()
+                : "Workspace · " + props.chat.workspaceName(a().target)}
+            </p>
             <p>
               Requested · <Timestamp ms={a().requested} />
             </p>
@@ -252,15 +300,13 @@ function TurnBlock(props: { block: Block; chat: Chat; active: boolean }) {
           steps={group()?.steps ?? []}
           approvals={approvals().length}
           active={props.active}
-          pending={props.active && !!c.review()}
+          pending={!!c.review()}
+          childReview={c.agents().some((agent) => agent.state === "approval")}
         />
         <Index each={approvals()}>{(item) => <ApprovalHistory chat={c} item={item()} />}</Index>
         <Show
           when={
-            props.active &&
-            c.ready() &&
-            c.review() &&
-            !approvals().some((a) => a.call === c.review()?.call)
+            props.active && c.ready() && c.review() && !approvals().some((a) => a.call === c.review()?.call)
           }
         >
           <Approval chat={c} review={c.review()!} />
@@ -325,12 +371,16 @@ function revisionWarning(c: Chat, target: TurnRevision) {
 function EditMessage(props: { chat: Chat; target: TurnRevision; original: string; close: () => void }) {
   const c = props.chat
   const [text, setText] = createSignal(props.original)
+  const [delegate, setDelegate] = createSignal(false)
   const size = () => bytes(text())
   const valid = () => !c.blocked() && !c.active() && !!text().trim() && size() <= limit
   let field!: HTMLTextAreaElement
   onMount(() => field.focus())
   async function submit() {
-    if (valid() && (await c.send({ ...props.target, text: text() }))) props.close()
+    if (!valid()) return
+    const allowed = delegate()
+    setDelegate(false)
+    if (await c.send({ ...props.target, text: text() }, allowed)) props.close()
   }
   return (
     <form
@@ -361,8 +411,12 @@ function EditMessage(props: { chat: Chat; target: TurnRevision; original: string
       <p class="my-2 text-xs leading-5 text-muted">
         This replaces the message and its reply. {revisionWarning(c, props.target)}
       </p>
+      <DelegationChoice chat={c} edit checked={delegate()} change={setDelegate} />
       <div class="flex flex-wrap items-center justify-end gap-2">
-        <span class="mr-auto text-xs text-muted max-sm:w-full" classList={{ "text-rose-300": size() > limit }}>
+        <span
+          class="mr-auto text-xs text-muted max-sm:w-full"
+          classList={{ "text-rose-300": size() > limit }}
+        >
           {size()} / {limit} bytes
         </span>
         <button class="btn" type="button" disabled={c.sending()} onClick={props.close}>
@@ -415,6 +469,14 @@ export function Transcript(props: { chat: Chat; draft: (text: string) => void; p
     scroll.scrollTop = scroll.scrollHeight
     setBottom(true)
   }
+  onMount(() => {
+    // Keep the latest reply visible when the subagent panel opens or resizes.
+    const resize = new ResizeObserver(() => {
+      if (!anchor && bottom()) follow()
+    })
+    resize.observe(scroll)
+    onCleanup(() => resize.disconnect())
+  })
   createEffect(() => {
     const lines = c.lines()
     const pending = c.review()

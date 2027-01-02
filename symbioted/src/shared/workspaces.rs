@@ -3,6 +3,58 @@ use super::*;
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
+#[cfg(feature = "remote-worker")]
+mod folders;
+#[cfg(feature = "remote-worker")]
+pub(super) use folders::{NewWorkspace, create_and_attach, create_and_attach_checked};
+
+#[cfg(feature = "remote-worker")]
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct Permissions {
+    pub patch: bool,
+    pub test: bool,
+    pub execution: Option<String>,
+}
+
+#[cfg(feature = "remote-worker")]
+impl Permissions {
+    fn execution(&self) -> &str {
+        self.execution.as_deref().unwrap_or("disabled")
+    }
+}
+
+#[cfg(feature = "remote-worker")]
+fn validate_permissions(patch: bool, test: bool, execution: &str) -> Result<()> {
+    ensure!(
+        matches!(execution, "disabled" | "sandbox" | "host"),
+        "Invalid command mode"
+    );
+    if cfg!(windows) {
+        ensure!(
+            !patch && !test,
+            "Patch and isolated Linux tests are unavailable on Windows"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "remote-worker")]
+fn check_overlap(dir: &Path, db: &Connection, path: &Path) -> Result<()> {
+    for existing in local_policies(dir, db)? {
+        let other = Path::new(
+            existing["workspace"]
+                .as_str()
+                .context("Invalid workspace")?,
+        );
+        ensure!(
+            !path.starts_with(other) && !other.starts_with(path),
+            "Overlapping workspaces"
+        );
+    }
+    Ok(())
+}
+
 pub(super) fn local_policies(dir: &Path, db: &Connection) -> Result<Vec<Value>> {
     let mut stmt=db.prepare("SELECT directory,enabled,binding,label FROM workspaces WHERE directory IS NOT NULL ORDER BY label")?;
     let mut rows = stmt.query([])?;
@@ -28,13 +80,39 @@ pub(super) fn attach(
     label_override: Option<&str>,
     sandbox: bool,
 ) -> Result<String> {
-    use rusqlite::OptionalExtension;
     ensure!(
         folder.is_absolute() && folder.is_dir(),
         "Select a directory"
     );
-    let cfg = state::config(dir)?;
     let path = folder.canonicalize()?;
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let permissions = Permissions {
+        execution: sandbox.then(|| "sandbox".into()),
+        ..Default::default()
+    };
+    register(
+        dir,
+        tx,
+        &path,
+        requested,
+        label_override,
+        &permissions,
+        None,
+    )
+}
+
+#[cfg(feature = "remote-worker")]
+fn register(
+    dir: &Path,
+    tx: rusqlite::Transaction<'_>,
+    path: &Path,
+    requested: Option<&str>,
+    label_override: Option<&str>,
+    permissions: &Permissions,
+    expected_root: Option<&str>,
+) -> Result<String> {
+    use rusqlite::OptionalExtension;
+    let cfg = state::config(dir)?;
     let id = Uuid::new_v4().simple().to_string();
     let directory = format!("workspace-{id}");
     let worker = requested
@@ -53,14 +131,16 @@ pub(super) fn attach(
         "worker":worker,"workspace":path,"network":cfg.network,
         "gateway":format!("{}:{}",cfg.ip,cfg.workers_port),
         "fingerprint":digest(cert(&dir.join("identity.pem"))?),
-        "execution":if sandbox {"sandbox"} else {"disabled"},"approval":"ask"
+        "patch": permissions.patch, "test": permissions.test,
+        "execution": permissions.execution(), "approval":"ask"
     });
     let local = private_dir(&dir.join(&directory))?;
     let result = (|| {
         let data = serde_json::to_vec_pretty(&policy)?;
         let root = node::local_root(&local, &data)?;
-        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        if let Some((old, binding)) = tx
+        if let Some(expected) = expected_root {
+            ensure!(root == expected, "New folder moved before attachment");
+        } else if let Some((old, binding)) = tx
             .query_row(
                 "SELECT name,binding FROM workspaces WHERE root=? AND directory IS NOT NULL",
                 [&root],
@@ -74,16 +154,8 @@ pub(super) fn attach(
             );
             return Ok(binding);
         }
-        for existing in local_policies(dir, &tx)? {
-            let other = Path::new(
-                existing["workspace"]
-                    .as_str()
-                    .context("Invalid workspace")?,
-            );
-            ensure!(
-                !path.starts_with(other) && !other.starts_with(&path),
-                "Overlapping workspaces"
-            );
+        if expected_root.is_none() {
+            check_overlap(dir, &tx, path)?;
         }
         ensure!(
             !tx.query_row(
@@ -108,6 +180,14 @@ pub(super) fn attach(
         )?;
         tx.execute("INSERT INTO workspaces(name,machine,binding,root,label,directory) VALUES(?1,?1,?2,?3,?4,?5)",params![worker,id,root,label,directory])?;
         grant_owner(&tx, &worker)?;
+        grant_actions(
+            &tx,
+            &worker,
+            permissions.patch,
+            permissions.test,
+            permissions.execution(),
+            &[],
+        )?;
         tx.commit()?;
         Ok(id.clone())
     })();
@@ -131,16 +211,7 @@ pub(super) fn update_policy(
     sections: &[crate::metadata::Section],
     tools: Option<&tool_policy::Policy>,
 ) -> Result<()> {
-    ensure!(
-        matches!(execution, "disabled" | "sandbox" | "host"),
-        "Invalid command mode"
-    );
-    if cfg!(windows) {
-        ensure!(
-            !patch && !test,
-            "Patch and isolated Linux tests are unavailable on Windows"
-        );
-    }
+    validate_permissions(patch, test, execution)?;
     let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let (worker, directory): (String, String) = tx.query_row(
         "SELECT name,directory FROM workspaces WHERE binding=? AND directory IS NOT NULL",
@@ -159,10 +230,25 @@ pub(super) fn update_policy(
     if let Some(tools) = tools {
         tools.save(&tx, binding, &worker)?;
     }
+    grant_actions(&tx, &worker, patch, test, execution, sections)?;
+    setup::replace(&local, "worker.json", &policy)?;
+    tx.commit()?;
+    Ok(())
+}
+
+#[cfg(feature = "remote-worker")]
+fn grant_actions(
+    tx: &Connection,
+    worker: &str,
+    patch: bool,
+    test: bool,
+    execution: &str,
+    sections: &[crate::metadata::Section],
+) -> Result<()> {
     let owner: String = tx.query_row("SELECT name FROM accounts WHERE owner", [], |r| r.get(0))?;
     // Preserve existing web access when removing the last local action that
     // needed general approval, including for previously CLI-configured keys.
-    let rights = state::rights(&tx, &owner, "lab", &worker)?;
+    let rights = state::rights(tx, &owner, "lab", worker)?;
     let web_output =
         rights.contains("output") && tool_policy::WEB.iter().any(|tool| rights.contains(*tool));
     if web_output && rights.contains("approve") {
@@ -213,8 +299,6 @@ pub(super) fn update_policy(
     }
     // Owner command access is computed at use time from the live worker
     // policy and the chosen provider. Saving either never assigns the other.
-    setup::replace(&local, "worker.json", &policy)?;
-    tx.commit()?;
     Ok(())
 }
 

@@ -18,6 +18,7 @@ import {
   CircleAlert,
 } from "lucide-solid"
 import type { Chat } from "./chat"
+import { DelegationChoice } from "./Subagents"
 import { attach, effectiveTools, limit, type Attachment, type BlockedTool } from "./model"
 
 function Chip(props: { file: Attachment; remove: () => void; disabled: boolean }) {
@@ -186,7 +187,7 @@ export function Composer(props: {
   }
 
   async function add(files: File[]) {
-    if (c.blocked() || reading() || !files.length) return
+    if (c.remoteMachine() || c.blocked() || reading() || !files.length) return
     const before = c.files()
     setReading(true)
     c.setError("")
@@ -207,6 +208,7 @@ export function Composer(props: {
   }
   createEffect(() => {
     c.text()
+    if (!field) return
     field.style.height = "auto"
     field.style.height = Math.min(185, field.scrollHeight) + "px"
   })
@@ -216,6 +218,7 @@ export function Composer(props: {
         when={
           c.ready() &&
           c.account.confirmActions &&
+          !c.parentId() &&
           c.supportsProfiles() &&
           c.worker() &&
           !c.chatOnly() &&
@@ -225,7 +228,7 @@ export function Composer(props: {
       >
         <NexusApprovalStatus chat={c} />
       </Show>
-      <Show when={showTools() && c.route() && !c.history()}>
+      <Show when={showTools() && c.route() && !c.history() && !c.remoteMachine()}>
         <div
           role="region"
           aria-label="Tools in this chat"
@@ -367,14 +370,18 @@ export function Composer(props: {
                   ? "Drop files here"
                   : !c.ready()
                     ? "Write a draft…"
-                    : c.route()
-                      ? "Message Symbiote…"
-                      : c.worker()
-                        ? "Choose a model…"
-                        : "Select a workspace and model…"
+                    : c.parentBusy()
+                      ? "Send instructions after the parent finishes…"
+                      : c.route()
+                        ? c.parentId()
+                          ? "Send instructions to this subagent…"
+                          : "Message Symbiote…"
+                        : c.worker()
+                          ? "Choose a model…"
+                          : "Select a workspace and model…"
               }
               onPaste={(e) => {
-                if (e.clipboardData?.files.length) {
+                if (!c.remoteMachine() && e.clipboardData?.files.length) {
                   e.preventDefault()
                   void add(Array.from(e.clipboardData.files))
                 }
@@ -388,49 +395,66 @@ export function Composer(props: {
               }}
             />
             <div class="flex items-center gap-1 pt-3">
-              <input
-                ref={input}
-                type="file"
-                hidden
-                multiple
-                onChange={(e) => {
-                  void add(Array.from(e.target.files || []))
-                  e.target.value = ""
-                }}
-              />
-              <button
-                class="icon"
-                disabled={reading() || c.blocked()}
-                title={c.images() ? "Attach text files or an image" : "Attach text files"}
-                onClick={() => input.click()}
+              <Show when={!c.remoteMachine()}>
+                <input
+                  ref={input}
+                  type="file"
+                  hidden
+                  multiple
+                  onChange={(e) => {
+                    void add(Array.from(e.target.files || []))
+                    e.target.value = ""
+                  }}
+                />
+                <button
+                  class="icon"
+                  disabled={reading() || c.blocked()}
+                  title={c.images() ? "Attach text files or an image" : "Attach text files"}
+                  onClick={() => input.click()}
+                >
+                  <Paperclip size={18} />
+                </button>
+                <span class="mx-1 h-4 w-px bg-edge" />
+              </Show>
+              <Show
+                when={!c.parentId()}
+                fallback={
+                  <div
+                    class="flex min-w-0 items-center gap-1.5 px-1 text-xs text-muted"
+                    title="Model and approval profile inherited from the parent"
+                  >
+                    <ShieldCheck size={15} class="text-lilac" />
+                    <span class="truncate">
+                      Inherited · {revisionName(c.approval())} · {c.model()?.model}
+                    </span>
+                  </div>
+                }
               >
-                <Paperclip size={18} />
-              </button>
-              <span class="mx-1 h-4 w-px bg-edge" />
-              <button
-                id="model"
-                class="choice"
-                aria-label="Choose model provider"
-                title={c.target() || "Choose model"}
-                disabled={!c.ready() || c.sending()}
-                onClick={() => props.pick("model")}
-              >
-                <Cpu class="text-lilac" size={16} />
-                <span class="truncate">{c.model()?.model || c.profile() || "Model"}</span>
-                <ChevronDown size={13} />
-              </button>
-              <button
-                class="choice"
-                title="Choose workspace"
-                disabled={!c.ready() || c.sending()}
-                onClick={() => props.pick("worker")}
-              >
-                <Folder size={16} />
-                <span class="truncate">{c.workspaceName(c.worker()?.worker)}</span>
-                <ChevronDown size={13} />
-              </button>
-              <Show when={c.supportsProfiles() && c.worker() && !c.chatOnly()}>
-                <ProfilePicker chat={c} />
+                <button
+                  id="model"
+                  class="choice"
+                  aria-label="Choose model provider"
+                  title={c.target() || "Choose model"}
+                  disabled={!c.ready() || c.sending()}
+                  onClick={() => props.pick("model")}
+                >
+                  <Cpu class="text-lilac" size={16} />
+                  <span class="truncate">{c.model()?.model || c.profile() || "Model"}</span>
+                  <ChevronDown size={13} />
+                </button>
+                <button
+                  class="choice"
+                  title="Choose workspace"
+                  disabled={!c.ready() || c.sending()}
+                  onClick={() => props.pick("worker")}
+                >
+                  <Folder size={16} />
+                  <span class="truncate">{c.workspaceName(c.worker()?.worker)}</span>
+                  <ChevronDown size={13} />
+                </button>
+                <Show when={c.supportsProfiles() && c.worker() && !c.chatOnly()}>
+                  <ProfilePicker chat={c} />
+                </Show>
               </Show>
               <div class="ml-auto" />
               <Show
@@ -505,34 +529,39 @@ export function Composer(props: {
             </span>
           }
         >
-          <button
-            type="button"
-            class="inline-flex items-center gap-1.5 rounded px-1 py-0.5 text-left text-[11px] text-muted hover:bg-white/5 hover:text-soft"
-            aria-expanded={showTools()}
-            onClick={() => setShowTools(!showTools())}
-          >
-            <Show when={webActive()} fallback={<Wrench size={12} />}>
-              <Globe size={12} class="text-mint" />
-            </Show>
-            <span>
-              {tools().mode === "chat_only"
-                ? "Chat only"
-                : tools().active.length === 0
-                  ? "No active tools"
-                  : `${tools().active.length} ${tools().active.length === 1 ? "tool" : "tools"}${webActive() ? " · Web search" : ""}`}
-            </span>
-            <Show when={webBlocked()}>
-              <span class="text-amber-200">· Web search off</span>
-            </Show>
-            <Show when={!webBlocked() && tools().blocked.length > 0}>
-              <span class="text-amber-200">· {tools().blocked.length} blocked</span>
-            </Show>
-          </button>
+          <Show when={!c.remoteMachine()} fallback={<span>Remote subagent · Text instructions only</span>}>
+            <button
+              type="button"
+              class="inline-flex items-center gap-1.5 rounded px-1 py-0.5 text-left text-[11px] text-muted hover:bg-white/5 hover:text-soft"
+              aria-expanded={showTools()}
+              onClick={() => setShowTools(!showTools())}
+            >
+              <Show when={webActive()} fallback={<Wrench size={12} />}>
+                <Globe size={12} class="text-mint" />
+              </Show>
+              <span>
+                {tools().mode === "chat_only"
+                  ? "Chat only"
+                  : tools().active.length === 0
+                    ? "No active tools"
+                    : `${tools().active.length} ${tools().active.length === 1 ? "tool" : "tools"}${webActive() ? " · Web search" : ""}`}
+              </span>
+              <Show when={webBlocked()}>
+                <span class="text-amber-200">· Web search off</span>
+              </Show>
+              <Show when={!webBlocked() && tools().blocked.length > 0}>
+                <span class="text-amber-200">· {tools().blocked.length} blocked</span>
+              </Show>
+            </button>
+          </Show>
+        </Show>
+        <Show when={c.ready() && !c.active()}>
+          <DelegationChoice chat={c} checked={c.allowDelegation()} change={c.setAllowDelegation} />
         </Show>
         <Show
           when={c.size() > 3000 || c.files().length}
           fallback={
-            <span class="max-sm:hidden">
+            <span class="max-lg:hidden">
               Enter to send <span class="mx-1">·</span> Shift + Enter for a new line
             </span>
           }

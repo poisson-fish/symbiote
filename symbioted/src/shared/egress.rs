@@ -1668,7 +1668,11 @@ mod tests {
                 call,
                 effect: crate::protocol::Effect::Disclose,
             });
-            push(crate::protocol::EventKind::ToolFinished { call, result });
+            push(crate::protocol::EventKind::ToolFinished {
+                call,
+                result,
+                file: None,
+            });
         }
         assert!(!history.unresolved());
         Ok(())

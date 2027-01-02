@@ -45,11 +45,15 @@ struct Chat {
     active: Option<RunId>,
     ready: bool,
     pending: bool,
+    allow_delegation: bool,
+    agents: Option<(String, u16)>,
     cancel_requested: bool,
     status: String,
     input: String,
     scroll: u16,
-    entries: VecDeque<(Color, String)>,
+    entries: VecDeque<(Color, String, Option<String>)>,
+    show_files: bool,
+    reading: Option<CallId>,
     streaming: bool,
 }
 
@@ -64,7 +68,8 @@ impl Chat {
         if self.entries.len() == 512 {
             self.entries.pop_front();
         }
-        self.entries.push_back((color, clean(&text)));
+        self.reading = None;
+        self.entries.push_back((color, clean(&text), None));
         self.streaming = false;
     }
 
@@ -84,13 +89,16 @@ impl Chat {
                 action,
                 review,
                 expires_ms,
+                handoff,
             } => {
+                ensure!(handoff.is_none(), "Remote handoffs require Nexus");
                 ensure!(
                     session == self.session && self.active == Some(run) && self.approval.is_none(),
                     "unexpected approval"
                 );
                 let target = match &action {
                     Tool::Create { path, .. } => format!("Create file  {}", literal(path)),
+                    Tool::EditLines { path, .. } => format!("Edit lines  {}", literal(path)),
                     Tool::Patch { path, .. } => format!("Replace file  {}", literal(path)),
                     Tool::PowerShell { script }
                     | Tool::Shell { script }
@@ -170,8 +178,18 @@ impl Chat {
                     EventKind::Action { effect, .. } => {
                         self.add(HIGHLIGHT, format!("  {effect:?} requested"))
                     }
-                    EventKind::ToolStarted { action, .. } => {
+                    EventKind::ToolStarted { action, call } => {
+                        let reading = matches!(action, Tool::Read { .. }).then_some(call);
                         let label = match action {
+                            Tool::ListWorkers {} => "List workers".into(),
+                            Tool::InspectWorker { worker } => {
+                                format!("Inspect   {}", clean(&worker))
+                            }
+                            Tool::AgentStatus { .. } => "Agent status".into(),
+                            Tool::WaitAgent { .. } => "Wait for agents".into(),
+                            Tool::SpawnAgent { .. }
+                            | Tool::SendAgentMessage { .. }
+                            | Tool::CancelAgent { .. } => bail!("unexpected delegation event"),
                             Tool::EditPrompt { .. } => "Prompt preferences".into(),
                             Tool::Grep { path, query } => {
                                 format!("Search tree   {path}  ·  {query}")
@@ -181,6 +199,7 @@ impl Chat {
                                 format!("Read     {path}  ·  lines {start}–{}", start + count - 1)
                             }
                             Tool::Create { .. }
+                            | Tool::EditLines { .. }
                             | Tool::Patch { .. }
                             | Tool::PowerShell { .. }
                             | Tool::Shell { .. }
@@ -197,12 +216,48 @@ impl Chat {
                             Tool::List { path } => format!("List     {path}"),
                         };
                         self.add(MUTED, format!("  {label}"));
+                        self.reading = reading;
                     }
-                    EventKind::ToolFinished { call, result } => {
+                    EventKind::ToolFinished { call, result, file } => {
                         if self.approval.as_ref().is_some_and(|p| p.call == call) {
                             self.approval = None;
                         }
+                        if let Some(file) = file {
+                            if self.reading == Some(call) {
+                                self.entries.pop_back();
+                            }
+                            let detail = file.detail(&result);
+                            self.add(
+                                if result == ToolResult::Denied {
+                                    HIGHLIGHT
+                                } else {
+                                    MUTED
+                                },
+                                file.summary,
+                            );
+                            if !detail.is_empty() {
+                                self.entries.back_mut().unwrap().2 = Some(literal(&detail));
+                            }
+                            return Ok(());
+                        }
                         let label = match result {
+                            ToolResult::Agents { agents } => agents
+                                .iter()
+                                .map(|a| {
+                                    format!(
+                                        "Agent {} · {}  {}",
+                                        clean(&a.session),
+                                        clean(&a.state),
+                                        clean(&a.summary)
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                            ToolResult::Workers { workers } => workers
+                                .iter()
+                                .map(|w| clean(&w.label))
+                                .collect::<Vec<_>>()
+                                .join(", "),
                             ToolResult::Grep { hits, truncated } => format!(
                                 "{} matches{}",
                                 hits.len(),
@@ -241,7 +296,7 @@ impl Chat {
                             ),
                             ToolResult::Denied => "access denied".into(),
                         };
-                        if let Some((_, entry)) = self.entries.back_mut() {
+                        if let Some((_, entry, _)) = self.entries.back_mut() {
                             entry.push_str(&format!("  ·  {label}"));
                         }
                     }
@@ -250,7 +305,7 @@ impl Chat {
                             self.add(Color::Reset, String::from("\n"));
                             self.streaming = true;
                         }
-                        if let Some((_, entry)) = self.entries.back_mut() {
+                        if let Some((_, entry, _)) = self.entries.back_mut() {
                             entry.push_str(&clean(&text));
                         }
                     }
@@ -301,7 +356,23 @@ impl Chat {
                 self.cancel_requested = false;
                 self.status = "Already submitted".into();
             }
-            Reply::Opened { .. } => bail!("unexpected second session"),
+            Reply::Agents { agents } => {
+                let mut text = if agents.is_empty() {
+                    "No linked conversations yet.".to_string()
+                } else {
+                    "Open a child in another terminal with symbiote shared --client PATH --session ID.\n".to_string()
+                };
+                for agent in agents {
+                    text.push_str(&format!(
+                        "\n{}   {}\n{}\n",
+                        clean(&agent.session),
+                        clean(&agent.state),
+                        clean(&agent.summary)
+                    ));
+                }
+                self.agents = Some((text, 0));
+            }
+            Reply::Opened { .. } => bail!("unexpected session reply"),
         }
         Ok(())
     }
@@ -335,6 +406,27 @@ impl Chat {
                     " Ctrl+Y approve once    N deny    Esc cancel    PgUp/PgDn scroll"
                 }
                 .fg(ACCENT),
+                keys,
+            );
+            return;
+        }
+        if let Some((details, scroll)) = self.agents.as_mut() {
+            let [header, body, keys] = Layout::vertical([
+                Constraint::Length(1),
+                Constraint::Min(1),
+                Constraint::Length(1),
+            ])
+            .areas(frame.area());
+            let text = Paragraph::new(details.as_str()).wrap(Wrap { trim: false });
+            *scroll = (*scroll).min(
+                text.line_count(body.width)
+                    .saturating_sub(body.height as usize)
+                    .min(u16::MAX as usize) as u16,
+            );
+            frame.render_widget(" SUBAGENTS ".fg(Color::Black).bg(ACCENT).bold(), header);
+            frame.render_widget(text.scroll((*scroll, 0)), body);
+            frame.render_widget(
+                " Ctrl+A refresh   PgUp/PgDn scroll   Esc close".fg(MUTED),
                 keys,
             );
             return;
@@ -390,12 +482,21 @@ impl Chat {
                 Line::from(" Try typing “Which test failed?”".fg(ACCENT)),
             ]);
         }
-        for (color, entry) in &self.entries {
+        for (color, entry, detail) in &self.entries {
             lines.extend(
                 entry
                     .split('\n')
                     .map(|line| Line::from(format!(" {line}").fg(*color))),
             );
+            if self.show_files
+                && let Some(detail) = detail
+            {
+                lines.extend(
+                    detail
+                        .lines()
+                        .map(|line| Line::from(format!("   {line}").fg(*color))),
+                );
+            }
         }
         let content = Paragraph::new(lines).wrap(Wrap { trim: false });
         let end = content
@@ -406,7 +507,8 @@ impl Chat {
         frame.render_widget(content.scroll((end - self.scroll, 0)), body);
         if self.history_only {
             frame.render_widget(
-                " History only   Tab worker   PgUp/PgDn scroll   Ctrl+Q quit".fg(MUTED),
+                " History only   Tab worker   PgUp/PgDn scroll   Ctrl+F files   Ctrl+Q quit"
+                    .fg(MUTED),
                 keys,
             );
             return;
@@ -414,7 +516,11 @@ impl Chat {
         let block = Block::bordered()
             .border_type(ratatui::widgets::BorderType::Rounded)
             .border_style(Style::new().fg(ACCENT))
-            .title(" Message ");
+            .title(if self.allow_delegation {
+                " Message · delegation allowed for this turn "
+            } else {
+                " Message "
+            });
         let inner = block.inner(input);
         // A UTF-8 character takes at most four bytes. Bound the work on
         // long prompts before measuring the visible suffix in terminal cells.
@@ -431,7 +537,11 @@ impl Chat {
             frame.set_cursor_position((inner.x + visible.width() as u16, inner.y));
         }
         frame.render_widget(
-            " Tab worker   Enter send   Esc cancel   PgUp/PgDn scroll   Ctrl+Q quit".fg(MUTED),
+            if self.inspector.is_remote() {
+                " Enter send  Ctrl+G delegate  Ctrl+A agents  Ctrl+F files  Esc cancel  Tab worker  Ctrl+Q quit"
+            } else {
+                " Tab worker   Enter send   Esc cancel   PgUp/PgDn scroll   Ctrl+F files   Ctrl+Q quit"
+            }.fg(MUTED),
             keys,
         );
     }
@@ -485,6 +595,9 @@ impl Chat {
             }
             let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
             match key.code {
+                KeyCode::Char('f') if ctrl && self.approval.is_none() => {
+                    self.show_files = !self.show_files
+                }
                 KeyCode::Char('q' | 'c') if ctrl => return Ok(()),
                 code if self.approval.is_some() => {
                     let review = self.approval.as_mut().unwrap();
@@ -500,10 +613,28 @@ impl Chat {
                                     run: review.run,
                                     call: review.call,
                                     approve: c == 'y',
+                                    handoff: None,
                                 },
                             )?;
                             self.approval = None;
                         }
+                        _ => {}
+                    }
+                }
+                KeyCode::Char('a') if ctrl && self.ready && self.inspector.is_remote() => {
+                    protocol::send(
+                        socket,
+                        &Command::Agents {
+                            session: self.session,
+                        },
+                    )?;
+                }
+                code if self.agents.is_some() => {
+                    let (_, scroll) = self.agents.as_mut().unwrap();
+                    match code {
+                        KeyCode::PageDown => *scroll = scroll.saturating_add(8),
+                        KeyCode::PageUp => *scroll = scroll.saturating_sub(8),
+                        KeyCode::Esc => self.agents = None,
                         _ => {}
                     }
                 }
@@ -514,11 +645,21 @@ impl Chat {
                         self.cancel_requested = true;
                     } else {
                         self.input.clear();
+                        self.allow_delegation = false;
                     }
                 }
                 KeyCode::PageUp => self.scroll = self.scroll.saturating_add(8),
                 KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(8),
                 _ if self.history_only => {}
+                KeyCode::Char('g')
+                    if ctrl
+                        && self.ready
+                        && self.inspector.is_remote()
+                        && self.active.is_none()
+                        && !self.pending =>
+                {
+                    self.allow_delegation = !self.allow_delegation;
+                }
                 KeyCode::Enter
                     if self.ready
                         && self.active.is_none()
@@ -528,6 +669,7 @@ impl Chat {
                     protocol::send(
                         socket,
                         &Command::Submit {
+                            allow_delegation: std::mem::take(&mut self.allow_delegation),
                             approval_version: None,
                             tool_call_limit: None,
                             approval_timeout_seconds: None,
@@ -584,11 +726,15 @@ pub fn run(
         active: None,
         ready: false,
         pending: false,
+        allow_delegation: false,
+        agents: None,
         cancel_requested: false,
         status: "Opening".into(),
         input: String::new(),
         scroll: 0,
         entries: VecDeque::new(),
+        show_files: false,
+        reading: None,
         streaming: false,
     };
     let result = ratatui::try_init()

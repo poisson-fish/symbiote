@@ -1,5 +1,21 @@
 # Shared agent and gateway
 
+## Upgrade the agent protocol
+
+Upgrade Nexus, the gateway, provider publishers, workers and chat clients together. This release changes tool, event, queue and fleet messages without negotiating support with older agents. A mixed fleet can reject commands or disconnect. Finish or cancel active work, back up the gateway state and provider usage journals, then restart the upgraded components. Reload open chat tabs to pick up the matching WebAssembly client.
+
+The gateway records parent and child sessions, request IDs and final states in SQLite. After an interruption, check the conversation, worker journal and any outstanding actions before issuing new instructions. Reusing a submitted request ID identifies the previous run. Generating a new ID starts a new action. Never repeat an uncertain write just to recover its result.
+
+### Delegating from a shared gateway
+
+The model can discover and inspect eligible workers with `list_workers` and `inspect_worker`. For a focused task, `spawn_agent` creates a separate conversation on the selected workspace. `agent_status` returns its state, `wait_agent` collects results, `send_agent_message` continues the linked history and `cancel_agent` stops that child. The authenticated owner can use the `agents` command with the parent session ID to list linked conversations. Only the parent can delegate. A child cannot create grandchildren or turn its own text into a delegation grant.
+
+At the default provider setting, send `allow_delegation: true` only when the user explicitly enables delegation for that submit or revise command. The next turn defaults to off. At settings 0 and 1 the parent waits for each child to finish before it continues. A child waiting for approval leaves inference capacity available to other conversations. The parent and children share the turn's tool, time and inference budgets, with an allowance kept for the parent to report the result.
+
+In a paired terminal, press **Ctrl+G** before Enter to allow delegation on the next turn. Press **Ctrl+A** to list or refresh the child IDs, states and summaries. Press Esc to return. Open a child in a second terminal with `symbiote shared --client "$C" --session UUID` to follow its activity and decide an individual approval. You can send new instructions there once the parent finishes.
+
+In Nexus, open **Machine settings → Sharing & Security** on the destination. **Allow system inspection by my agents** and **Allow remote agent sessions** start off and require separate confirmations. Only machines belonging to the same team owner on the same team can use them. Sharing a provider does not give agents access to a machine's workspaces.
+
 ## Connect a machine in Nexus (recommended)
 
 Every machine runs the same unified Symbiote agent binary (`symbioted`). One command initializes private state, starts the headless agent, and links it to your [Nexus account](https://symbiote.nexus/):
@@ -17,7 +33,7 @@ In Windows PowerShell:
 Optional flags: pass a custom state directory or `--dir PATH` (defaults to `~/.symbiote`), and `--root DIR` to limit which directory tree Nexus may browse when attaching folders (defaults to `$HOME`).
 
 1. **Click the registration link.** On first start, `symbioted up` prints a one-time registration link (`https://symbiote.nexus/#connect=gateway.<cert>.<claim>`). Open it in your browser, confirm your team and machine name, and select **Connect agent**. The single-use claim secret stays in the URL fragment and is redeemed inside the end-to-end encrypted inner TLS tunnel to bind your Nexus owner account automatically.
-2. Choose **No workspace** to chat with a configured model without giving it access to a folder. To give the agent access to files, use **Workspaces → Add folder** to browse directories on the machine and attach workspaces. New folders start read-only with commands disabled. You can rename, pause, resume, or disconnect folders independently. Disconnecting a folder retires its identity and grants while leaving files on disk untouched.
+2. Choose **No workspace** to chat with a configured model without giving it access to a folder. Use **Workspaces → Add folder** in chat or Machine settings to attach an existing folder. To create one, choose a parent directory, click **New folder**, enter a folder name and optional workspace label, then verify **Create and attach**. Nexus selects the new workspace. It starts read-only with commands disabled unless you explicitly enable edits or tests. The parent must be under the agent’s browse root (your home directory or `--root`). Hidden and protected paths, existing names, and overlaps with other workspaces are rejected. You can rename, pause, resume, or disconnect folders independently. Disconnecting a folder retires its identity and grants while leaving files on disk untouched.
 3. Select a folder under **Workspaces** to toggle reviewed file edits (`patch`), isolated Python tests (`test`), Docker sandbox or full host commands (`ask`, `task`, or `unattended`), and live diagnostic sections. Changes apply live without restarting the agent manually.
 4. Open **Model providers** to add local (Ollama, LM Studio) or HTTPS API providers. The owner can use each saved provider with or without a folder. Provider permissions and the selected folder’s policy both apply. Credentials and local endpoints stay on the hosting machine. Toggle **Share across fleet** on any provider to make it available to every other connected machine in your Nexus team over pinned peer-to-peer mTLS (`PEER_DIAL`) through the Nexus relay.
 5. **Security and teammate access.** Standard email + password sign-in works by default. Under **Settings → Account → Sign-in and security**, Nexus recommends adding a passkey, Google/GitHub sign-in, or authenticator app, and lets you switch **Agent sign-in requirement** to **Verified sign-in (Recommended)** or **Two-factor authentication required**. Under a machine’s **Access** tab, you can also enable **Require verified sign-in for this agent** and grant teammates access to specific workspaces, models, and command permissions.
@@ -69,6 +85,16 @@ In Nexus-managed mode (`symbioted up`), every attached folder automatically runs
 3. Check the destination, context size, optional run budget, daily run count and workers. Turn on usage reporting only for endpoints supporting streamed usage. Enable reads only if the model supports tool calls and may receive workspace data. Save, then select the profile in a new session.
 
 Browser profiles have a `web-` prefix and belong to the owner's account and segment. Changes take effect immediately and can interrupt a running turn. Leave the key blank on edit to retain it. Use a new profile for a different endpoint. Removing a profile or changing its destination details leaves earlier sessions read-only. Turning off browser management disables these routes. Account recovery retires the old identity's browser profiles and keys.
+
+**Maximum concurrent requests** controls admission on the machine hosting the provider. Set `max_concurrent_requests` alongside `model` in a file-based profile or use the numeric field in the provider editor. The setting applies to ordinary chats and to parent and child inference requests using that profile.
+
+| Setting | Simultaneous model requests | Delegation |
+| --- | ---: | --- |
+| 0 (default) | 1 | Requires an explicit user request or confirmation |
+| 1 | 1 | The agent may delegate automatically and children run in sequence |
+| 2–32 | Configured value | The agent may also run children in parallel |
+
+Busy profiles queue requests. A queue notice means the call is waiting for capacity. Cancelling before admission consumes no inference call. Requests already running can finish when you lower the limit. New requests wait until there is room under the revised limit. Editing this field alone keeps the existing conversation destination. Daily quotas, token budgets and transport limits still apply.
 
 **Private gateway setup.** To use a key file, private CA, pinned tailnet address, another account or command tools, add a local profile under **Model providers** while stopped. Set account access separately. Local profiles stay under gateway administration. [Advanced profile settings](../README.md#connect-a-model) remain available. Pasted keys are stored in private files on the gateway. Protect the whole gateway directory, including backups.
 
@@ -277,6 +303,26 @@ Use the local image ID from `docker image inspect --format '{{.Id}}' IMAGE`. The
 
 The model sees runner names and can request `test` with `{"argv":["ci"]}`. Each approval shows the fixed image and script. Changed inputs invalidate the review. The worker never interpolates model arguments into the script. Use `execution.stop` to halt a runner.
 
+### Reviewed line edits
+
+Use `read` with a one-based `start` and a `count` of 1–32. Check the returned range, the truncation flag and `next_start` before requesting another page. Use the revision from that read for every change to the file in one `edit_lines` call. The worker rejects the whole change if the revision has changed or any range is invalid or overlaps another range. After a stale review, read the affected regions again.
+
+For example, the following edit inserts one line before the original line 4, replaces lines 9–10 and deletes line 20. Substitute the revision returned by the worker.
+
+```json
+{
+  "path": "notes.txt",
+  "revision": "<revision from read>",
+  "edits": [
+    { "start": 4, "count": 0, "lines": ["Background"] },
+    { "start": 9, "count": 2, "lines": ["Updated summary"] },
+    { "start": 20, "count": 1, "lines": [] }
+  ]
+}
+```
+
+Use up to 32 regions in a single request. Each string supplies one line without its line ending. Existing line endings are retained. The worker applies the same file protections as `patch`. Enable both `read` and `patch` and grant the user `approve` and `output`. Open **Agent activity** and expand a file entry to inspect the numbered excerpt or reviewed diff. A reviewed change can still fail at execution time. Check the final outcome before repeating an edit.
+
 ### Search and file creation
 
 Enable `grep` alongside `read`, or `create` alongside `patch`, in the model profile. These features are opt-in. For a separately paired worker also set `"grep": true` or `"create": true` in `worker.json` after upgrading both sides. Creating a file requires a Unix worker, patch permission and approval for that file. Managed local workers use the provider settings and existing workspace grants.
@@ -419,11 +465,12 @@ Configure a private `quota` inside each entry in `$P/provider.json` under `profi
 {
   "owner": null,
   "billing_owner": "lab",
-  "quota": {"daily_calls": 40, "daily_tokens": 100000, "concurrent": 2}
+  "max_concurrent_requests": 2,
+  "quota": {"daily_calls": 40, "daily_tokens": 100000}
 }
 ```
 
-Omitting `quota` or a field uses **100 calls, 1,000,000 tokens and one concurrent request**. The call ceiling can be 0–10,000 and concurrency 1–32. A zero daily allowance stops inference. A reviewed edit typically consumes two calls, one for the proposal and one for the response after the worker acts. A refusal on that second call leaves a completed edit in place. These limits cover the enrolled proxy only. The separate standard-stream command is for trusted local use.
+Omitted daily allowances default to **100 calls and 1,000,000 tokens**. The call ceiling can be 0–10,000. A zero daily allowance stops inference. For enrolled profiles, the publisher's `max_concurrent_requests` takes precedence over the corresponding model definition. If neither sets a value, an existing `quota.concurrent` retains its value. Otherwise the default is 0. A reviewed edit typically consumes two calls, one for the proposal and one for the response after the worker acts. A refusal on that second call leaves a completed edit in place. Daily proxy quotas cover the enrolled proxy only. The separate standard-stream command is for trusted local use.
 
 B checks the issuer, account, segment, publication and pinned destination for each call. It validates the request and reserves the estimated input plus the requested reply. If the remaining daily allowance is smaller, B reduces the reply allowance to fit and rejects the call if no output token fits. On success it charges the larger of the estimate and reported count for each side. Estimates use one token per four serialized bytes, rounded up. A vendor can report more than the reservation. B charges the overage against subsequent admissions. Actual vendor charges can therefore exceed this estimate.
 
@@ -532,7 +579,7 @@ Terminals use their paired bearer credential over HTTPS. Browsers use the one-ho
 | Endpoint | Contract |
 | --- | --- |
 | `GET /v1/discover` | Actor, segment, `agent_host` with origin and opaque account-scoped ID, `providers` with direct or enrolled status and opaque selector choices, and `workers` with availability, models, inspection grants and tools. Each folder entry includes its immutable `workspace_id`, display label, linked machine name, enabled state and available models. The first page can also include a separate `chat_only` target for the managed owner. Use its returned identifiers to start a chat without a folder. When `provider_settings.machine_wide` is true, omit `workers` when saving a provider. When `next` is present, request `?after=` with its URL-encoded value until it is absent. Provider presence does not test the model endpoint or vendor sign-in. |
-| `GET /v1/sessions` | Up to 256 recent owned or shared sessions in this segment, filtered through the same source checks as replay. Browser responses include authorized previews, access flags and personal organization. |
+| `GET /v1/sessions` | Up to 256 recent owned or shared sessions in this segment, filtered through the same source checks as replay. Linked children include `parent_session` and remote children include `agent_machine`. Browser responses include authorized previews, access flags and personal organization. |
 | `POST /v1/organize` | Browser only. Create, rename or remove a personal collection, or edit a session’s title, pin, archive and collection. Grouping requires the same account, segment, worker and root. |
 | `GET /v1/pending?session=UUID` | Fresh approval frame for the initiating account only, after comparing the worker's current review to the original. |
 | `GET /v1/sync?session=UUID&after=N` | Up to 64 ordered event frames, followed by a ready frame when caught up. A pending call ID prompts a fresh review. |
@@ -546,7 +593,7 @@ Terminals use their paired bearer credential over HTTPS. Browsers use the one-ho
 | `POST /v1/device` | [Typed paired-terminal requests](../symbioted/src/protocol/device.rs) for a transfer preview, decision, attended request or attendance renewal. No browser access. |
 | `POST /v1/share` | JSON fields `session`, `actor` and `role` with the same choices as the CLI. |
 
-Commands, worker frames and provider frames are limited to 64 KiB. Each listener admits at most 64 concurrent connections. The gateway limits active turns to 32 and serializes turns per session. Each worker runs one job with up to four waiting requests. A disconnected stream resumes from SQLite. Inspection data never enters that log or a model request.
+Commands, worker frames and provider frames are limited to 64 KiB. Each listener admits at most 64 concurrent connections. The gateway admits up to 32 ordinary turns and serializes turns per session. A delegated continuation can run on its parent's thread or in a bounded pool without taking another ordinary turn slot. Each worker runs one job with up to four waiting requests. A browser can resume a disconnected event stream from SQLite. A lost remote execution stream interrupts the child and never resubmits its work. Raw inspection reports stay local. An authorized inspection tool can return a redacted summary to the model and record it in the owner's conversation.
 
 ## Verify
 

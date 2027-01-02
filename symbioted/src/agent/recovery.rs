@@ -17,6 +17,9 @@ pub(super) fn correction(tool: &Tool) -> Option<&'static str> {
         }
         Tool::FetchPage { .. } => "Use a public HTTPS URL of 1–1536 ASCII bytes without spaces.",
         Tool::Range { .. } => "Use the returned handle and request 1–1536 bytes.",
+        Tool::EditLines { .. } => {
+            "Use a read revision and 1–32 non-overlapping original ranges. Each replacement line must omit its terminator."
+        }
         Tool::Patch { .. } => {
             "Use distinct before and after strings, nonempty before, at most 3072 bytes combined and no NUL."
         }
@@ -93,7 +96,7 @@ mod tests {
         }];
         let mut usage = Usage::default();
         let mut executions = 0;
-        let mut dispatch = |_: CallId, _: ToolRequest, _: &mut Instant| {
+        let mut dispatch = |_: CallId, _: ToolRequest, _: &mut Budget, _: &mut Option<String>| {
             executions += 1;
             Ok(ToolResult::Output {
                 status: "unknown".into(),
@@ -112,6 +115,7 @@ mod tests {
             usage: &mut usage,
         }
         .execute_with(
+            &mut Budget::new(Model.limits(), 32),
             "first".into(),
             |kind| {
                 events.push(kind);
@@ -143,6 +147,7 @@ mod tests {
             usage: &mut Usage::default(),
         }
         .execute_with(
+            &mut Budget::new(Model.limits(), 32),
             "verify".into(),
             |_| Ok(()),
             |_, _| None,

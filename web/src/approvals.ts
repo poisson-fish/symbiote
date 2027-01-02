@@ -110,11 +110,13 @@ export type ProfileChange = {
 type Turn = { kind: "turn"; run: string; actor: string; profile: ProfileLabel }
 export type Audit = { cursor: number; session: string; record: Approval | ProfileChange | Turn }
 export const tools: Record<string, string> = {
+  spawn_agent: "Delegate to another machine",
   powershell: "Full Windows host · PowerShell",
   shell: "Full host · /bin/sh",
   sandbox: "Disposable sandbox · /bin/sh",
   test: "Run test command",
   patch: "Apply file patch",
+  edit_lines: "Edit file lines",
   create: "Create new file",
   web_search: "Send search query",
   fetch_page: "Retrieve public page",

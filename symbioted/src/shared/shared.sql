@@ -78,6 +78,10 @@ CREATE TABLE IF NOT EXISTS worker_context_sources (
     session TEXT NOT NULL REFERENCES scopes(session) ON DELETE CASCADE,
     permission TEXT NOT NULL, PRIMARY KEY(session,permission)
 );
+-- Fleet data in this chat is scoped to the machine owner.
+CREATE TABLE IF NOT EXISTS agent_sources (
+    session TEXT PRIMARY KEY REFERENCES scopes(session) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS turns (
     run TEXT PRIMARY KEY REFERENCES runs(id), actor TEXT NOT NULL, client TEXT NOT NULL,
     profile TEXT NOT NULL, day INTEGER NOT NULL
@@ -212,3 +216,38 @@ END;
 INSERT INTO approval_feed(session,call)
     SELECT r.session,a.call FROM approvals a JOIN runs r ON r.id=a.run
     WHERE NOT EXISTS (SELECT 1 FROM approval_feed f WHERE f.call=a.call);
+
+-- A child keeps its own event journal, approvals and immutable destination.
+-- The originating call is also the request ID on the receiving session.
+-- Keep request IDs after content deletion so a retry cannot duplicate work.
+CREATE TABLE IF NOT EXISTS agent_turns (
+    parent_session TEXT NOT NULL REFERENCES sessions(id),
+    parent_run TEXT NOT NULL REFERENCES runs(id),
+    call TEXT UNIQUE NOT NULL,
+    child_session TEXT NOT NULL REFERENCES sessions(id),
+    child_run TEXT PRIMARY KEY REFERENCES runs(id),
+    state TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    CHECK (parent_session != child_session AND parent_run != child_run)
+);
+CREATE INDEX IF NOT EXISTS agent_children ON agent_turns(parent_session,child_session);
+CREATE INDEX IF NOT EXISTS agent_parent ON agent_turns(child_session);
+CREATE TRIGGER IF NOT EXISTS remove_agent_content AFTER DELETE ON scopes BEGIN
+    UPDATE agent_turns SET summary='' WHERE child_session=OLD.session OR parent_session=OLD.session;
+END;
+
+-- A keeps the normal agent_turns journal and a pinned remote address. A
+-- missing binding after a lost first receipt must never become a local turn.
+CREATE TABLE IF NOT EXISTS agent_destinations (
+    session TEXT PRIMARY KEY REFERENCES scopes(session) ON DELETE CASCADE,
+    machine TEXT NOT NULL, target TEXT NOT NULL, binding TEXT
+);
+-- B claims each request before any filesystem effects. Session/turn keys
+-- survive crashes and deletion. No user text or credentials in this ledger.
+CREATE TABLE IF NOT EXISTS agent_origins (
+    session TEXT PRIMARY KEY, parent TEXT NOT NULL, source TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_requests (
+    request TEXT PRIMARY KEY, session TEXT NOT NULL REFERENCES agent_origins(session),
+    parent_run TEXT NOT NULL, source_run TEXT NOT NULL UNIQUE
+);

@@ -980,7 +980,10 @@ class TestProvider(Fixture):
             wait_for(b"REVIEWACTION", b"color.txt", b"-red", b"+green", b"Ctrl+Y")
             self.assertEqual(path.read_text(), "red\n")
             os.write(master, b"\x19")
-            wait_for(b"Complete", b"filechangeapplied")
+            wait_for(b"Complete", b"Editedcolor.txt", b"+1")
+            os.write(master, b"\x06")
+            # The terminal can reuse individual cells of the previous frame.
+            wait_for(b"---color.txt", b"+++color.txt", b"@@-1+1@@")
             self.assertEqual(path.read_text(), "green\n")
             os.write(master, b"\x11")
             self.assertEqual(proc.wait(timeout=5), 0)

@@ -78,6 +78,7 @@ impl Client {
         send(
             self.socket.get_ref(),
             &Command::Submit {
+                allow_delegation: false,
                 approval_version: None,
                 tool_call_limit: None,
                 approval_timeout_seconds: None,

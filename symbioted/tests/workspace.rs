@@ -140,7 +140,7 @@ fn range_stops_at_requested_lines_and_search_stops_at_scan_limit() -> anyhow::Re
         },
     );
     assert!(
-        matches!(result, ToolResult::Read{lines,truncated:false} if lines.len()==1 && lines[0].text=="second" && lines[0].number==2)
+        matches!(result, ToolResult::Read{lines,truncated:false,..} if lines.len()==1 && lines[0].text=="second" && lines[0].number==2)
     );
     let mut data = vec![b'x'; 8 * 1024 * 1024];
     data.extend_from_slice(b"FAILED\n");

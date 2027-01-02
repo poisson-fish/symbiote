@@ -34,7 +34,8 @@ pub enum Preset {
 impl Profile {
     pub fn rule(&self, name: &str) -> Rule {
         use Rule::*;
-        let read = matches!(name, "list" | "read" | "search" | "grep" | "range");
+        let read = crate::protocol::AGENT_TOOLS.contains(&name)
+            || matches!(name, "list" | "read" | "search" | "grep" | "range");
         match self {
             Self::Preset(Preset::ReadOnly) => {
                 if read {
@@ -54,7 +55,7 @@ impl Profile {
             Self::Preset(Preset::Turbo) => Auto,
             Self::Custom(p) => match name {
                 _ if read => p.rules.reads,
-                "patch" | "create" => p.rules.files,
+                "patch" | "create" | "edit_lines" => p.rules.files,
                 "test" => p.rules.tests,
                 "sandbox" => p.rules.sandbox,
                 "powershell" | "shell" => p.rules.host,
@@ -159,6 +160,10 @@ pub fn current(db: &Connection, c: &Client, id: SessionId) -> Result<Option<Sele
 fn select(db: &Connection, c: &Client, change: Select) -> Result<Selection> {
     let id = change.session;
     let scope = Scope::load(db, c, id, true)?;
+    ensure!(
+        runs::parent(db, id)?.is_none(),
+        "inherited approval profile"
+    );
     ensure!(
         scope.worker != state::CHAT_ONLY
             && scope.permits_model(db, c, &c.rights(db, &scope.worker)?),
@@ -386,7 +391,9 @@ pub fn next(
             "SELECT a.actor,a.target,a.tool,a.decision,a.proposed_ms,a.decided_ms,a.expires_ms,
                     a.policy,a.outcome,a.finished_ms,a.run,p.profile,c.status
              FROM approvals a JOIN runs r ON r.id=a.run
-             JOIN scopes s ON s.session=r.session AND s.worker=a.target
+             JOIN scopes s ON s.session=r.session AND (s.worker=a.target OR EXISTS(
+                SELECT 1 FROM agent_destinations d WHERE d.session=s.session
+                AND a.target='nexus/'||json_extract(d.target,'$.id')))
              LEFT JOIN run_profiles p ON p.run=a.run
              LEFT JOIN calls c ON c.run=a.run AND c.call=a.call AND c.worker=s.worker AND c.root=s.root
              WHERE a.call=? AND r.session=?",

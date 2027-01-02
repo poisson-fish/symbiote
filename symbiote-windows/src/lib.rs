@@ -76,6 +76,23 @@ pub fn location(file: &File) -> Result<PathBuf> {
     Ok(OsString::from_wide(&buf[..len]).into())
 }
 
+/// Available and total bytes on the pinned workspace volume for this user.
+pub fn disk_space(directory: &File) -> Result<(u64, u64)> {
+    let path = wide(&location(directory)?)?;
+    let (mut free, mut total) = (0, 0);
+    // SAFETY: the pinned directory path is NUL-terminated and both output
+    // pointers are live and writable throughout this synchronous call.
+    unsafe {
+        check(GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut free,
+            &mut total,
+            null_mut(),
+        ))?;
+    }
+    Ok((free, total))
+}
+
 fn open(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)

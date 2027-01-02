@@ -60,25 +60,7 @@ pub struct Worker {
     active: AtomicU64,
 }
 
-fn permitted(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    !name.is_empty()
-        && !name.starts_with('.')
-        && !name.contains(['\\', ':'])
-        && !name.chars().any(char::is_control)
-        && !matches!(
-            lower.as_str(),
-            "id_rsa" | "id_ed25519" | "id_ecdsa" | "id_dsa"
-        )
-        && !["secret", "credential", "password", "token", "private_key"]
-            .iter()
-            .any(|word| lower.contains(word))
-        && ![
-            ".key", ".pem", ".p12", ".pfx", ".env", ".sqlite", ".sqlite3", ".db",
-        ]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
-}
+pub(crate) use crate::protocol::permitted;
 
 impl Worker {
     pub fn open(root: &Path) -> Result<Self> {
@@ -267,11 +249,31 @@ impl Worker {
         }
         let meta = file.metadata()?;
         ensure!(meta.is_file(), "expected a regular file");
-        let mut reader = BufReader::new(file).take(SCAN_BYTES);
+        // Hash the same bounded byte snapshot used to render the excerpt.
+        // Do not require the bytes after a requested page to be UTF-8.
+        let mut snapshot = Vec::new();
+        let revision = if matches!(request.action, Tool::Read { .. }) {
+            file.take(SCAN_BYTES).read_to_end(&mut snapshot)?;
+            ensure!(
+                snapshot.len() as u64 == meta.len().min(SCAN_BYTES),
+                "file changed"
+            );
+            Some(read_revision(&snapshot, meta.len()))
+        } else {
+            None
+        };
+        let mut bytes = snapshot.as_slice();
+        let source: &mut dyn Read = if revision.is_some() {
+            &mut bytes
+        } else {
+            &mut &*file
+        };
+        let mut reader = BufReader::new(source).take(SCAN_BYTES);
         let mut line = String::new();
         let mut selected = Vec::new();
-        let mut remaining = MAX_PREVIEW - 64;
+        let mut remaining = MAX_PREVIEW - 192;
         let mut truncated = false;
+        let mut next_start = None;
         for number in 1.. {
             line.clear();
             let size = reader.read_line(&mut line)?;
@@ -293,14 +295,24 @@ impl Worker {
                     });
                 }
                 Tool::Read { start, count, .. } if number >= *start => {
-                    let row = preview(number, text, &mut truncated);
-                    let bytes = serde_json::to_vec(&row)?.len() + 1;
-                    if bytes > remaining {
+                    let mut row = preview(number, text, &mut truncated);
+                    let mut size = serde_json::to_vec(&row)?.len() + 1;
+                    if size > remaining {
                         truncated = true;
-                        break;
+                        if !selected.is_empty() {
+                            next_start = Some(number);
+                            break;
+                        }
+                        // An escape-heavy first row must still make progress.
+                        row.text
+                            .truncate(row.text.floor_char_boundary((remaining - 48) / 6));
+                        size = serde_json::to_vec(&row)?.len() + 1;
                     }
-                    remaining -= bytes;
+                    remaining -= size;
                     selected.push(row);
+                    let offset = SCAN_BYTES - reader.limit();
+                    next_start = (offset < snapshot.len() as u64).then_some(number + 1);
+                    truncated |= offset == SCAN_BYTES && meta.len() > SCAN_BYTES;
                     if selected.len() == *count as usize {
                         break;
                     }
@@ -314,11 +326,27 @@ impl Worker {
                 truncated,
             },
             _ => ToolResult::Read {
+                revision,
+                start: selected.first().map(|row| row.number),
+                end: selected.last().map(|row| row.number),
+                next_start,
                 lines: selected,
                 truncated,
             },
         })
     }
+}
+
+fn read_revision(bytes: &[u8], len: u64) -> String {
+    use sha2::{Digest, Sha256};
+    // Larger files are read-only and capped by SCAN_BYTES.
+    format!(
+        "{:x}",
+        Sha256::new()
+            .chain_update(len.to_be_bytes())
+            .chain_update(bytes)
+            .finalize()
+    )
 }
 
 fn preview(number: u32, line: &str, truncated: &mut bool) -> SourceLine {
@@ -368,7 +396,7 @@ fn output_page(data: &str, start: usize, limit: usize, status: &str, id: &str) -
 
 impl Tools for Worker {
     fn file_tool(&self, name: &str) -> bool {
-        name == "grep" || (name == "create" && cfg!(unix))
+        name == "grep" || (matches!(name, "create" | "edit_lines") && cfg!(unix))
     }
     fn supports(&self, effect: Effect) -> bool {
         match effect {

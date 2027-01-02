@@ -25,6 +25,7 @@ export interface Model {
   outbound: string
   features: string[]
   context_tokens: number
+  max_concurrent_requests?: number
   billing_owner: string
 }
 export interface Worker {
@@ -66,6 +67,7 @@ export interface ManagedProfile {
     command_approval?: "ask" | "task" | "unattended"
     share_fleet?: boolean
     daily_runs: number
+    max_concurrent_requests?: number
     run_limits?: { tokens?: number | null; steps?: number; model_calls?: number }
     context_tokens: number
     reply_tokens?: number
@@ -108,6 +110,8 @@ export interface Discovery {
   providers: { provider: string; choices: Record<string, string> }[]
 }
 export interface Session {
+  parent_session?: string
+  agent_machine?: string
   approval?: Selection | null
   owned?: boolean
   latest?: string | null
@@ -123,6 +127,30 @@ export interface Session {
   pinned?: boolean
   archived?: boolean
   collection?: string
+}
+export interface Agent {
+  session: string
+  run: string
+  state: "queued" | "running" | "approval" | "complete" | "failed" | "cancelled" | "interrupted" | "paused"
+  summary?: string
+  machine?: string
+  title?: string
+}
+export type HandoffPermissions = { patch: boolean; test: boolean; host: boolean }
+export type HandoffConfig = {
+  task: string
+  workspace:
+    | { kind: "existing"; binding: string }
+    | { kind: "new_folder"; parent: string; name: string; label?: string }
+  permissions: HandoffPermissions
+}
+export type HandoffReview = {
+  machine: string
+  machine_label: string
+  provider: { publisher: string; profile: string; revision: string }
+  workspaces: { binding: string; label: string; permissions: HandoffPermissions }[]
+  new_folder: HandoffPermissions | null
+  suggested: HandoffConfig
 }
 export interface Collection {
   id: string
@@ -151,6 +179,7 @@ export interface Usage {
   tool_bytes: number
 }
 export type Line = {
+  fileTitle?: string
   call?: string
   run?: string
   approval?: Approval
@@ -188,6 +217,7 @@ export function revisionTargets(lines: Line[], actor: string) {
   return targets
 }
 export type Review = {
+  handoff?: HandoffReview
   verifiedUntil?: number
   tool: string
   call: string
@@ -233,14 +263,16 @@ export interface Connection {
     approvalVersion?: number,
     approvalTimeoutSeconds?: number,
     toolCallLimit?: number,
+    allowDelegation?: boolean,
   ): Promise<void>
   stream(session: Session, reset: boolean, receive: (frame: Frame) => void): Promise<void>
   inspect(worker: string, section: string): Promise<string>
+  agents(): Promise<Agent[]>
   review(session: string): Promise<Review>
-  action(session: string, approve?: boolean): Promise<void>
+  action(session: string, approve?: boolean, handoff?: HandoffConfig): Promise<void>
 }
 export type Connect = (segment: string, signal: AbortSignal) => Connection
-export const titleOf = (item: Session) =>
+export const titleOf = (item: Pick<Session, "session" | "title" | "preview">) =>
   item.title ||
   item.preview?.replace(/[\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, "") ||
   "Session " + item.session.slice(0, 8)
@@ -384,6 +416,7 @@ const TOOL_LABELS: Record<string, string> = {
   search: "Find in file",
   grep: "Search across files",
   patch: "Edit files",
+  edit_lines: "Edit line ranges",
   create: "Create files",
   test: "Run tests",
   range: "Read extra output",
@@ -428,9 +461,7 @@ export interface EffectiveTools {
 function hasRecoveryNotice(lines?: Line[]) {
   if (!lines?.length) return false
   return lines.some(
-    (line) =>
-      line.label === "Notice" &&
-      /unresolved|interrupted action|read-only recovery/i.test(line.text),
+    (line) => line.label === "Notice" && /unresolved|interrupted action|read-only recovery/i.test(line.text),
   )
 }
 
@@ -451,8 +482,7 @@ export function webSearchStatus(
   if (!service && !offered && !permitted) return
   if (data.chat_only === worker) return "Choose a workspace to use web search."
   if (!worker.online || worker.enabled === false) return "Resume or reconnect this workspace."
-  if (model.subscription || model.selector === "mock")
-    return "Choose a model that supports workspace tools."
+  if (model.subscription || model.selector === "mock") return "Choose a model that supports workspace tools."
   if (service === false) return "Set up search on the chat host under Tools → Web services."
   if (!offered || model.outbound !== "workspace") {
     if (model.selector.includes("/")) return "Enable search on the machine sharing this model."
@@ -463,7 +493,8 @@ export function webSearchStatus(
       return "Update symbioted on this machine to enable web search on local models."
     return "Enable Search the web in Models & Web → Public web, then start a new chat."
   }
-  if (!permitted) return "Check Search the web in Tools (this workspace’s tool settings) and save permissions."
+  if (!permitted)
+    return "Check Search the web in Tools (this workspace’s tool settings) and save permissions."
   if (rulesFor(approval).search === "block")
     return "This approval profile blocks web search. Choose Restricted to review each query."
   const limits = settings?.profiles.find((p) => p.id === model.selector)?.spec.run_limits
@@ -491,8 +522,9 @@ export function effectiveTools(
   const webTools = settings?.web_tools
   const isChatOnly = data.chat_only === worker
   const rules = rulesFor(approval)
-  const approvalState = (rule: ReturnType<typeof rulesFor>[keyof ReturnType<typeof rulesFor>]): ToolApprovalState =>
-    rule === "auto" ? "auto" : "ask"
+  const approvalState = (
+    rule: ReturnType<typeof rulesFor>[keyof ReturnType<typeof rulesFor>],
+  ): ToolApprovalState => (rule === "auto" ? "auto" : "ask")
 
   if (isChatOnly || model.outbound !== "workspace") {
     const search = webSearchStatus(data, worker, model, approval, lines)
@@ -564,9 +596,11 @@ export function effectiveTools(
   }
 
   // Edits & file creation
-  for (const id of ["patch", "create"] as const) {
-    const modelHas = id === "patch" ? mFeatures.has("patch") : mFeatures.has("patch") && mFeatures.has("create")
+  for (const id of ["patch", "create", "edit_lines"] as const) {
+    const modelHas =
+      mFeatures.has("patch") && (id === "patch" || mFeatures.has(id === "edit_lines" ? "read" : "create"))
     const workerHas = wTools.has(id)
+    if (id === "edit_lines" && (!workerHas || !wTools.has("read") || rules.reads === "block")) continue
     if (!modelHas && !workerHas) continue
     if (modelHas && workerHas && rules.files !== "block" && !recovery) {
       active.push({ id, label: toolLabel(id), approval: approvalState(rules.files) })
@@ -856,7 +890,13 @@ export function turns(lines: Line[], active = false) {
       const group = activity(turn)
       // The audit feed replaces an Action with its approval record.
       if (line.approval) group.approvals.push(line.approval)
-      else group.steps.push(line)
+      else {
+        const started = group.steps.at(-1)
+        if (line.fileTitle && line.call && started?.label === "Tool" && started.call === line.call) {
+          group.steps.pop()
+          group.steps.push({ ...line, label: "Tool" })
+        } else group.steps.push(line)
+      }
     }
   }
   const current = list.at(-1)
@@ -872,6 +912,31 @@ export interface Attachment {
 }
 export const bytes = (text: string) => new TextEncoder().encode(text).length
 export const limit = 4096
+
+// Give feedback before consuming the one-time review. The WASM client and
+// gateway revalidate the complete selection against the actual destination.
+export function handoffIssue(config: HandoffConfig, supported?: HandoffPermissions | null) {
+  const { task, permissions, workspace } = config
+  if (!task.trim() || bytes(task) > limit) return "Enter a task of up to 4,096 bytes."
+  const unsafe = /[\p{Cc}\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069]/u
+  if (unsafe.test(task.replaceAll(/[\n\t]/g, ""))) return "Remove hidden control characters from the task."
+  if (
+    !supported ||
+    (permissions.patch && !supported.patch) ||
+    (permissions.test && !supported.test) ||
+    (permissions.host && !supported.host)
+  )
+    return "Choose a workspace and supported permissions."
+  if (workspace.kind === "new_folder") {
+    const { name, label, parent } = workspace
+    const invalid = (s: string) => !s || s !== s.trim() || [...s].length > 80 || unsafe.test(s)
+    const invalidFolder = (s: string) => invalid(s) || /^\.|\.$|[\\/:<>"|?*]/.test(s)
+    if (bytes(parent) > 512 || (parent && parent.split("/").some(invalidFolder)))
+      return "Enter a relative parent directory without empty or hidden folders."
+    if (invalidFolder(name)) return "Enter a single folder name of up to 80 characters."
+    if (label !== undefined && invalid(label)) return "Enter a valid label of up to 80 characters."
+  }
+}
 export function prompt(text: string, files: Attachment[]) {
   return (
     text.trim() +

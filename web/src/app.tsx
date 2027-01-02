@@ -40,6 +40,7 @@ import {
   type FleetStatus,
 } from "./model"
 import { Transcript } from "./Transcript"
+import { Subagents } from "./Subagents"
 import mark from "./mark.png"
 import "./style.css"
 
@@ -72,7 +73,10 @@ function Details(props: {
             <Server />
             Machine
           </h3>
-          <Show when={props.machine} fallback={<p>{props.gatewayName || c.data()?.agent_host.origin}</p>}>
+          <Show
+            when={props.machine && !c.remoteMachine()}
+            fallback={<p>{c.remoteMachine() || props.gatewayName || c.data()?.agent_host.origin}</p>}
+          >
             <button class="menu mb-1 px-0" onClick={() => props.machine?.()}>
               <span class="truncate">{props.gatewayName}</span> <ChevronRight size={14} />
             </button>
@@ -91,7 +95,8 @@ function Details(props: {
               <>
                 <p class="font-medium text-white">{model().model}</p>
                 <p>
-                  {model().origin} · {model().destination === "hosted" ? "Hosted" : "Local"}
+                  {c.remoteMachine() ? "Inherited via " + model().provider : model().origin} ·{" "}
+                  {model().destination === "hosted" ? "Hosted" : "Local"}
                 </p>
                 <p>
                   {model().context_tokens.toLocaleString()} tokens ·{" "}
@@ -120,15 +125,18 @@ function Details(props: {
             <Folder />
             Workspace
           </h3>
+          <Show when={c.remoteMachine()}>
+            <p>Remote workspace and permissions selected at handoff.</p>
+          </Show>
           <Show when={c.chatOnly()}>
             <p>No workspace · Chat only</p>
           </Show>
-          <Show when={props.machine && c.worker() && !c.chatOnly()}>
+          <Show when={props.machine && c.worker() && !c.chatOnly() && !c.remoteMachine()}>
             <button class="menu px-0" onClick={() => props.machine?.(c.worker()!.worker)}>
               <span class="truncate">{c.workspaceName(c.worker()?.worker)}</span> <ChevronRight size={14} />
             </button>
           </Show>
-          <Show when={!props.machine && !c.chatOnly()}>
+          <Show when={!props.machine && !c.chatOnly() && !c.remoteMachine()}>
             <p>
               {c.workspaceName(c.worker()?.worker)} · {c.worker()?.online ? "Online" : "Offline"}
             </p>
@@ -153,7 +161,7 @@ function Details(props: {
             </Show>
           </Show>
         </section>
-        <Show when={c.model() && c.worker()}>
+        <Show when={c.model() && c.worker() && !c.remoteMachine()}>
           <section>
             <h3>
               <Wrench />
@@ -275,7 +283,7 @@ export type ChatHost = {
   providers?: () => void
   switcher: (chat: Chat) => JSX.Element
   workspaceSettings: (worker: string, name: string) => JSX.Element
-  addFolder: () => JSX.Element
+  addFolder: (select: (worker: string) => void) => JSX.Element
   fleetStatus?: () => FleetStatus
   attach: (chat: Chat, account: () => void) => () => void
 }
@@ -398,7 +406,7 @@ function WorkspaceList(props: { chat: Chat; host?: ChatHost; select: (worker: st
           }}
         </For>
       </div>
-      {props.host?.addFolder()}
+      {props.host?.addFolder(props.select)}
     </section>
   )
 }
@@ -472,7 +480,11 @@ export function App(props: {
     c
       .sessions()
       .filter(
-        (s) => !s.archived && s.worker === c.worker()?.worker && (!filter() || filter() === s.collection),
+        (s) =>
+          !s.archived &&
+          !s.parent_session &&
+          s.worker === c.worker()?.worker &&
+          (!filter() || filter() === s.collection),
       )
       .sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned))
   createEffect(() => {
@@ -744,13 +756,9 @@ export function App(props: {
               </button>
             </div>
           </Show>
+          <Subagents chat={c} />
           <Transcript chat={c} draft={draft} pick={() => panel("model")} />
-          <Composer
-            chat={c}
-            pick={panel}
-            machine={props.host?.machine}
-            providers={props.host?.providers}
-          />
+          <Composer chat={c} pick={panel} machine={props.host?.machine} providers={props.host?.providers} />
         </section>
       </main>
       <Show when={details()}>

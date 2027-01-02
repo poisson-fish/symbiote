@@ -1,5 +1,5 @@
 //! Provider-local accounting. Each host has its own TLS link and process.
-//! The same profile on B has one daily journal and one set of OS-locked slots.
+//! Scheduler admission precedes journal reservation across all issuer links.
 use super::*;
 use crate::protocol::Usage;
 use std::collections::BTreeMap;
@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 pub(super) struct Quota {
     pub daily_calls: usize,
     pub daily_tokens: u64,
-    pub concurrent: u32,
+    pub concurrent: Option<u8>,
 }
 
 impl Default for Quota {
@@ -17,7 +17,7 @@ impl Default for Quota {
         Self {
             daily_calls: 100,
             daily_tokens: 1_000_000,
-            concurrent: 1,
+            concurrent: None,
         }
     }
 }
@@ -25,7 +25,7 @@ impl Default for Quota {
 impl Quota {
     pub fn validate(self) -> Result<()> {
         ensure!(
-            self.daily_calls <= 10_000 && (1..=32).contains(&self.concurrent),
+            self.daily_calls <= 10_000 && self.concurrent.is_none_or(|n| (1..=32).contains(&n)),
             "invalid provider quota"
         );
         Ok(())
@@ -142,8 +142,6 @@ fn totals(mut file: &File) -> Result<(usize, u64)> {
 
 pub(super) struct Reservation {
     pub reply: u64,
-    // Held until the HTTP reader actually stops, even on cancellation.
-    _slot: File,
     path: PathBuf,
     request: String,
 }
@@ -194,38 +192,29 @@ impl Quota {
         if calls >= self.daily_calls || reply == 0 {
             return Ok(Err(ErrorCode::QuotaExhausted));
         }
-        for i in 0..self.concurrent {
-            let slot = open_lock_file(&root.join(format!("slot-{i}")))?;
-            match slot.try_lock() {
-                Err(std::fs::TryLockError::WouldBlock) => continue,
-                Err(e) => return Err(e.into()),
-                Ok(()) => {}
-            }
-            // The marker survives midnight and profile changes. create_new
-            // also arbitrates a duplicate racing on a different profile.
-            create(&marker, &[])?;
-            append(
-                &file,
-                &Entry::Reserved {
-                    request: request.clone(),
-                    input,
-                    reply,
-                },
-            )?;
-            #[cfg(unix)]
-            {
-                File::open(&root)?.sync_all()?;
-                File::open(&usage)?.sync_all()?;
-                File::open(dir)?.sync_all()?;
-            }
-            return Ok(Ok(Reservation {
+
+        // The marker survives midnight and profile changes. create_new
+        // also arbitrates a duplicate racing on a different profile.
+        create(&marker, &[])?;
+        append(
+            &file,
+            &Entry::Reserved {
+                request: request.clone(),
+                input,
                 reply,
-                _slot: slot,
-                path,
-                request,
-            }));
+            },
+        )?;
+        #[cfg(unix)]
+        {
+            File::open(&root)?.sync_all()?;
+            File::open(&usage)?.sync_all()?;
+            File::open(dir)?.sync_all()?;
         }
-        Ok(Err(ErrorCode::Busy))
+        Ok(Ok(Reservation {
+            reply,
+            path,
+            request,
+        }))
     }
 }
 
@@ -254,7 +243,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let quota = Quota {
             daily_calls: 1,
-            concurrent: 2,
+            concurrent: Some(2),
             ..Quota::default()
         };
         let barrier = Barrier::new(2);
@@ -286,7 +275,6 @@ mod tests {
             |issuer, id, input, reply| quota.reserve(dir.path(), "team", issuer, id, input, reply);
         let id = Uuid::new_v4();
         let first = reserve("a", id, 80, 70).unwrap();
-        assert_eq!(reserve("b", id, 20, 20).err(), Some(ErrorCode::Busy));
         first.settle(
             Usage {
                 estimated_input_tokens: 80,

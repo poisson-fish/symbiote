@@ -368,6 +368,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                     endpoint,
                     destination,
                     daily_runs: Number(data.get("daily_runs")) || 100,
+                    max_concurrent_requests: Number(data.get("max_concurrent_requests")),
                     ...(data.has("steps")
                       ? {
                           run_limits: {
@@ -912,6 +913,22 @@ export function ProviderEditor(p: { chat: Chat }) {
                           />
                         </label>
                       </div>
+                      <label class="block">
+                        Maximum concurrent requests
+                        <input
+                          class={input}
+                          type="number"
+                          name="max_concurrent_requests"
+                          min="0"
+                          max="32"
+                          required
+                          value={spec?.max_concurrent_requests ?? 0}
+                        />
+                      </label>
+                      <p class="text-xs leading-5 text-muted">
+                        0 runs one request at a time and requires you to ask for delegation. 1 allows
+                        automatic delegation in sequence. 2–32 allow parallel requests across chats and agents.
+                      </p>
                       <label class="flex items-center gap-2">
                         <input class="!m-0 !size-4 shrink-0" name="usage" type="checkbox" checked={spec?.usage} />
                         Request streamed token usage

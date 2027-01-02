@@ -123,12 +123,7 @@ fn name(s: &str) -> Result<()> {
     Ok(())
 }
 #[cfg(feature = "gateway")]
-fn display_label(s: &str) -> Result<&str> {
-    let s = s.trim();
-    ensure!((1..=80).contains(&s.chars().count()) && !s.chars().any(|c| c.is_control()
-        || matches!(c, '\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}')), "invalid name");
-    Ok(s)
-}
+use crate::protocol::display_label;
 
 fn tailnet(ip: Ipv4Addr) -> Result<()> {
     let [a, b, ..] = ip.octets();

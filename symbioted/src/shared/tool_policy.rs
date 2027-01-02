@@ -68,7 +68,21 @@ impl Policy {
         })
     }
 
+    pub fn disabled_runners(&self) -> Vec<String> {
+        self.disabled
+            .iter()
+            .filter(|t| t.starts_with("runner:"))
+            .cloned()
+            .collect()
+    }
+
     pub fn allows(&self, name: &str) -> bool {
+        if crate::protocol::AGENT_TOOLS.contains(&name) {
+            return self.enabled && (name != "inspect_worker" || self.allows("inspect"));
+        }
+        if name == "edit_lines" {
+            return self.allows("patch") && self.allows("read");
+        }
         if !self.enabled || self.disabled.contains(name) {
             return false;
         }
@@ -153,6 +167,7 @@ mod tests {
         let reloaded = Policy::load(&db, "first")?;
         assert!(reloaded.allows("create") && reloaded.allows("web_search"));
         assert!(!reloaded.allows("runner:ci") && !reloaded.allows("patch"));
+        assert!(!reloaded.allows("edit_lines"));
         assert!(
             !reloaded.allows("list") && !reloaded.allows("range") && !reloaded.allows("terminal")
         );

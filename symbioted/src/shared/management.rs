@@ -206,6 +206,60 @@ pub(super) fn require_verified(db: &Connection) -> Result<bool> {
     )?)
 }
 
+// Bind opt-ins to the exact linked Nexus owner. Replacing the mapping (even
+// with the same account) produces a fresh client and starts with both off.
+pub(super) struct AgentAccess {
+    pub client: state::Client,
+    pub scope: String,
+    pub inspection: bool,
+    pub sessions: bool,
+}
+
+pub(super) fn agent_access(db: &Connection) -> Result<Option<AgentAccess>> {
+    if !enabled(db)? || unclaimed(db)? {
+        return Ok(None);
+    }
+    Ok(db
+        .query_row(
+            "SELECT c.id,c.actor,n.principal,
+            EXISTS(SELECT 1 FROM settings WHERE name='agent-inspection' AND value=c.id),
+            EXISTS(SELECT 1 FROM settings WHERE name='remote-agents' AND value=c.id)
+         FROM nexus_access n JOIN accounts a ON n.uid=a.uid JOIN clients c ON c.id=n.client
+         WHERE a.owner AND a.name=c.actor AND c.label='nexus-account' AND c.segment IS NULL
+           AND n.origin=? AND c.expires>?",
+            params![relay::nexus_origin()?, now() as i64],
+            |r| {
+                Ok(AgentAccess {
+                    client: state::Client {
+                        id: r.get(0)?,
+                        actor: r.get(1)?,
+                        segment: "lab".into(),
+                        browser: true,
+                    },
+                    scope: r.get(2)?,
+                    inspection: r.get(3)?,
+                    sessions: r.get(4)?,
+                })
+            },
+        )
+        .optional()?)
+}
+
+fn set_agent_access(db: &mut Connection, owner: &Owner, key: &str, enabled: bool) -> Result<()> {
+    let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    owner.check(&tx)?;
+    if enabled {
+        tx.execute(
+            "INSERT OR REPLACE INTO settings VALUES(?,?)",
+            params![key, owner.client],
+        )?;
+    } else {
+        tx.execute("DELETE FROM settings WHERE name=?", [key])?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 pub(super) struct Manager {
     pub managed: bool,
     pub native_picker: bool,
@@ -220,6 +274,15 @@ pub(super) struct Manager {
 impl Manager {
     pub fn new(db: &Connection, browse_root: Option<PathBuf>, desktop_app: bool) -> Result<Self> {
         let managed = enabled(db)?;
+        // Resolve the configured root once. A new symlink at the same path
+        // must not move the boundary between browsing and confirmation.
+        let browse_root = match browse_root {
+            Some(root) => Some(root.canonicalize()?),
+            None => std::env::var_os("SYMBIOTE_PICKER_ROOT")
+                .map(PathBuf::from)
+                .or_else(std::env::home_dir)
+                .and_then(|root| root.canonicalize().ok()),
+        };
         let is_claimed = !unclaimed(db)?;
         let native_picker = desktop_app && helper().is_ok_and(|p| p.is_file());
         Ok(Self {
@@ -350,6 +413,8 @@ enum Action {
         label: Option<String>,
     },
     #[cfg(feature = "remote-worker")]
+    CreateWorkspace(workspaces::NewWorkspace),
+    #[cfg(feature = "remote-worker")]
     ChooseFolder {},
     #[cfg(feature = "remote-worker")]
     Detach {
@@ -364,6 +429,12 @@ enum Action {
     },
     Security {
         require_verified: bool,
+    },
+    AllowAgentInspection {
+        enabled: bool,
+    },
+    AllowRemoteAgents {
+        enabled: bool,
     },
     Workspace {
         id: String,
@@ -462,15 +533,17 @@ fn detach(app: &api::App, db: &mut Connection, owner: &Owner, id: &str) -> Resul
     Ok(())
 }
 
-fn browse_base(app: &api::App) -> Result<PathBuf> {
-    app.manager
+pub(super) fn browse_base(app: &api::App) -> Result<PathBuf> {
+    let root = app
+        .manager
         .browse_root
-        .clone()
-        .or_else(|| std::env::var_os("SYMBIOTE_PICKER_ROOT").map(PathBuf::from))
-        .or_else(std::env::home_dir)
-        .context("No browsable root directory configured")?
-        .canonicalize()
-        .map_err(Into::into)
+        .as_ref()
+        .context("No browsable root directory configured")?;
+    ensure!(
+        root.is_dir() && root.canonicalize()? == *root,
+        "Browse root moved"
+    );
+    Ok(root.clone())
 }
 
 #[cfg(feature = "remote-worker")]
@@ -490,35 +563,45 @@ fn validate_attach_path(base: &Path, state: &Path, target: &Path) -> Result<Path
             bail!("Invalid directory")
         };
         ensure!(
-            !part.to_string_lossy().starts_with('.'),
-            "Hidden directories cannot be attached remotely"
+            part.to_str().is_some_and(crate::worker::permitted),
+            "Protected directories cannot be attached remotely"
         );
     }
     Ok(resolved)
 }
 
+pub(super) fn browse_directory(base: &Path, state: &Path, relative: &str) -> Result<PathBuf> {
+    let mut current = base.to_path_buf();
+    for part in Path::new(relative).components() {
+        let std::path::Component::Normal(part) = part else {
+            bail!("Invalid directory")
+        };
+        let name = part.to_str().context("Invalid directory")?;
+        ensure!(
+            !name.starts_with('.') && !name.chars().any(char::is_control),
+            "Hidden directory"
+        );
+        #[cfg(feature = "remote-worker")]
+        ensure!(crate::worker::permitted(name), "Protected directory");
+        current.push(part);
+        ensure!(
+            fs::symlink_metadata(&current)?.is_dir(),
+            "Invalid directory"
+        );
+    }
+    ensure!(
+        current.canonicalize()? == current
+            && current.starts_with(base)
+            && !current.starts_with(state),
+        "Private directory"
+    );
+    Ok(current)
+}
+
 fn list_directories(app: &api::App, folder: Option<&str>, offset: usize) -> Result<Value> {
     let base = browse_base(app)?;
     let state = app.dir.canonicalize()?;
-    let mut current = base.clone();
-    if let Some(relative) = folder {
-        for part in Path::new(relative).components() {
-            let std::path::Component::Normal(part) = part else {
-                bail!("Invalid directory")
-            };
-            ensure!(!part.to_string_lossy().starts_with('.'), "Hidden directory");
-            current.push(part);
-            ensure!(
-                fs::symlink_metadata(&current)?.is_dir(),
-                "Invalid directory"
-            );
-        }
-    }
-    let current = current.canonicalize()?;
-    ensure!(
-        current.starts_with(&base) && !current.starts_with(&state),
-        "Private directory"
-    );
+    let current = browse_directory(&base, &state, folder.unwrap_or_default())?;
     let mut children = Vec::new();
     for item in fs::read_dir(&current)?.flatten() {
         if let Ok(name) = item.file_name().into_string()
@@ -527,6 +610,10 @@ fn list_directories(app: &api::App, folder: Option<&str>, offset: usize) -> Resu
             && item.file_type().is_ok_and(|t| t.is_dir())
             && !item.path().starts_with(&state)
         {
+            #[cfg(feature = "remote-worker")]
+            if !crate::worker::permitted(&name) {
+                continue;
+            }
             children.push(name);
         }
     }
@@ -644,6 +731,7 @@ fn describe(app: &api::App, db: &Connection) -> Result<Value> {
             "member_grants": members
         }));
     }
+    let agents = agent_access(db)?;
     let root = browse_base(app)
         .ok()
         .and_then(|p| p.to_str().map(str::to_owned));
@@ -657,6 +745,8 @@ fn describe(app: &api::App, db: &Connection) -> Result<Value> {
         "web_tools": app.cfg.web.describe(&app.dir, db)?,
         "hosting": state::hosting(db)?,
         "require_verified": require_verified(db)?,
+        "allow_agent_inspection": agents.as_ref().is_some_and(|a| a.inspection),
+        "allow_remote_agents": agents.as_ref().is_some_and(|a| a.sessions),
         "share_providers": browser_profiles::has_fleet_profiles(db)?,
         "combined": cfg!(feature = "remote-worker"),
         "fleet_models": app.fleet.authorized()
@@ -824,6 +914,8 @@ pub(super) async fn execute(
     };
     let mut db = state::open(&app.dir)?;
     owner.check(&db)?;
+    #[cfg(feature = "remote-worker")]
+    let mut created = None;
     match cmd.operation {
         Action::Describe {} | Action::ListDirectories { .. } => unreachable!(),
         #[cfg(feature = "remote-worker")]
@@ -831,6 +923,15 @@ pub(super) async fn execute(
             let base = browse_base(app)?;
             let resolved = validate_attach_path(&base, &app.dir, Path::new(&path))?;
             workspaces::attach(&app.dir, &mut db, &resolved, None, label.as_deref(), false)?;
+        }
+        #[cfg(feature = "remote-worker")]
+        Action::CreateWorkspace(request) => {
+            created = Some(workspaces::create_and_attach(
+                &app.dir,
+                &mut db,
+                &browse_base(app)?,
+                &request,
+            )?);
         }
         #[cfg(feature = "remote-worker")]
         Action::ChooseFolder {} => {
@@ -899,6 +1000,12 @@ pub(super) async fn execute(
                 [if enabled { "on" } else { "off" }],
             )?;
         }
+        Action::AllowAgentInspection { enabled } => {
+            set_agent_access(&mut db, owner, "agent-inspection", enabled)?;
+        }
+        Action::AllowRemoteAgents { enabled } => {
+            set_agent_access(&mut db, owner, "remote-agents", enabled)?;
+        }
         Action::Security { require_verified } => {
             if require_verified {
                 ensure!(
@@ -951,6 +1058,12 @@ pub(super) async fn execute(
     }
     manager.changed();
     if owner.allowed(&db) {
+        #[cfg(feature = "remote-worker")]
+        if let Some(id) = created {
+            let mut settings = describe(app, &db)?;
+            settings["created_workspace"] = json!(id);
+            return Ok(settings);
+        }
         describe(app, &db)
     } else {
         Ok(json!({"revoked": true}))
@@ -971,6 +1084,11 @@ mod tests {
         };
         assert!(!needs_proof(json!({"action":"describe"}))?);
         assert!(!needs_proof(json!({"action":"list_directories"}))?);
+        for action in ["allow_agent_inspection", "allow_remote_agents"] {
+            for enabled in [false, true] {
+                assert!(needs_proof(json!({"action":action,"enabled":enabled}))?);
+            }
+        }
         assert!(needs_proof(
             json!({"action":"security","require_verified":false})
         )?);
@@ -988,6 +1106,23 @@ mod tests {
             json!({"action":"workspace_policy","id":"ws","patch":true,
             "test":false,"execution":"host","approval":"unattended","sections":[]})
         )?);
+        #[cfg(feature = "remote-worker")]
+        {
+            assert!(needs_proof(
+                json!({"action":"create_workspace","parent":"","name":"demo"})
+            )?);
+            assert!(needs_proof(
+                json!({"action":"create_workspace","parent":"Projects","name":"demo",
+                "permissions":{"patch":true,"execution":"host"}})
+            )?);
+            assert!(
+                needs_proof(
+                    json!({"action":"create_workspace","parent":"","name":"demo",
+                "permissions":{"unattended":true}})
+                )
+                .is_err()
+            );
+        }
         assert!(needs_proof(json!({"action":"describe","execution":"host"})).is_err());
         Ok(())
     }
@@ -1016,6 +1151,17 @@ mod tests {
             client: client.clone(),
         };
         assert!(owner.allowed(&db));
+        let access = || -> Result<_> {
+            let current = agent_access(&state::open(&dir)?)?.unwrap();
+            Ok((current.inspection, current.sessions))
+        };
+        assert_eq!(access()?, (false, false));
+        set_agent_access(&mut db, &owner, "remote-agents", true)?;
+        assert_eq!(access()?, (false, true));
+        set_agent_access(&mut db, &owner, "agent-inspection", true)?;
+        assert_eq!(access()?, (true, true));
+        set_agent_access(&mut db, &owner, "remote-agents", false)?;
+        assert_eq!(access()?, (true, false));
         assert!(
             !Owner {
                 until: now(),
@@ -1028,6 +1174,8 @@ mod tests {
             [],
         )?;
         assert!(!owner.allowed(&db));
+        assert!(set_agent_access(&mut db, &owner, "remote-agents", true).is_err());
+        assert_eq!(access()?, (true, false));
         let verified_owner = Owner {
             verified: true,
             ..owner.clone()
@@ -1095,6 +1243,9 @@ mod tests {
         assert_eq!(left, 0);
         db.execute("DELETE FROM clients WHERE id=?", [&client])?;
         assert!(!verified_owner.allowed(&db));
+        assert!(agent_access(&db)?.is_none());
+        hosted::set_access(&db, &relay::nexus_origin()?, "alex", &scope)?;
+        assert_eq!(access()?, (false, false));
         Ok(())
     }
 

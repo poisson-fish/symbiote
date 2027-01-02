@@ -258,6 +258,7 @@ impl Mobile {
                     "invalid message"
                 );
                 self.command(Command::Submit {
+                    allow_delegation: false,
                     approval_version: None,
                     tool_call_limit: None,
                     approval_timeout_seconds: None,

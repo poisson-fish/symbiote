@@ -396,6 +396,7 @@ on("checkPlan",async ()=>{
   if (prior?.chatgpt_model) {
     choices.value=prior.chatgpt_model
     field("planProfile","daily_runs").value=prior.daily_runs
+    field("planProfile","max_concurrent_requests").value=prior.max_concurrent_requests ?? 0
   }
   show("planProfile")
 })
@@ -406,7 +407,7 @@ on("disconnectPlan",async ()=>{
   message(result.revoked ? "Signed out of ChatGPT." : "Signed out locally. Revocation was not confirmed. Disconnect Symbiote in ChatGPT settings.")
 })
 on("planProfile",async data=>{
-  const {owner}=await call("chatgpt_profile",{model:data.model,daily_runs:Number(data.daily_runs)})
+  const {owner}=await call("chatgpt_profile",{model:data.model,daily_runs:Number(data.daily_runs),max_concurrent_requests:Number(data.max_concurrent_requests)})
   await refresh()
   field("grant","actor").value=owner
   models()
@@ -443,6 +444,7 @@ on("profile",async data => {
   const profile = {
     model:data.model, destination:data.destination, endpoint:data.endpoint,
     context_tokens:Number(data.context_tokens),
+    max_concurrent_requests:Number(data.max_concurrent_requests),
     outbound:features.length ? "workspace" : "prompt_only", features
   }
   if (data.usage) features.push("usage")

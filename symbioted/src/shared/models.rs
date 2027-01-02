@@ -26,6 +26,10 @@ pub(super) struct Model {
 }
 
 impl Model {
+    pub fn max_concurrent_requests(&self) -> u8 {
+        self.profile.max_concurrent_requests
+    }
+
     pub fn offers_tool(&self, name: &str) -> bool {
         self.profile.tools(None).contains(&name)
     }
@@ -66,6 +70,8 @@ impl Model {
     ) -> Result<Self> {
         // Bind even a reused provider-supplied revision to the metadata shown
         // to the user. Include the enrollment in prompt preference scope too.
+        let mut destination = profile.clone();
+        destination.max_concurrent_requests = 0;
         Ok(Self {
             selector: format!("{device}/{}", profile.name),
             provider: device.into(),
@@ -77,7 +83,7 @@ impl Model {
                 binding,
                 revision,
                 billing_owner,
-                profile,
+                destination,
             ))?),
         })
     }
@@ -177,7 +183,11 @@ pub(super) fn direct(
             |r| r.get(0),
         )?;
         let binding = chatgpt::binding(&app.dir, &uid)?;
-        let provider = ChatCompletions::chatgpt(&app.dir, &uid, model)?;
+        let mut provider = ChatCompletions::chatgpt(&app.dir, &uid, model)?;
+        let limit = cfg.max_concurrent_requests;
+        ensure!(limit <= 32, "maximum concurrent requests must be 0–32");
+        provider.profile.max_concurrent_requests = limit;
+        provider.schedule(&app.dir.join("gateway.json"), move || Ok(limit));
         let revision = digest(serde_json::to_vec(&(actor, binding, provider.scope()))?);
         return Ok((
             Model {
@@ -206,6 +216,7 @@ pub(super) fn direct(
                 outbound: Outbound::Workspace,
                 features: vec![Feature::Read],
                 context_tokens: mock.limits().context_tokens,
+                max_concurrent_requests: 0,
             },
             Box::new(mock),
         )

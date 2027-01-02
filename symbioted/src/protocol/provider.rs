@@ -14,6 +14,8 @@ pub enum Request {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
     Profile { profile: PublicProfile },
+    Queued,
+    Started,
     Delta { text: String },
     Finished { usage: Usage },
     Error { code: ErrorCode },
@@ -54,6 +56,12 @@ pub struct PublicProfile {
     pub outbound: Outbound,
     pub features: Vec<Feature>,
     pub context_tokens: u64,
+    #[serde(default, skip_serializing_if = "zero")]
+    pub max_concurrent_requests: u8,
+}
+
+fn zero(value: &u8) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq)]

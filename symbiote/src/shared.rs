@@ -127,6 +127,7 @@ pub fn image(opts: Image) -> Result<()> {
     protocol::send(
         &mut body,
         &Command::Submit {
+            allow_delegation: false,
             approval_version: None,
             tool_call_limit: None,
             approval_timeout_seconds: None,

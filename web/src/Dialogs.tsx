@@ -104,7 +104,7 @@ export function Dialog(props: {
       .filter(
         (s) =>
           (props.panel !== "archive" || s.archived) &&
-          [titleOf(s), s.session, c.workspaceName(s.worker), s.profile]
+          [titleOf(s), s.session, s.agent_machine || c.workspaceName(s.worker), s.profile]
             .join(" ")
             .toLowerCase()
             .includes(name().trim().toLowerCase()),
@@ -303,7 +303,8 @@ export function Dialog(props: {
                       <div>
                         <strong>{titleOf(s)}</strong>
                         <p>
-                          {c.workspaceName(s.worker)} · {s.profile} {s.archived ? "· Archived" : ""}
+                          {s.parent_session && "Subagent · "}
+                          {s.agent_machine || c.workspaceName(s.worker)} · {s.profile} {s.archived ? "· Archived" : ""}
                         </p>
                       </div>
                     </button>

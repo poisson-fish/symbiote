@@ -4,6 +4,8 @@ use std::io::{BufRead, Read, Write};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+mod handoff;
+pub use handoff::*;
 mod effects;
 pub use effects::*;
 
@@ -48,6 +50,32 @@ pub fn receive<T: DeserializeOwned>(input: &mut impl BufRead) -> Result<Option<T
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Tool {
+    ListWorkers {},
+    InspectWorker {
+        worker: String,
+    },
+    SpawnAgent {
+        task: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        worker: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        new_folder: Option<Box<FolderProposal>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        permissions: Option<SuggestPermissions>,
+    },
+    AgentStatus {
+        session: String,
+    },
+    SendAgentMessage {
+        session: String,
+        message: String,
+    },
+    WaitAgent {
+        sessions: Vec<String>,
+    },
+    CancelAgent {
+        session: String,
+    },
     EditPrompt {
         preferences: Vec<String>,
         reason: String,
@@ -66,6 +94,11 @@ pub enum Tool {
     Create {
         path: String,
         content: String,
+    },
+    EditLines {
+        path: String,
+        revision: String,
+        edits: Vec<LineEdit>,
     },
     Patch {
         path: String,
@@ -110,6 +143,15 @@ pub enum Tool {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
+pub struct LineEdit {
+    /// One-based original line. A zero count inserts before this line.
+    pub start: u32,
+    pub count: u32,
+    pub lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct FormField {
     pub name: String,
     pub value: String,
@@ -147,10 +189,34 @@ pub const PREFERENCES: &[&str] = &[
     "Use Markdown tables for comparisons.",
 ];
 
+pub const AGENT_TOOLS: &[&str] = &[
+    "list_workers",
+    "inspect_worker",
+    "spawn_agent",
+    "agent_status",
+    "send_agent_message",
+    "wait_agent",
+    "cancel_agent",
+];
+
 impl Tool {
+    pub fn starts_agent(&self) -> bool {
+        matches!(
+            self,
+            Self::SpawnAgent { .. } | Self::SendAgentMessage { .. }
+        )
+    }
+
     pub fn path(&self) -> &str {
         match self {
-            Self::EditPrompt { .. }
+            Self::ListWorkers {}
+            | Self::InspectWorker { .. }
+            | Self::SpawnAgent { .. }
+            | Self::AgentStatus { .. }
+            | Self::SendAgentMessage { .. }
+            | Self::WaitAgent { .. }
+            | Self::CancelAgent { .. }
+            | Self::EditPrompt { .. }
             | Self::PowerShell { .. }
             | Self::Shell { .. }
             | Self::Sandbox { .. }
@@ -161,6 +227,7 @@ impl Tool {
             | Self::Browser { .. } => ".",
             Self::Create { path, .. }
             | Self::Grep { path, .. }
+            | Self::EditLines { path, .. }
             | Self::Patch { path, .. }
             | Self::List { path }
             | Self::Search { path, .. }
@@ -173,7 +240,53 @@ impl Tool {
             (1..=512).contains(&self.path().len()),
             "invalid path length"
         );
+        let valid_worker =
+            |name: &str| (1..=128).contains(&name.len()) && !name.chars().any(char::is_control);
+        let valid_id =
+            |id: &str| id.len() == 36 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-');
         match self {
+            Self::ListWorkers {} => {}
+            Self::InspectWorker { worker } => ensure!(valid_worker(worker), "invalid worker"),
+            Self::SpawnAgent {
+                task,
+                worker,
+                new_folder,
+                permissions,
+            } => {
+                ensure!(
+                    valid_task(task) && worker.as_deref().is_none_or(valid_worker),
+                    "invalid task"
+                );
+                if let Some(selector) = worker.as_deref().filter(|s| s.starts_with("nexus/")) {
+                    let (_, binding) = remote_selector(selector)?;
+                    ensure!(
+                        binding.is_some() != new_folder.is_some(),
+                        "choose an existing workspace or propose a folder"
+                    );
+                    if let Some(folder) = new_folder {
+                        folder.validate()?;
+                    }
+                } else {
+                    ensure!(
+                        new_folder.is_none() && permissions.is_none(),
+                        "remote worker required"
+                    );
+                }
+            }
+            Self::AgentStatus { session } | Self::CancelAgent { session } => {
+                ensure!(valid_id(session), "invalid session")
+            }
+            Self::SendAgentMessage { session, message } => {
+                ensure!(valid_id(session) && valid_task(message), "invalid message")
+            }
+            Self::WaitAgent { sessions } => ensure!(
+                (1..=8).contains(&sessions.len())
+                    && sessions
+                        .iter()
+                        .enumerate()
+                        .all(|(i, id)| valid_id(id) && !sessions[..i].contains(id)),
+                "invalid sessions"
+            ),
             Self::EditPrompt {
                 preferences,
                 reason,
@@ -235,6 +348,37 @@ impl Tool {
                 content.len() <= 3072 && !content.contains('\0'),
                 "invalid file content"
             ),
+            Self::EditLines {
+                revision, edits, ..
+            } => {
+                ensure!(
+                    revision.len() == 64
+                        && revision.bytes().all(|b| b.is_ascii_hexdigit())
+                        && (1..=32).contains(&edits.len()),
+                    "invalid revision or edit count"
+                );
+                let mut size = 0;
+                for (i, edit) in edits.iter().enumerate() {
+                    ensure!(
+                        edit.start > 0
+                            && edit.start.checked_add(edit.count).is_some()
+                            && (edit.count > 0 || !edit.lines.is_empty())
+                            && edits[..i].iter().all(|prior| {
+                                prior.start != edit.start
+                                    && (prior.start + prior.count <= edit.start
+                                        || edit.start + edit.count <= prior.start)
+                            }),
+                        "invalid or overlapping ranges"
+                    );
+                    for line in &edit.lines {
+                        size += line.len() + 1;
+                        ensure!(
+                            size <= 3072 && !line.contains(['\0', '\r', '\n']),
+                            "invalid line"
+                        );
+                    }
+                }
+            }
             Self::Patch { before, after, .. } => ensure!(
                 !before.is_empty()
                     && before != after
@@ -285,8 +429,37 @@ pub struct SourceLine {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    pub session: String,
+    pub run: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentWorker {
+    pub worker: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "result", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ToolResult {
+    Agents {
+        agents: Vec<AgentInfo>,
+    },
+    Workers {
+        workers: Vec<AgentWorker>,
+    },
     PromptEdit {
         pending: bool,
     },
@@ -303,6 +476,14 @@ pub enum ToolResult {
         truncated: bool,
     },
     Read {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_start: Option<u32>,
         lines: Vec<SourceLine>,
         truncated: bool,
     },
@@ -329,11 +510,26 @@ impl ToolResult {
         matches!(
             (tool, self),
             (_, Self::Denied)
+                | (
+                    Tool::ListWorkers {} | Tool::InspectWorker { .. },
+                    Self::Workers { .. }
+                )
+                | (
+                    Tool::SpawnAgent { .. }
+                        | Tool::SendAgentMessage { .. }
+                        | Tool::AgentStatus { .. }
+                        | Tool::WaitAgent { .. }
+                        | Tool::CancelAgent { .. },
+                    Self::Agents { .. }
+                )
                 | (Tool::List { .. }, Self::List { .. })
                 | (Tool::Grep { .. }, Self::Grep { .. })
                 | (Tool::Search { .. }, Self::Search { .. })
                 | (Tool::Read { .. }, Self::Read { .. })
-                | (Tool::Create { .. } | Tool::Patch { .. }, Self::Applied)
+                | (
+                    Tool::Create { .. } | Tool::Patch { .. } | Tool::EditLines { .. },
+                    Self::Applied
+                )
                 | (
                     Tool::Test { .. }
                         | Tool::PowerShell { .. }

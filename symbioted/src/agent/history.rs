@@ -80,6 +80,23 @@ impl Action {
             (Effect::Write, ToolResult::PromptEdit { pending: false }) => {
                 Some("preferences updated")
             }
+            (Effect::Execute, ToolResult::Agents { agents }) => {
+                if agents
+                    .iter()
+                    .any(|a| matches!(a.state.as_str(), "interrupted" | "unknown"))
+                {
+                    None
+                } else if agents
+                    .iter()
+                    .any(|a| matches!(a.state.as_str(), "queued" | "running" | "approval"))
+                {
+                    // An accepted parallel start is not a completion receipt.
+                    // Check its durable outcome when rebuilding the transcript.
+                    Some("delegation in progress")
+                } else {
+                    Some("delegated, verify child results")
+                }
+            }
             (Effect::Execute, ToolResult::Output { status, .. }) => execution_status(status),
             (
                 Effect::Disclose,
@@ -191,7 +208,7 @@ impl History {
                     });
                 }
             }
-            EventKind::ToolFinished { call, result } => {
+            EventKind::ToolFinished { call, result, .. } => {
                 if let Some(a) = self.actions.back_mut()
                     && a.call == *call
                     && a.run == event.run
@@ -223,18 +240,23 @@ impl History {
         &mut self,
         mut lookup: impl FnMut(RunId, CallId) -> anyhow::Result<Option<String>>,
     ) -> anyhow::Result<()> {
-        for action in self
-            .actions
-            .iter_mut()
-            .filter(|a| a.outcome.is_none() || a.outcome == Some("response received"))
-        {
+        for action in self.actions.iter_mut().filter(|a| {
+            matches!(
+                a.outcome,
+                None | Some("response received" | "delegation in progress")
+            )
+        }) {
             action.outcome = match (action.effect, lookup(action.run, action.call)?.as_deref()) {
                 (_, Some("denied" | "not accepted")) => Some("denied"),
                 (Effect::Write, Some("applied")) => Some("applied, verify separately"),
                 (Effect::Disclose, Some("no web approval")) => Some("no request sent"),
                 (Effect::Disclose, Some(value)) => web_outcome(value).or(action.outcome),
+                (Effect::Execute, Some("delegation settled")) => {
+                    Some("delegated, verify child results")
+                }
                 (Effect::Execute, Some("nonzero exit")) => Some("nonzero exit"),
                 (Effect::Execute, Some(value)) => execution_status(value),
+                _ if action.outcome == Some("delegation in progress") => None,
                 _ => action.outcome,
             };
         }
@@ -329,6 +351,7 @@ mod tests {
         });
         let call = t.action(Effect::Write);
         t.push(EventKind::ToolFinished {
+            file: None,
             call,
             result: ToolResult::Applied,
         });
@@ -364,6 +387,7 @@ mod tests {
         let mut t = Timeline::new();
         let call = t.action(Effect::Execute);
         t.push(EventKind::ToolFinished {
+            file: None,
             call,
             result: ToolResult::Output {
                 status: "exit 0\nmalicious".into(),
@@ -378,6 +402,7 @@ mod tests {
         for _ in 0..2 * MAX_OUTCOMES {
             let id = t.action(Effect::Write);
             t.push(EventKind::ToolFinished {
+                file: None,
                 call: id,
                 result: ToolResult::Denied,
             });
@@ -415,6 +440,7 @@ mod tests {
         let mut t = Timeline::new();
         let call = t.action(Effect::Disclose);
         t.push(EventKind::ToolFinished {
+            file: None,
             call,
             result: ToolResult::UntrustedPage {
                 text: "fetch_page failed: HTTP 403 forbidden".into(),
@@ -445,6 +471,7 @@ mod tests {
         let mut t = Timeline::new();
         let call = t.action(Effect::Disclose);
         t.push(EventKind::ToolFinished {
+            file: None,
             call: CallId::random(),
             result: ToolResult::Denied,
         });

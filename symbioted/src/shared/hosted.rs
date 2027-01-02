@@ -249,7 +249,10 @@ impl Call {
                     run,
                     call,
                     approve: true,
-                } if !reviews.active(session) => Verification::Review(session, run, call),
+                    handoff,
+                } if handoff.is_some() || !reviews.active(session) => {
+                    Verification::Review(session, run, call)
+                }
                 _ => Verification::None,
             },
             _ => Verification::None,
@@ -1006,6 +1009,7 @@ mod tests {
                 run: protocol::RunId::random(),
                 call: protocol::CallId::random(),
                 approve: true,
+                handoff: None,
             },
         )?;
         let approval = call("command", Some(std::str::from_utf8(&bytes)?));
@@ -1027,6 +1031,35 @@ mod tests {
     }
 
     #[test]
+    fn handoff_always_requires_its_own_confirmation() -> Result<()> {
+        let reviews = Reviews::default();
+        let chat = protocol::SessionId::random();
+        reviews.approved(chat, Confirmed(()));
+        let mut bytes = Vec::new();
+        protocol::send(
+            &mut bytes,
+            &protocol::Command::Decide {
+                session: chat,
+                run: protocol::RunId::random(),
+                call: protocol::CallId::random(),
+                approve: true,
+                handoff: Some(Box::new(protocol::HandoffConfig {
+                    task: "Review".into(),
+                    workspace: protocol::WorkspaceChoice::Existing {
+                        binding: "a".repeat(32),
+                    },
+                    permissions: Default::default(),
+                })),
+            },
+        )?;
+        assert!(reviews.active(chat));
+        assert!(
+            call("command", Some(std::str::from_utf8(&bytes)?)).requires_confirmation(&reviews)?
+        );
+        Ok(())
+    }
+
+    #[test]
     fn only_a_positive_command_decision_requires_confirmation() -> Result<()> {
         let reviews = Reviews::default();
         for approve in [true, false] {
@@ -1038,6 +1071,7 @@ mod tests {
                     run: protocol::RunId::random(),
                     call: protocol::CallId::random(),
                     approve,
+                    handoff: None,
                 },
             )?;
             let line = std::str::from_utf8(&bytes)?;

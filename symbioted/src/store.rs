@@ -170,6 +170,15 @@ impl Store {
         request: RequestId,
         prepare: impl FnOnce(&Connection, RunId) -> Result<String>,
     ) -> Result<Submission> {
+        self.submit_with_scope(request, |_| Ok(()), prepare)
+    }
+
+    pub(crate) fn submit_with_scope(
+        &mut self,
+        request: RequestId,
+        initialize: impl FnOnce(&Connection) -> Result<()>,
+        prepare: impl FnOnce(&Connection, RunId) -> Result<String>,
+    ) -> Result<Submission> {
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -187,6 +196,7 @@ impl Store {
         if active(&tx, self.id)?.is_some() {
             return Ok(Submission::Busy);
         }
+        initialize(&tx)?;
         let run = RunId::random();
         tx.execute(
             "INSERT INTO runs(id,session,request) VALUES (?1,?2,?3)",
@@ -263,6 +273,15 @@ impl Store {
     }
 
     pub fn append(&mut self, run: RunId, kind: EventKind) -> Result<Event> {
+        self.append_with_summary(run, kind, "")
+    }
+
+    pub(crate) fn append_with_summary(
+        &mut self,
+        run: RunId,
+        kind: EventKind,
+        summary: &str,
+    ) -> Result<Event> {
         ensure!(
             !matches!(kind, EventKind::User { .. }),
             "submit user turns through submit()"
@@ -271,7 +290,7 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         ensure!(active(&tx, self.id)? == Some(run), "run is not active");
-        if let EventKind::ToolFinished { call, result } = &kind {
+        if let EventKind::ToolFinished { call, result, .. } = &kind {
             let outcome = match result {
                 ToolResult::UntrustedSearch { .. } | ToolResult::UntrustedPage { .. } => {
                     "retrieved"
@@ -284,12 +303,35 @@ impl Store {
                 }
                 ToolResult::Output { status, .. } => status,
                 ToolResult::Denied => "denied",
+                ToolResult::Agents { agents }
+                    if agents
+                        .iter()
+                        .any(|a| matches!(a.state.as_str(), "interrupted" | "unknown")) =>
+                {
+                    "unknown"
+                }
+                // This is the receipt for starting the link. Subsequent
+                // child actions have independent approvals and outcomes.
+                ToolResult::Agents { .. } => "executed",
                 _ => "read",
             };
             tx.execute("UPDATE approvals SET outcome=?1,finished_ms=?2 WHERE call=?3 AND run=?4 AND outcome='pending'",
                 params![outcome,now_ms() as i64,call.to_string(),run.to_string()])?;
         }
-        if matches!(kind, EventKind::Finished { .. }) {
+        if let EventKind::Finished { reason, .. } = &kind {
+            if self._lock.is_none() {
+                // Publish the terminal state in the same transaction as the
+                // final event, including startup interruption reconciliation.
+                let state = serde_json::to_value(reason)?;
+                tx.execute(
+                    "UPDATE agent_turns SET state=?,summary=? WHERE child_run=?",
+                    params![
+                        state.as_str().context("invalid finish")?,
+                        summary,
+                        run.to_string()
+                    ],
+                )?;
+            }
             // A lost lookup reply says nothing about delivery or metering.
             // Old browser approvals lack a preview marker and might be POSTs.
             tx.execute("UPDATE approvals SET decision=CASE WHEN decision='pending' THEN 'interrupted' ELSE decision END,
@@ -326,7 +368,13 @@ impl Store {
         // A proposal interrupted before review has no such row. Distinguish
         // that from an existing approval with the wrong run or target.
         let sql = if shared {
-            "SELECT CASE WHEN a.call IS NULL THEN 'no web approval'
+            "SELECT CASE WHEN EXISTS(
+                            SELECT 1 FROM agent_turns t
+                            WHERE t.call=?1 AND t.parent_run=r.id AND t.parent_session=r.session
+                            AND t.state IN ('complete','cancelled','paused','failed')
+                            AND NOT EXISTS(SELECT 1 FROM approvals WHERE run=t.child_run AND outcome='unknown')
+                         ) THEN 'delegation settled'
+                         WHEN a.call IS NULL THEN 'no web approval'
                          WHEN a.run!=r.id OR a.target!=s.worker THEN NULL
                          WHEN a.decision!='approved' THEN 'denied'
                          WHEN a.tool IN ('fetch_page','web_search') AND a.outcome='unknown'

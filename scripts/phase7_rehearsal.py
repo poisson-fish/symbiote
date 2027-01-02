@@ -229,7 +229,7 @@ def interruptions(t, node, proc, start, secret, patch, prior):
     t.submit(t.ari, running)
     assert t.collect(t.ari, running, stop="delta")[-1]["kind"]["text"] == "partial"
     t.submit(t.ari, queued)
-    t.collect(t.ari, queued, stop="user")
+    assert "Queued for inference" in str(t.collect(t.ari, queued, stop="notice"))
     proc.kill()
     proc.wait()
     errors.append(proc.stderr.read())
@@ -238,6 +238,7 @@ def interruptions(t, node, proc, start, secret, patch, prior):
         events = t.collect(t.second, session)
         assert message in str(events)
         assert events[-1]["kind"]["reason"] == "interrupted"
+        assert events[-1]["kind"]["usage"]["model_calls"] == int(session == running)
         assert not any(e["kind"]["type"] == "action" for e in events)
         assert t.collect(t.ari, session) == events
         assert t.http("/v1/sync?session=" + session, who=t.ari)["provider_status"] == "unavailable"

@@ -52,6 +52,21 @@ The gateway root opens the most recent accessible, unarchived conversation unles
 
 The gateway returns up to 256 recent sessions. The browser keeps the latest 200 activity entries after merging adjacent text fragments. Chat history stays on the gateway. Nexus keeps a non-exportable browser key and the approved gateway fingerprint in site storage. It also remembers the selected gateway in the tab. No action is queued or automatically resubmitted after a disconnect. If sending was interrupted, verify the session before trying again.
 
+## Work with subagents
+
+Start a chat in a workspace. At the default **Maximum concurrent requests** setting of 0, select **Allow subagents this turn** before sending. When revising an earlier message, select **Allow subagents for this edit**. Permission resets on the next turn. A prompt embedded in a file, a tool response or a child message cannot enable delegation. At 1 the model may delegate automatically and waits for one child at a time. At 2–32 it can run children in parallel within the shared [provider limits](gateway.md#configure-a-model-provider).
+
+Expand **Subagents** to see each task and its state. Open a child to inspect its progress, decide a pending action or cancel that child. Return to the parent to follow the combined result. After the parent finishes you can give a child another instruction in its own conversation. A child cannot delegate again.
+
+### Use another machine
+
+1. On the destination in Nexus, open **Machine settings → Sharing & Security** and confirm **Allow remote agent sessions**. Both machines must belong to the same owner on the same team. Separately enable **Allow system inspection by my agents** to share the hardware summary permitted by the model provider. Network details also require workspace permission.
+2. Use a model with **Share across fleet** enabled. The agent checks the publishing machine, profile and revision before any folder creation or remote launch. Selecting another provider with the same name cannot satisfy that check.
+3. Review the first handoff in the parent chat. Check the machine, task and suggested workspace. You can select an existing workspace or enter a folder name, a parent relative to the destination's browse root and an optional label.
+4. Keep read-only access unless the task needs more. A suggestion can include edits and supported isolated tests. Only you can select host access. Host commands can access files beyond the workspace. Confirm the reviewed choice to start the child. This handoff requires fresh verification even with Turbo.
+
+The provider key stays on its publisher. The child uses the reviewed task and workspace with the parent's model and approval rules. The destination also enforces its own permissions. If a machine disconnects while a change is pending, inspect the last recorded outcome and the destination before issuing a new instruction. The agent does not repeat an uncertain action automatically.
+
 ## Manage sessions and revise replies
 
 Open **Session options** in the header or use the **…** beside a session in the sidebar.
@@ -118,12 +133,15 @@ The agent offers a tool only when the connected worker, workspace policy, user g
 | `grep` | Opt in alongside file reads to search below a directory for a literal string. Files share an 8 MiB scan budget. Results include relative paths and line numbers. If the result is truncated, narrow the directory or use `search` on a specific file. |
 | `create` | Opt in alongside patch access to propose a new file in an existing directory on macOS or Linux. Creation refuses to overwrite an existing path. |
 | `patch` | Replace one exact match in an existing file on macOS or Linux. |
+| `edit_lines` | With reads and edits enabled, insert, replace or delete several line ranges against one revision on macOS or Linux. Overlapping ranges or a changed revision reject the entire edit. |
 | `test` | Run Linux Python unit tests or [named Docker test runners](gateway.md#named-test-runners) configured on the worker. |
 | `shell`, `powershell`, `sandbox` | Select one [command mode](gateway.md#agent-commands). Each command starts a fresh process. Unix uses `/bin/sh`, Windows uses Windows PowerShell and the disposable container uses `/bin/sh` in `/work`. The [worker's reported shell](gateway.md#worker-details-in-the-system-prompt) may differ. |
 | `web_search`, `fetch_page` | [Gateway web tools](operations.md#gateway-web-tools) require an enabled workspace profile. Restricted shows the exact query or URL for each request. Search returns excerpts and URLs. Fetching a page requires a separate call. For a truncated page, the model can read the next section locally by using the same URL again in that turn. |
 | `range` | Read up to 1,536 contiguous bytes of command or test output. Long previews show both ends and the omitted byte range. |
 
 Providers saved in the browser can stream a progress message before requesting one tool. The message stays visible above **Agent activity**. Expand the group to inspect its calls and results. Only a complete, validated structured request can run. A missing stream terminator stops the call. An unknown action outcome includes the call ID so you can check it before repeating the action.
+
+Expand a file activity entry to see numbered lines or the reviewed diff. Check the outcome before assuming the file changed. A stale edit can still show the proposed diff even though the worker refused to apply it.
 
 ### When a turn stops
 

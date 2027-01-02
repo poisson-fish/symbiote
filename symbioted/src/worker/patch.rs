@@ -1,7 +1,7 @@
-//! Single replacement against a specific regular file. All operations are
+//! One atomic edit against a specific regular file. All operations are
 //! relative to verified directory descriptors, including staging and rename.
 use super::*;
-use crate::protocol::{Permit, Review};
+use crate::protocol::{LineEdit, Permit, Review};
 use rustix::fs::{fchmod, renameat, unlinkat};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -16,16 +16,57 @@ struct Edit<'a> {
     review: Review,
 }
 
+// Validation excludes overlapping ranges and embedded line separators.
+// Copy every untouched byte verbatim, including mixed line endings.
+fn replace_lines(text: &str, edits: &[LineEdit]) -> Result<String> {
+    let lines: Vec<_> = text.split_inclusive('\n').collect();
+    let mut sorted: Vec<_> = edits.iter().collect();
+    sorted.sort_by_key(|edit| edit.start);
+    let mut cursor = 0;
+    let mut out = String::new();
+    let eol = |line: &str| if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+    for edit in sorted {
+        let start = (edit.start - 1) as usize;
+        let end = start + edit.count as usize;
+        ensure!(cursor <= start && end <= lines.len(), "out of bounds");
+        out.extend(lines[cursor..start].iter().copied());
+        let separator = lines
+            .get(start)
+            .filter(|s| s.ends_with('\n'))
+            .or_else(|| lines[..start].iter().rev().find(|s| s.ends_with('\n')))
+            .map_or("\n", |s| eol(s));
+        if !edit.lines.is_empty() && start == lines.len() && !out.is_empty() && !out.ends_with('\n')
+        {
+            out.push_str(separator);
+        }
+        for (i, line) in edit.lines.iter().enumerate() {
+            out.push_str(line);
+            if i + 1 < edit.lines.len()
+                || end < lines.len()
+                || text.ends_with('\n')
+                || line.is_empty()
+            {
+                out.push_str(
+                    lines
+                        .get(start + i)
+                        .filter(|s| s.ends_with('\n') && start + i < end)
+                        .map_or(separator, |s| eol(s)),
+                );
+            }
+        }
+        cursor = end;
+    }
+    out.extend(lines[cursor..].iter().copied());
+    ensure!(
+        out != text && out.len() <= 128 * 1024,
+        "no change or oversized file"
+    );
+    Ok(out)
+}
+
 impl Worker {
     fn edit<'a>(&self, action: &'a Tool) -> Result<Edit<'a>> {
-        let Tool::Patch {
-            path,
-            before,
-            after,
-        } = action
-        else {
-            anyhow::bail!("expected patch")
-        };
+        let path = action.path();
         self.check_root()?;
         action.validate()?;
         ensure!(!path.starts_with("./"), "noncanonical path");
@@ -43,13 +84,28 @@ impl Worker {
         let mut text = String::new();
         (&original).take(128 * 1024 + 1).read_to_string(&mut text)?;
         ensure!(
-            text.len() as u64 == meta.len()
-                && !text.contains('\0')
-                && text.find(before).is_some()
-                && text.find(before) == text.rfind(before),
-            "ambiguous or stale edit"
+            text.len() as u64 == meta.len() && !text.contains('\0'),
+            "stale or binary file"
         );
-        let replacement = text.replacen(before, after, 1);
+        let replacement = match action {
+            Tool::Patch { before, after, .. } => {
+                ensure!(
+                    text.contains(before) && text.find(before) == text.rfind(before),
+                    "ambiguous or stale edit"
+                );
+                text.replacen(before, after, 1)
+            }
+            Tool::EditLines {
+                revision, edits, ..
+            } => {
+                ensure!(
+                    *revision == read_revision(text.as_bytes(), meta.len()),
+                    "stale edit"
+                );
+                replace_lines(&text, edits)?
+            }
+            _ => anyhow::bail!("expected patch or line edit"),
+        };
         let detail = similar::TextDiff::configure()
             .timeout(Duration::from_millis(100))
             .diff_lines(&text, &replacement)
@@ -170,6 +226,104 @@ impl Worker {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn line_edits_are_revision_bound_atomic_and_keep_crlf_and_permissions() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let worker = Worker::open(tmp.path())?;
+        let file = tmp.path().join("example");
+        let source = "one\r\ntwo\r\nthree\r\nfour";
+        fs::write(&file, source)?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o750))?;
+        let request = |action| ToolRequest {
+            workspace: WORKSPACE.into(),
+            action,
+        };
+        let read = |start| {
+            worker.execute(&request(Tool::Read {
+                path: "example".into(),
+                start,
+                count: 2,
+            }))
+        };
+        let ToolResult::Read {
+            revision: Some(revision),
+            start: Some(2),
+            end: Some(3),
+            next_start: Some(4),
+            ..
+        } = read(2)
+        else {
+            panic!("missing page metadata")
+        };
+        assert!(
+            matches!(read(4), ToolResult::Read { revision: Some(r), start:Some(4), end:Some(4), next_start:None, .. } if r == revision)
+        );
+        let make = |start, count, lines: &[&str]| LineEdit {
+            start,
+            count,
+            lines: lines.iter().map(|s| (*s).into()).collect(),
+        };
+        let edit = |edits| {
+            request(Tool::EditLines {
+                path: "example".into(),
+                revision: revision.clone(),
+                edits,
+            })
+        };
+        for edits in [
+            vec![make(2, 2, &["r"]), make(3, 1, &[])],
+            vec![make(3, 0, &["i"]), make(2, 2, &[])],
+            vec![make(2, 0, &["i"]), make(2, 1, &[])],
+            vec![make(1, 1, &[]), make(5, 1, &[])],
+            vec![make(0, 1, &[])],
+            vec![make(1, 1, &["bad\nline"])],
+            vec![make(u32::MAX, 1, &[])],
+        ] {
+            assert!(matches!(worker.decide(&edit(edits)), Decision::Deny));
+        }
+        let request = edit(vec![
+            make(3, 1, &[]),
+            make(1, 0, &["above"]),
+            make(2, 1, &["A", "B"]),
+            make(5, 0, &["last"]),
+        ]);
+        let Decision::Approval(review) = worker.decide(&request) else {
+            panic!("missing review")
+        };
+        assert!(review.detail.contains("+above") && review.detail.contains("-three"));
+        assert_eq!(worker.execute(&request), ToolResult::Denied);
+        assert_eq!(fs::read_to_string(&file)?, source);
+        let expires = Instant::now() + Duration::from_secs(20);
+        let commit = |review| {
+            worker.approved(
+                Permit {
+                    request: request.clone(),
+                    review,
+                    expires,
+                },
+                &AtomicBool::new(false),
+                expires,
+            )
+        };
+        fs::write(&file, "changed\r\n")?;
+        assert!(matches!(worker.decide(&request), Decision::Deny));
+        assert_eq!(commit(review), ToolResult::Denied);
+        assert_eq!(fs::read_to_string(&file)?, "changed\r\n");
+        fs::write(&file, source)?;
+        let Decision::Approval(review) = worker.decide(&request) else {
+            panic!("missing review")
+        };
+        assert_eq!(commit(review), ToolResult::Applied);
+        assert_eq!(
+            fs::read_to_string(&file)?,
+            "above\r\none\r\nA\r\nB\r\nfour\r\nlast"
+        );
+        assert_eq!(file.metadata()?.mode() & 0o777, 0o750);
+        assert!(matches!(worker.decide(&request), Decision::Deny));
+        Ok(())
+    }
 
     #[test]
     fn creation_requires_current_vacancy_content_and_permit() -> Result<()> {

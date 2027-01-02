@@ -26,6 +26,8 @@ pub(super) struct Profile {
     pub owner: Option<String>,
     pub daily_runs: u32,
     #[serde(default)]
+    pub max_concurrent_requests: u8,
+    #[serde(default)]
     pub chatgpt_model: Option<String>,
 }
 
@@ -638,6 +640,8 @@ impl Scope {
         );
         db.query_row(
             "SELECT 1 FROM available_workspaces WHERE name=?1 AND binding=?2
+             AND (NOT EXISTS (SELECT 1 FROM agent_sources WHERE session=?3)
+                  OR EXISTS (SELECT 1 FROM accounts WHERE name=?4 AND owner))
              AND NOT EXISTS (
                 SELECT 1 FROM worker_context_sources s WHERE s.session=?3 AND NOT EXISTS (
                     SELECT 1 FROM grants WHERE actor=?4 AND segment=?5 AND worker=?1 AND permission=s.permission
@@ -698,6 +702,13 @@ mod tests {
         };
         assert!(scope.record_context(&mut db, &c, &query).is_err());
         assert!(scope.sources(&db, "sam", "lab").is_ok());
+        db.execute("INSERT INTO agent_sources VALUES(?)", [id.to_string()])?;
+        assert!(scope.sources(&db, "sam", "lab").is_err());
+        assert!(scope.sources(&db, "ari", "lab").is_ok());
+        db.execute(
+            "DELETE FROM agent_sources WHERE session=?",
+            [id.to_string()],
+        )?;
         admin(
             dir,
             "grant",

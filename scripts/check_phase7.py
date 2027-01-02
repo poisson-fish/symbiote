@@ -572,7 +572,7 @@ def inference(t, identity, start):
         for body, auth in t.requests[before:]:
             assert auth == "Bearer " + secret and body["model"] == "team-workspace"
             assert 256 < body["max_tokens"] < 8192 and body["parallel_tool_calls"] is False
-            assert {x["function"]["name"] for x in body["tools"]} == {"list", "read", "search", "patch"}
+            assert {x["function"]["name"] for x in body["tools"]} == {"list", "read", "search", "patch", "edit_lines"}
             assert secret not in str(body) and issuer not in str(body) and ari not in str(body)
         assert json.loads(body["messages"][-1]["content"]) == {"result": "applied"}
         assert json.loads(body["messages"][-2]["tool_calls"][0]["function"]["arguments"]) == patch

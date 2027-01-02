@@ -1,5 +1,8 @@
 //! A turn belongs to the gateway, never to an HTTP connection. Permission to
 //! see a turn does not confer the ability to initiate or approve its actions.
+mod delegation;
+mod handoff;
+pub(super) mod remote;
 use super::{
     api::App,
     approval_profiles::Rule,
@@ -14,6 +17,8 @@ use crate::{
     protocol::*,
     store::{Store, Submission},
 };
+use delegation::Link;
+pub(super) use delegation::{agents, parent};
 use rusqlite::{Connection, params};
 use std::{
     sync::{
@@ -154,6 +159,7 @@ fn web_failure_receipts_survive_tool_completion_and_replay() -> Result<()> {
         store.append(
             run,
             EventKind::ToolFinished {
+                file: None,
                 call,
                 result: ToolResult::UntrustedPage {
                     text: "fetch_page failed: HTTP 403 forbidden".into(),
@@ -385,6 +391,7 @@ struct Pending {
     call: CallId,
     action: Action,
     review: Review,
+    handoff: Option<handoff::PendingHandoff>,
     expires: u64,
     resolved: tokio_util::sync::CancellationToken,
 }
@@ -456,10 +463,23 @@ impl ToolProgress {
     }
 }
 
+pub(super) const MAX_RUNS: usize = 32;
+
 pub(super) struct Live {
     pub run: RunId,
     pub client: Client,
     scope: Scope,
+    provider: Arc<dyn agent::Provider>,
+    allow_delegation: bool,
+    parent: Option<SessionId>,
+    // A delegated turn uses its parent's thread or one of the bounded
+    // additional child threads. It never competes for root admission.
+    delegated: bool,
+    mirror: Option<Box<remote::Mirror>>,
+    incoming: Option<Box<remote::Incoming>>,
+    children: Mutex<Vec<std::sync::Weak<Live>>>,
+    app: std::sync::Weak<App>,
+    tool_call_limit: u32,
     prompt: super::prompts::Pin,
     cancel: AtomicBool,
     pending: Mutex<Option<Pending>>,
@@ -482,9 +502,10 @@ pub(super) struct Live {
 }
 impl Tools for Live {
     fn allows_tool(&self, name: &str) -> bool {
-        self.approval_profile.rule(name) != Rule::Block
+        self.incoming.as_ref().is_none_or(|i| i.allows(name))
+            && self.approval_profile.rule(name) != Rule::Block
             && self.tools.allows(name)
-            && (self.file_tool(name) || self.gateway_tool(name))
+            && (self.gateway_tool(name) || (!AGENT_TOOLS.contains(&name) && self.file_tool(name)))
     }
     fn execute(&self, _: &ToolRequest) -> ToolResult {
         ToolResult::Denied
@@ -493,13 +514,23 @@ impl Tools for Live {
         self.peer
             .iter()
             .flat_map(|p| &p.tools)
-            .filter(|t| self.tools.allows(t))
+            .filter(|t| self.tools.allows(t) && self.incoming.as_ref().is_none_or(|i| i.allows(t)))
             .filter_map(|t| t.strip_prefix("runner:"))
             .take(8)
             .collect()
     }
     fn prompt_layers(&self) -> String {
-        self.prompt.layers()
+        // Cross-machine tasks carry only the reviewed instruction. Never
+        // attach the destination account's personal profile or preferences.
+        let mut layers = if self.incoming.is_some() {
+            String::new()
+        } else {
+            self.prompt.layers()
+        };
+        if self.parent.is_some() {
+            layers.push_str("\nYou are a child agent. Work only on this task and return a concise report, including unresolved issues. You cannot delegate.");
+        }
+        layers
     }
     fn command_tool(&self, name: &str) -> bool {
         if !self
@@ -522,6 +553,11 @@ impl Tools for Live {
     fn gateway_tool(&self, name: &str) -> bool {
         if self.peer.is_none() || !self.tools.allows(name) {
             return false;
+        }
+        if AGENT_TOOLS.contains(&name) {
+            return self.parent.is_none()
+                && self.scope.owner == self.client.actor
+                && (self.allow_delegation || self.provider.max_concurrent_requests() > 0);
         }
         if name == "edit_prompt" {
             return self.prompt.enabled();
@@ -549,6 +585,7 @@ impl Tools for Live {
 }
 
 pub(super) struct TurnOptions {
+    pub allow_delegation: bool,
     pub reviews: Option<hosted::Reviews>,
     pub tool_call_limit: Option<u32>,
     pub version: Option<i64>,
@@ -560,6 +597,27 @@ pub(super) enum Prompt {
     Revise(TurnRevision),
 }
 
+fn check_daily_runs(
+    db: &Connection,
+    actor: &str,
+    profile: &str,
+    day: i64,
+    shared: bool,
+    limit: u32,
+) -> Result<()> {
+    let used: u32 = if shared {
+        super::fleet::shared_usage(db, profile, day)?
+    } else {
+        db.query_row(
+            "SELECT count(*) FROM turns WHERE actor=? AND profile=? AND day=?",
+            params![actor, profile, day],
+            |r| r.get(0),
+        )?
+    };
+    ensure!(used < limit, "quota exhausted");
+    Ok(())
+}
+
 pub(super) fn submit(
     app: &Arc<App>,
     client: Client,
@@ -569,8 +627,88 @@ pub(super) fn submit(
     image: Option<(&str, &[u8])>,
     options: TurnOptions,
 ) -> Result<Reply> {
+    let turn = Turn {
+        id,
+        request,
+        prompt_input,
+        image,
+        options,
+    };
+    match prepare(app, client, turn, Origin::User)? {
+        Admission::Duplicate(run) => Ok(Reply::Duplicate { run }),
+        Admission::Start(job) => {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                let budget = agent::Budget::new(job.run.provider.limits(), job.run.tool_call_limit);
+                job.execute(&app, budget);
+            });
+            Ok(Reply::Ready)
+        }
+    }
+}
+
+struct Turn<'a> {
+    id: SessionId,
+    request: RequestId,
+    prompt_input: Prompt,
+    image: Option<(&'a str, &'a [u8])>,
+    options: TurnOptions,
+}
+
+struct Execution {
+    run: Arc<Live>,
+    store: Store,
+    text: String,
+    quota: Option<u32>,
+    shared_quota: bool,
+}
+enum Admission {
+    Duplicate(RunId),
+    Start(Box<Execution>),
+}
+
+enum Origin<'a> {
+    User,
+    Child(&'a Arc<Live>, Option<&'a handoff::ReviewedHandoff>),
+    Incoming(Box<remote::Incoming>),
+}
+
+fn prepare(
+    app: &Arc<App>,
+    client: Client,
+    turn: Turn<'_>,
+    origin: Origin<'_>,
+) -> Result<Admission> {
+    let (delegation, review, incoming) = match origin {
+        Origin::User => (None, None, None),
+        Origin::Child(parent, review) => (Some(parent), review, None),
+        Origin::Incoming(incoming) => (None, None, Some(incoming)),
+    };
+    let Turn {
+        id,
+        request,
+        prompt_input,
+        image,
+        options,
+    } = turn;
     let db = open(&app.dir)?;
-    let scope = Scope::load(&db, &client, id, true)?;
+    let link = Link::resolve(&db, &client, id, delegation)?;
+    let mirror = remote::Mirror::load(&db, &client, id, link.as_ref(), review)?;
+    if mirror.is_some() {
+        ensure!(
+            image.is_none() && matches!(prompt_input, Prompt::New(_)),
+            "remote child requires a new message"
+        );
+    }
+    ensure!(incoming.is_none() || link.is_none(), "invalid destination");
+    let scope = if let Some(link) = link.as_ref().filter(|l| l.create) {
+        Scope {
+            id,
+            ..Scope::load(&db, &client, link.session, true)?
+        }
+    } else {
+        Scope::load(&db, &client, id, true)?
+    };
     let nexus_account = client.nexus_account(&db)?;
     let rights = client.rights(&db, &scope.worker)?;
     let is_fleet = scope.profile.starts_with("fleet-")
@@ -642,70 +780,119 @@ pub(super) fn submit(
     let web = app.cfg.web.configured(&app.dir, &db, app.manager.managed)?;
     let mut store = Store::shared(db, id);
     let mut live = app.live.lock().unwrap();
-    ensure!(live.len() < 32, "busy");
+    if let Some(link) = &link {
+        let capacity = delegation.map_or(1, |p| p.provider.max_concurrent_requests().max(1));
+        ensure!(
+            live.values()
+                .filter(|other| other.parent == Some(link.session) && other.scope.id != id)
+                .count()
+                < usize::from(capacity),
+            "child capacity reached"
+        );
+    }
+    if let Some(parent) = delegation {
+        ensure!(
+            live.get(&parent.scope.id.to_string())
+                .is_some_and(|p| Arc::ptr_eq(p, parent))
+                && !parent.cancel.load(Ordering::Acquire)
+                && parent.gateway_tool("spawn_agent"),
+            "inactive parent"
+        );
+    } else if incoming.is_some() {
+        // Incoming children cannot themselves delegate. Reserve an independent
+        // admission lane, even if every root is waiting for another gateway.
+        ensure!(
+            live.values().filter(|run| run.incoming.is_some()).count() < MAX_RUNS,
+            "destination busy"
+        );
+    } else {
+        ensure!(
+            live.values().filter(|run| !run.delegated).count() < MAX_RUNS,
+            "busy"
+        );
+    }
     let mut prompt = None;
     let mut approval_profile = None;
     let mut turbo = None;
     let mut timeout = options.timeout_seconds;
     let mut tool_call_limit = options.tool_call_limit;
-    let event = match store.submit_checked(request, |db, run| {
-        Scope::load(db, &client, id, true)?;
-        approval_profile = super::approvals::pin(db, &client, id, run, options.version)?;
-        // A saved selection is shared by this actor's clients. A live
-        // authorization belongs only to the stream submitting this turn.
-        if nexus_account
-            && approval_profile == Some(ApprovalProfile::Preset(Preset::Turbo))
-            && let (Some(reviews), Some(version)) = (&options.reviews, options.version)
-        {
-            turbo = reviews.turbo(id, version);
-        }
-        // Hosted clients supply the Nexus preference. Direct and terminal
-        // clients inherit the account setting on the gateway.
-        if timeout.is_none() || tool_call_limit.is_none() {
-            let settings = super::approvals::settings(db, &client)?;
-            timeout.get_or_insert(settings.approval_timeout_seconds);
-            tool_call_limit.get_or_insert(settings.tool_call_limit);
-        }
-        prompt = Some(super::prompts::pin(db, &scope, &client, run)?);
-        let day = now() as i64 / 86_400_000;
-        if let Some(remote) = &remote {
-            remote.check(db)?;
-            let rights = client.rights(db, &scope.worker)?;
-            ensure!(
-                scope.permits_model(db, &client, &rights)
-                    && (!remote.has_image() || rights.contains("image")),
-                Problem::Revoked
-            );
-        }
-        if let Some(version) = &browser_version {
-            ensure!(
-                super::browser_profiles::version(db, &client, &scope.profile)? == *version,
-                "provider settings changed"
-            );
-        }
-        if let Some(daily_runs) = quota {
-            let used: u32 = if shared_quota {
-                super::fleet::shared_usage(db, &scope.profile, day)?
-            } else {
-                db.query_row(
-                    "SELECT count(*) FROM turns WHERE actor=? AND profile=? AND day=?",
-                    params![client.actor, scope.profile, day],
-                    |r| r.get(0),
-                )?
-            };
-            ensure!(used < daily_runs, "quota exhausted");
-        }
-        db.execute(
-            "INSERT INTO turns VALUES(?,?,?,?,?)",
-            params![run.to_string(), client.actor, client.id, scope.profile, day],
-        )?;
-        match prompt_input {
-            Prompt::New(text) => Ok(text),
-            Prompt::Revise(revision) => super::chat::revise(db, &client, id, revision),
-        }
-    })? {
+    let profile_session = link.as_ref().map_or(id, |l| l.session);
+    let event = match store.submit_with_scope(
+        request,
+        |db| {
+            remote::check_origin(db, id, incoming.as_deref(), request)?;
+            if let Some(link) = &link {
+                link.initialize(db, &client, id, delegation)?;
+            }
+            if let Some(mirror) = &mirror {
+                mirror.pin(db, &client, id)?;
+            }
+            Ok(())
+        },
+        |db, run| {
+            Scope::load(db, &client, id, true)?;
+            if let Some(link) = &link {
+                link.record(db, id, run, request)?;
+            }
+            approval_profile =
+                super::approvals::pin(db, &client, profile_session, run, options.version)?;
+            // A saved selection is shared by this actor's clients. A live
+            // authorization belongs only to the stream submitting this turn.
+            if nexus_account
+                && approval_profile == Some(ApprovalProfile::Preset(Preset::Turbo))
+                && let (Some(reviews), Some(version)) = (&options.reviews, options.version)
+            {
+                turbo = reviews.turbo(profile_session, version);
+            }
+            // Hosted clients supply the Nexus preference. Direct and terminal
+            // clients inherit the account setting on the gateway.
+            if timeout.is_none() || tool_call_limit.is_none() {
+                let settings = super::approvals::settings(db, &client)?;
+                timeout.get_or_insert(settings.approval_timeout_seconds);
+                tool_call_limit.get_or_insert(settings.tool_call_limit);
+            }
+            prompt = Some(super::prompts::pin(db, &scope, &client, run)?);
+            let day = now() as i64 / 86_400_000;
+            if let Some(remote) = &remote {
+                remote.check(db)?;
+                let rights = client.rights(db, &scope.worker)?;
+                ensure!(
+                    scope.permits_model(db, &client, &rights)
+                        && (!remote.has_image() || rights.contains("image")),
+                    Problem::Revoked
+                );
+            }
+            if let Some(version) = &browser_version {
+                ensure!(
+                    super::browser_profiles::run_policy(db, &client, &scope.profile)?.0 == *version,
+                    "provider settings changed"
+                );
+            }
+            if let Some(daily_runs) = quota.filter(|_| mirror.is_none()) {
+                check_daily_runs(
+                    db,
+                    &client.actor,
+                    &scope.profile,
+                    day,
+                    shared_quota,
+                    daily_runs,
+                )?;
+            }
+            // Keep the turn available for history, audit and cancellation while
+            // queued. Only the first admitted request consumes a daily allowance.
+            let day = if quota.is_some() { -1 } else { day };
+            db.execute(
+                "INSERT INTO turns VALUES(?,?,?,?,?)",
+                params![run.to_string(), client.actor, client.id, scope.profile, day],
+            )?;
+            match prompt_input {
+                Prompt::New(text) => Ok(text),
+                Prompt::Revise(revision) => super::chat::revise(db, &client, id, revision),
+            }
+        },
+    )? {
         Submission::Busy => bail!("busy"),
-        Submission::Duplicate(run) => return Ok(Reply::Duplicate { run }),
+        Submission::Duplicate(run) => return Ok(Admission::Duplicate(run)),
         Submission::Started(event) => event,
     };
     let EventKind::User { text, .. } = event.kind else {
@@ -714,6 +901,23 @@ pub(super) fn submit(
     let tool_call_limit = tool_call_limit.context("missing tool call limit")?;
     let run = Arc::new(Live {
         run: event.run,
+        provider,
+        allow_delegation: options.allow_delegation && link.is_none() && incoming.is_none(),
+        parent: link
+            .as_ref()
+            .map(|l| l.session)
+            .or_else(|| incoming.as_ref().map(|i| i.parent)),
+        delegated: delegation.is_some() || incoming.is_some(),
+        mirror,
+        incoming,
+        children: Mutex::new(
+            live.values()
+                .filter(|r| r.parent == Some(id))
+                .map(Arc::downgrade)
+                .collect(),
+        ),
+        app: Arc::downgrade(app),
+        tool_call_limit,
         client,
         scope,
         prompt: prompt.context("missing prompt pin")?,
@@ -736,15 +940,48 @@ pub(super) fn submit(
         web,
         dir: app.dir.clone(),
     });
+    if let Some(parent) = delegation {
+        let mut children = parent.children.lock().unwrap();
+        children.retain(|c| c.strong_count() > 0);
+        children.push(Arc::downgrade(&run));
+        if parent.cancel.load(Ordering::Acquire) {
+            run.stop();
+        }
+    }
     live.insert(id.to_string(), run.clone());
-    let app = app.clone();
-    std::thread::spawn(move || {
+    Ok(Admission::Start(Box::new(Execution {
+        run,
+        store,
+        text,
+        quota,
+        shared_quota,
+    })))
+}
+
+impl Execution {
+    fn execute(self, app: &Arc<App>, mut budget: agent::Budget) -> Instant {
+        let Self {
+            run,
+            mut store,
+            text,
+            quota,
+            shared_quota,
+        } = self;
+        let id = run.scope.id;
+        let mut summary = String::new();
         let start = Instant::now();
         let mut usage = Usage::default();
+        let mut unreserved = quota;
         let mut progress = ToolProgress::None;
         let mut reads = egress::Reads::default();
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Finish> {
+                if let Some(mirror) = &run.mirror {
+                    let reason;
+                    (reason, usage, summary) =
+                        mirror.execute(app, &run, &mut store, text, &mut budget)?;
+                    return Ok(reason);
+                }
                 let mut history = agent::History::default();
                 store.replay(0, |ev| {
                     if ev.run != run.run {
@@ -760,40 +997,91 @@ pub(super) fn submit(
                     history.hide_outcomes();
                 }
                 agent::Run {
-                    tool_call_limit,
-                    provider: provider.as_ref(),
+                    tool_call_limit: run.tool_call_limit,
+                    provider: run.provider.as_ref(),
                     worker: run.as_ref(),
                     cancel: &run.cancel,
                     history: &history,
                     usage: &mut usage,
                 }
                 .execute_with(
+                    &mut budget,
                     text,
                     |kind| {
                         run.check(None)?;
-                        store.append(run.run, kind)?;
-                        Ok(())
+                        if run.parent.is_some() {
+                            delegation::observe(&mut summary, &kind);
+                        }
+                        let event = store.append(run.run, kind)?;
+                        run.forward(event.kind)
                     },
-                    |sections, deadline| run.worker_context(sections, deadline),
+                    |sections, deadline| run.worker_context(sections, deadline, false),
                     |query| {
                         run.check(None)?;
+                        if let Some(incoming) = &run.incoming {
+                            incoming.running()?;
+                        } else if run.parent.is_some() {
+                            run.mark_running()?;
+                        }
                         if let Some(query) = query {
                             run.scope
                                 .record_context(&mut open(&run.dir)?, &run.client, query)?;
                             run.check(None)?;
                         }
+                        if let Some(limit) = unreserved.take() {
+                            let mut db = open(&run.dir)?;
+                            let tx = db.transaction_with_behavior(
+                                rusqlite::TransactionBehavior::Immediate,
+                            )?;
+                            let day = now() as i64 / 86_400_000;
+                            check_daily_runs(
+                                &tx,
+                                &run.client.actor,
+                                &run.scope.profile,
+                                day,
+                                shared_quota,
+                                limit,
+                            )
+                            .map_err(|_| Problem::Quota)?;
+                            ensure!(!run.cancel.load(Ordering::Acquire), "cancelled");
+                            ensure!(
+                                tx.execute(
+                                    "UPDATE turns SET day=? WHERE run=? AND day=-1",
+                                    params![day, run.run.to_string()]
+                                )? == 1,
+                                "turn already charged"
+                            );
+                            tx.commit()?;
+                        }
                         Ok(())
                     },
-                    |call, req, deadline| {
+                    |call, req, budget, diff| {
                         progress = ToolProgress::Preparing;
-                        let result =
-                            run.dispatch(call, req.action, deadline, &mut progress, &mut reads)?;
+                        let result = if AGENT_TOOLS.contains(&req.action.name()) {
+                            run.agent_tool(app, call, &req.action, budget)?
+                        } else {
+                            run.dispatch(
+                                call,
+                                req.action,
+                                &mut budget.deadline,
+                                &mut progress,
+                                &mut reads,
+                                diff,
+                            )?
+                        };
                         progress = ToolProgress::Returned;
                         Ok(result)
                     },
                 )
             }));
-        let mut live = app.live.lock().unwrap();
+        // Return unspent reservations before publishing completion. The
+        // parent's last event must never race a child still doing work.
+        let deadline = budget.deadline;
+        let unused = run.incoming.as_ref().map(|_| budget.unused());
+        drop(budget);
+        if run.parent.is_none() {
+            run.stop_delegated(app);
+        }
         let result = result.unwrap_or_else(|_| Err(anyhow::anyhow!("agent stopped")));
         // The monitor can interrupt a blocked HTTP reader or a pending
         // review. Preserve the cause even if cancellation wins that race.
@@ -812,7 +1100,18 @@ pub(super) fn submit(
                     .and_then(|e| e.downcast_ref::<Problem>())
                     .copied()
             });
-        let reason = if let Some(problem) = problem {
+        let reason = if run.mirror.is_some() && result.is_err() {
+            let _ = store.append(run.run, EventKind::Notice {
+                message: "Remote session interrupted. Check the destination before retrying. No action was replayed.".into()
+            });
+            if run.cancel.load(Ordering::Acquire) {
+                Finish::Cancelled
+            } else {
+                Finish::Interrupted
+            }
+        } else if run.incoming.is_some() && run.peer.as_ref().is_none_or(|p| !p.connected()) {
+            Finish::Interrupted
+        } else if let Some(problem) = problem {
             let _ = store.append(
                 run.run,
                 EventKind::Notice {
@@ -833,7 +1132,7 @@ pub(super) fn submit(
             result.as_ref().copied().unwrap_or(Finish::Failed)
         };
         usage.elapsed_ms = start.elapsed().as_millis() as u64;
-        if reason == Finish::Failed && problem.is_none() {
+        if reason == Finish::Failed && problem.is_none() && run.mirror.is_none() {
             let web_failure = result
                 .as_ref()
                 .err()
@@ -849,25 +1148,42 @@ pub(super) fn submit(
             } else {
                 eprintln!("Shared run {} failed during {}", run.run, progress.stage());
             }
-            let _ = store.append(
+            if let Ok(event) = store.append(
                 run.run,
                 EventKind::Notice {
                     message: progress.failure_notice(&usage, web_failure),
                 },
-            );
+            ) {
+                let _ = run.forward(event.kind);
+            }
         }
-        if store
-            .append(run.run, EventKind::Finished { reason, usage })
-            .is_err()
-        {
+        let mut live = app.live.lock().unwrap();
+        run.pending.lock().unwrap().take();
+        let terminal = store.append_with_summary(
+            run.run,
+            EventKind::Finished { reason, usage },
+            if reason == Finish::Complete {
+                &summary
+            } else {
+                ""
+            },
+        );
+        if terminal.is_err() {
             eprintln!(
                 "Could not finish shared run {}. Check gateway storage.",
                 run.run
             );
         }
         live.remove(&id.to_string());
-    });
-    Ok(Reply::Ready)
+        if run.parent.is_some() {
+            app.agent_changed.notify_all();
+        }
+        drop(live);
+        if let (Some(incoming), Some(unused), Ok(event)) = (&run.incoming, unused, terminal) {
+            incoming.finish(event.kind, unused);
+        }
+        deadline
+    }
 }
 
 impl Live {
@@ -875,8 +1191,9 @@ impl Live {
         self: &Arc<Self>,
         sections: &[crate::metadata::Section],
         deadline: Instant,
+        inspection: bool,
     ) -> Option<agent::WorkerContext> {
-        if !self.tools.allows("inspect") {
+        if self.incoming.is_some() || !self.tools.allows("inspect") {
             return None;
         }
         let peer = self.peer.as_ref()?;
@@ -941,24 +1258,46 @@ impl Live {
         let Answer::Report { report } = reply else {
             return None;
         };
-        agent::WorkerContext::new(query, &report)
+        if inspection {
+            agent::WorkerContext::inspection(query, &report)
+        } else {
+            agent::WorkerContext::new(query, &report)
+        }
     }
 
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::Release);
         self.approval_changed.notify_all();
+        if let Some(app) = self.app.upgrade() {
+            app.agent_changed.notify_all();
+        }
+        for child in self
+            .children
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|c| c.upgrade())
+        {
+            child.stop();
+        }
     }
     fn access(&self, tool: Option<&Tool>) -> Result<Rights> {
         let db = open(&self.dir)?;
         let authorize = || -> Result<Rights> {
             Scope::load(&db, &self.client, self.scope.id, true)?;
+            if let Some(incoming) = &self.incoming {
+                incoming.check(&db, self)?;
+            }
+            if let Some(mirror) = &self.mirror {
+                mirror.check(&db, self, &self.client)?;
+            }
             // A running model has already seen a fixed set of schemas. Stop
             // stale turns, including pending approvals and in-flight RPCs.
             ensure!(
                 self.tools == tool_policy::Policy::load(&db, &self.scope.root)?,
                 "workspace tools changed"
             );
-            if let Some(t) = tool {
+            if let Some(t) = tool.filter(|_| self.mirror.is_none()) {
                 ensure!(self.allows_tool(t.name()), "tool disabled");
                 if let Tool::Test { argv } = t
                     && let [id] = argv.as_slice()
@@ -974,7 +1313,7 @@ impl Live {
             }
             if let Some(version) = &self.browser_version {
                 ensure!(
-                    super::browser_profiles::version(&db, &self.client, &self.scope.profile)?
+                    super::browser_profiles::run_policy(&db, &self.client, &self.scope.profile)?.0
                         == *version,
                     "provider settings changed"
                 );
@@ -1002,7 +1341,23 @@ impl Live {
         ensure!(!self.cancel.load(Ordering::Acquire), "cancelled");
         let current = self.access(tool)?;
         if let Some(t) = tool {
+            if let Some(mirror) = &self.mirror {
+                ensure!(mirror.allows(self, t.name()), "remote tool denied");
+                return Ok(current);
+            }
             let peer = self.peer.as_ref().context("No workspace")?;
+            if AGENT_TOOLS.contains(&t.name()) {
+                ensure!(self.gateway_tool(t.name()), "delegation unavailable");
+                if let Tool::SpawnAgent {
+                    worker: Some(worker),
+                    ..
+                } = t
+                    && worker != &self.scope.worker
+                {
+                    self.check_handoff_owner(&open(&self.dir)?, &self.client)?;
+                }
+                return Ok(current);
+            }
             if matches!(t, Tool::EditPrompt { .. }) {
                 ensure!(self.gateway_tool(t.name()), "preferences unavailable");
                 return Ok(current);
@@ -1028,7 +1383,7 @@ impl Live {
                     );
                 }
             } else if t.effect() != Effect::Read {
-                let permission = if matches!(t, Tool::Create { .. }) {
+                let permission = if matches!(t, Tool::Create { .. } | Tool::EditLines { .. }) {
                     "patch"
                 } else {
                     t.name()
@@ -1048,7 +1403,13 @@ impl Live {
         Ok(current)
     }
     fn can_review(&self, rights: &Rights, tool: &Tool) -> bool {
-        if matches!(tool, Tool::EditPrompt { .. }) {
+        if let Some(mirror) = &self.mirror {
+            self.nexus_account && mirror.allows(self, tool.name())
+        } else if matches!(tool, Tool::SpawnAgent { .. }) {
+            // A read-only source workspace need not grant local edits to
+            // review a handoff. check() verifies the active Nexus owner.
+            self.nexus_account && self.gateway_tool("spawn_agent")
+        } else if matches!(tool, Tool::EditPrompt { .. }) {
             self.prompt.enabled() && self.allows_tool("edit_prompt")
         } else {
             tool_policy::can_approve(rights, tool.name())
@@ -1076,6 +1437,11 @@ impl Live {
         if self.cancel.load(Ordering::Acquire)
             || p.expires <= now()
             || self.client.actor != c.actor
+            || self
+                .mirror
+                .as_ref()
+                .is_some_and(|m| m.check(db, self, c).is_err())
+            || (p.handoff.is_some() && self.check_handoff_owner(db, c).is_err())
             || self.check(Some(&p.action.tool)).is_err()
             || !self.can_review(&c.rights(db, &self.scope.worker).ok()?, &p.action.tool)
         {
@@ -1087,6 +1453,7 @@ impl Live {
             call: p.call,
             action: p.action.tool.clone(),
             review: p.review.clone(),
+            handoff: p.handoff.as_ref().map(|h| Box::new(h.review.clone())),
             expires_ms: p.expires,
         })
     }
@@ -1096,6 +1463,13 @@ impl Live {
         let Some(Reply::Approval { call, review, .. }) = self.pending(db, c) else {
             bail!("unavailable")
         };
+        if let Some(mirror) = &self.mirror {
+            mirror.refresh(call)?;
+            return self
+                .pending(db, c)
+                .filter(|p| matches!(p, Reply::Approval {call:id,..} if *id==call))
+                .context("stale");
+        }
         let mut action = self
             .pending
             .lock()
@@ -1106,6 +1480,16 @@ impl Live {
             .action
             .clone();
         self.check(Some(&action.tool))?;
+        if matches!(action.tool, Tool::SpawnAgent { .. }) {
+            let app = self.app.upgrade().context("gateway unavailable")?;
+            let (_, _, current) =
+                self.handoff_preflight(&app, &action, Instant::now() + Duration::from_secs(30))?;
+            ensure!(current == review, "handoff changed");
+            return self
+                .pending(db, c)
+                .filter(|p| matches!(p, Reply::Approval {call:id,..} if *id==call))
+                .context("stale");
+        }
         if matches!(action.tool, Tool::EditPrompt { .. }) {
             ensure!(
                 self.prompt.review(db, &action.tool)? == review,
@@ -1149,14 +1533,19 @@ impl Live {
     }
     pub fn decide(
         &self,
-        db: Connection,
+        mut db: Connection,
         c: &Client,
         call: CallId,
         approve: bool,
+        handoff: Option<Box<HandoffConfig>>,
         access: Option<hosted::ReviewAccess>,
     ) -> Result<()> {
         let mut guard = self.pending.lock().unwrap();
         let p = guard.as_ref().context("not pending")?;
+        ensure!(self.incoming.is_none(), "review on originating gateway");
+        if let Some(mirror) = &self.mirror {
+            mirror.check(&db, self, c)?;
+        }
         ensure!(
             self.client.actor == c.actor
                 && p.call == call
@@ -1165,6 +1554,22 @@ impl Live {
             "approval denied"
         );
         self.check(Some(&p.action.tool))?;
+        if let Some(proposal) = &p.handoff {
+            self.check_handoff_owner(&db, c)?;
+            if approve {
+                // A previous manual verification or Turbo never grants a handoff.
+                ensure!(
+                    access.and_then(|a| a.confirmed).is_some(),
+                    "confirm this handoff with Nexus"
+                );
+                let choice = handoff.context("missing reviewed configuration")?;
+                proposal.record(&mut db, self.scope.id, self.run, p, choice)?;
+                guard.take();
+                self.approval_changed.notify_all();
+                return Ok(());
+            }
+        }
+        ensure!(handoff.is_none(), "unexpected handoff");
         if approve && c.nexus_account(&db)? {
             ensure!(
                 access.as_ref().is_some_and(|a| a.allows(self.scope.id)),
@@ -1198,6 +1603,7 @@ impl Live {
         a: &mut Action,
         call: CallId,
         review: &Review,
+        handoff: Option<handoff::PendingHandoff>,
         run_deadline: &mut Instant,
         deadline: &mut Instant,
     ) -> Result<bool> {
@@ -1209,7 +1615,13 @@ impl Live {
         // Acquire the writer before checking the deadline. A grant can
         // expire during worker preparation or while waiting on SQLite.
         let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let automatic = if self.nexus_account {
+        ensure!(
+            matches!(a.tool, Tool::SpawnAgent { .. }) == handoff.is_some(),
+            "invalid handoff review"
+        );
+        let automatic = if handoff.is_some() || self.incoming.is_some() {
+            false
+        } else if self.nexus_account {
             a.no_prompt && self.turbo_active()
         } else {
             self.approval_profile.rule(a.tool.name()) == Rule::Auto
@@ -1249,9 +1661,18 @@ impl Live {
             call,
             action: a.clone(),
             review: review.clone(),
+            handoff,
             expires,
             resolved: tokio_util::sync::CancellationToken::new(),
         });
+        // Notify wait_agent outside the approval mutex. Live registry users
+        // (including the approval API) take the registry lock first.
+        drop(guard);
+        self.review_changed();
+        if let Some(incoming) = &self.incoming {
+            incoming.review(call, &a.tool, review, expires)?;
+        }
+        let mut guard = self.pending.lock().unwrap();
         while guard.is_some() {
             let remaining = expires.saturating_sub(now());
             if remaining == 0
@@ -1269,6 +1690,7 @@ impl Live {
                 .unwrap();
         }
         drop(guard);
+        self.review_changed();
         let approved = db.query_row(
             "SELECT decision='approved' FROM approvals WHERE call=?",
             [call.to_string()],
@@ -1292,6 +1714,7 @@ impl Live {
         run_deadline: &mut Instant,
         progress: &mut ToolProgress,
         reads: &mut egress::Reads,
+        diff: &mut Option<String>,
     ) -> Result<ToolResult> {
         let Some(peer) = &self.peer else {
             return Ok(ToolResult::Denied);
@@ -1341,7 +1764,14 @@ impl Live {
             let mut db = open(&self.dir)?;
             if self.profiled || self.nexus_account {
                 let review = self.prompt.review(&db, &tool)?;
-                if !self.wait(&mut action, call, &review, run_deadline, &mut deadline)? {
+                if !self.wait(
+                    &mut action,
+                    call,
+                    &review,
+                    None,
+                    run_deadline,
+                    &mut deadline,
+                )? {
                     return Ok(ToolResult::Denied);
                 }
                 self.check(Some(&tool))?;
@@ -1365,7 +1795,14 @@ impl Live {
                 return Ok(result);
             }
             let review = self.web.review(&tool)?;
-            if !self.wait(&mut action, call, &review, run_deadline, &mut deadline)? {
+            if !self.wait(
+                &mut action,
+                call,
+                &review,
+                None,
+                run_deadline,
+                &mut deadline,
+            )? {
                 return Ok(ToolResult::Denied);
             }
             self.check(Some(&tool))?;
@@ -1427,7 +1864,20 @@ impl Live {
                     && review.policy.len() <= 128,
                 "invalid review"
             );
-            if !self.wait(&mut action, call, &review, run_deadline, &mut deadline)? {
+            if matches!(
+                tool,
+                Tool::EditLines { .. } | Tool::Create { .. } | Tool::Patch { .. }
+            ) {
+                *diff = Some(review.detail.clone());
+            }
+            if !self.wait(
+                &mut action,
+                call,
+                &review,
+                None,
+                run_deadline,
+                &mut deadline,
+            )? {
                 return Ok(ToolResult::Denied);
             }
             db.execute(

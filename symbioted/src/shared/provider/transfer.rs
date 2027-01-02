@@ -163,7 +163,7 @@ pub(super) async fn upload<S: AsyncRead + AsyncWrite + Unpin>(
     request: &Inference,
     previous: Option<&[u8]>,
     image: Option<&Attachment>,
-    mut check: impl FnMut() -> Result<()>,
+    mut check: impl FnMut(Option<Frame>) -> Result<()>,
 ) -> Result<Vec<u8>> {
     channel
         .send(&Frame::Prepare {
@@ -181,7 +181,7 @@ pub(super) async fn upload<S: AsyncRead + AsyncWrite + Unpin>(
                 version,
                 cached,
             } if ack == id => break (version, cached),
-            _ => bail!("transfer refused"),
+            frame => check(Some(frame))?,
         }
     };
     let context = serde_json::to_vec(&request.context)?;
@@ -195,12 +195,12 @@ pub(super) async fn upload<S: AsyncRead + AsyncWrite + Unpin>(
         version,
         previous.is_some(),
     )?;
-    check()?;
+    check(None)?;
     channel.send(&Frame::Payload { id, patch }).await?;
     channel.send_binary(&data).await?;
     if let Some(image) = image.filter(|_| !cached) {
         for chunk in image.data.chunks(CHUNK) {
-            check()?;
+            check(None)?;
             channel.send_binary(chunk).await?;
         }
     }
@@ -438,7 +438,7 @@ mod tests {
                     &request,
                     Some(&previous),
                     Some(&image),
-                    || Ok(()),
+                    |_| Ok(()),
                 )
                 .await?;
                 channel.send(&Frame::Dispatch { id }).await?;

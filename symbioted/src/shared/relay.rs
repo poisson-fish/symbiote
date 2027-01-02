@@ -24,6 +24,8 @@ pub(super) use browser::{Browser, lan};
 mod coordinator;
 #[cfg(feature = "gateway")]
 mod mux;
+#[cfg(feature = "gateway")]
+pub(super) use mux::FleetRoute;
 mod nexus;
 #[cfg(feature = "gateway")]
 pub(super) use nexus::origin as nexus_origin;
@@ -46,6 +48,12 @@ const MEMBER_DIAL: u8 = 9;
 const PEER_DIAL: u8 = 10;
 #[cfg(feature = "gateway")]
 const FLEET_LIST: u8 = 11;
+#[cfg(feature = "gateway")]
+const AGENT_ACCESS: u8 = 12;
+#[cfg(feature = "gateway")]
+const SESSION_DIAL: u8 = 13;
+#[cfg(feature = "gateway")]
+const INSPECT_DIAL: u8 = 14;
 #[cfg(feature = "gateway")]
 const HOST: u8 = 8;
 const READY: u8 = 5;
@@ -75,7 +83,7 @@ pub(super) fn private_address(address: SocketAddrV4) -> Result<()> {
 pub(super) trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
 type Outer = TlsStream<Box<dyn Transport>>;
-type Tunnel = TlsStream<Outer>;
+pub(super) type Tunnel = TlsStream<Outer>;
 
 struct Destination {
     connector: TlsConnector,
@@ -265,15 +273,46 @@ impl Link {
     }
 
     #[cfg(feature = "gateway")]
+    pub(super) async fn publish_agents(&self, scope: &str, flags: u8) -> Result<()> {
+        ensure!(
+            matches!(self.via, Via::Nexus) && scope.len() == 110,
+            "invalid Nexus scope"
+        );
+        let mut op = vec![AGENT_ACCESS];
+        op.extend_from_slice(scope.as_bytes());
+        op.push(flags);
+        let mut outer = self.open(&op).await?;
+        ensure!(
+            outer.read_u8().await? == READY,
+            "agent settings unavailable"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "gateway")]
     pub(super) async fn dial_peer(
         &self,
         target: Uuid,
         cert: CertificateDer<'static>,
     ) -> Result<Tunnel> {
+        self.dial_fleet(target, cert, FleetRoute::Provider).await
+    }
+
+    #[cfg(feature = "gateway")]
+    pub(super) async fn dial_fleet(
+        &self,
+        target: Uuid,
+        cert: CertificateDer<'static>,
+        route: FleetRoute,
+    ) -> Result<Tunnel> {
         ensure!(matches!(self.via, Via::Nexus), "peer dial requires Nexus");
         let destination = Destination::new(&self.dir, cert, DEVICE)?;
         let mut op = [0u8; 17];
-        op[0] = PEER_DIAL;
+        op[0] = match route {
+            FleetRoute::Provider => PEER_DIAL,
+            FleetRoute::Session => SESSION_DIAL,
+            FleetRoute::Inspection => INSPECT_DIAL,
+        };
         op[1..].copy_from_slice(target.as_bytes());
         let mut outer = self.open(&op).await?;
         ensure!(outer.read_u8().await? == READY, "peer agent unavailable");

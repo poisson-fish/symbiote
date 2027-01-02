@@ -341,8 +341,13 @@ pub(super) fn command(dir: &Path, op: &str, input: &Value) -> Result<Value> {
                 .as_u64()
                 .filter(|n| (1..=u32::MAX as u64).contains(n))
                 .context("Invalid daily limit")?;
-            cfg["profiles"]["chatgpt"] =
-                json!({"owner":owner,"daily_runs":quota,"chatgpt_model":model});
+            let limit = input
+                .get("max_concurrent_requests")
+                .or_else(|| cfg["profiles"]["chatgpt"].get("max_concurrent_requests"))
+                .map_or(Some(0), Value::as_u64)
+                .filter(|n| *n <= 32)
+                .context("Maximum concurrent requests must be 0–32")?;
+            cfg["profiles"]["chatgpt"] = json!({"owner":owner,"daily_runs":quota,"chatgpt_model":model, "max_concurrent_requests":limit});
             replace(dir, "gateway.json", &cfg)?;
             Ok(json!({"owner":owner}))
         }

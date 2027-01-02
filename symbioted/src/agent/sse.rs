@@ -179,8 +179,12 @@ impl Decoder {
                             .strip_prefix('{')
                             .context("expected arguments object")?;
                         // Preserve duplicate keys for the typed deserializer to reject.
-                        let raw =
-                            format!("{{\"tool\":{},{}", serde_json::to_string(&self.name)?, args);
+                        let separator = if args.trim() == "}" { "" } else { "," };
+                        let raw = format!(
+                            "{{\"tool\":{}{separator}{}",
+                            serde_json::to_string(&self.name)?,
+                            args
+                        );
                         if let Some(key) = &self.key {
                             let action: crate::protocol::Tool = serde_json::from_str(&raw)
                                 .map_err(|_| anyhow::anyhow!("invalid model tool call"))?;

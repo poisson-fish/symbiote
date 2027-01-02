@@ -83,7 +83,12 @@ pub enum Command {
         session: Selection,
         after: u64,
     },
+    Agents {
+        session: SessionId,
+    },
     Submit {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_delegation: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         approval_version: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -95,6 +100,8 @@ pub enum Command {
         text: String,
     },
     Revise {
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_delegation: bool,
         session: SessionId,
         request: RequestId,
         revision: TurnRevision,
@@ -107,6 +114,8 @@ pub enum Command {
         run: RunId,
         call: CallId,
         approve: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handoff: Option<Box<super::HandoffConfig>>,
     },
     Cancel {
         session: SessionId,
@@ -117,6 +126,9 @@ pub enum Command {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Reply {
+    Agents {
+        agents: Vec<super::AgentInfo>,
+    },
     Destination {
         label: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -128,6 +140,8 @@ pub enum Reply {
         call: CallId,
         action: Tool,
         review: Review,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handoff: Option<Box<super::HandoffReview>>,
         expires_ms: u64,
     },
     Metadata {
@@ -158,13 +172,133 @@ pub struct Event {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum EventKind {
-    User { request: RequestId, text: String },
-    Action { call: CallId, effect: Effect },
-    Notice { message: String },
-    ToolStarted { call: CallId, action: Tool },
-    ToolFinished { call: CallId, result: ToolResult },
-    Delta { text: String },
-    Finished { reason: Finish, usage: Usage },
+    User {
+        request: RequestId,
+        text: String,
+    },
+    Action {
+        call: CallId,
+        effect: Effect,
+    },
+    Notice {
+        message: String,
+    },
+    ToolStarted {
+        call: CallId,
+        action: Tool,
+    },
+    ToolFinished {
+        call: CallId,
+        result: ToolResult,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file: Option<FileActivity>,
+    },
+    Delta {
+        text: String,
+    },
+    Finished {
+        reason: Finish,
+        usage: Usage,
+    },
+}
+
+// Display-only evidence. Never include reviewed diffs in model observations.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FileActivity {
+    pub summary: String,
+    pub diff: Option<String>,
+}
+
+impl FileActivity {
+    #[cfg(feature = "gateway")]
+    pub(crate) fn new(action: &Tool, result: &ToolResult, diff: Option<String>) -> Option<Self> {
+        let path = action.path();
+        let range = |start: u32, end: u32| {
+            if start == end {
+                format!("L{start}")
+            } else {
+                format!("L{start}–{end}")
+            }
+        };
+        let summary = match (action, result) {
+            (
+                Tool::Read { .. },
+                ToolResult::Read {
+                    lines, truncated, ..
+                },
+            ) => {
+                let span = match (lines.first(), lines.last()) {
+                    (Some(first), Some(last)) => range(first.number, last.number),
+                    _ => "0 lines".into(),
+                };
+                format!(
+                    "✓ Read  {path}  {span}{}",
+                    if *truncated { " (partial)" } else { "" }
+                )
+            }
+            (Tool::Create { content, .. }, ToolResult::Applied) => {
+                let count = content.lines().count();
+                format!(
+                    "✓ Created  {path}  {count} {}",
+                    if count == 1 { "line" } else { "lines" }
+                )
+            }
+            (Tool::EditLines { .. } | Tool::Patch { .. }, ToolResult::Applied) => {
+                let mut label = format!("✓ Edited  {path}");
+                if let Tool::EditLines { edits, .. } = action {
+                    let ranges = edits
+                        .iter()
+                        .map(|e| range(e.start, e.start + e.count.saturating_sub(1)))
+                        .collect::<Vec<_>>();
+                    label.push_str(&format!("  {}", ranges.join(", ")));
+                }
+                if let Some(diff) = &diff {
+                    let count = |prefix| {
+                        diff.lines()
+                            .skip(2)
+                            .filter(|line| line.starts_with(prefix))
+                            .count()
+                    };
+                    label.push_str(&format!("  +{} −{}", count('+'), count('-')));
+                }
+                label
+            }
+            (
+                Tool::Read { .. }
+                | Tool::EditLines { .. }
+                | Tool::Patch { .. }
+                | Tool::Create { .. },
+                ToolResult::Denied,
+            ) => format!("× {}  {path}  denied or unavailable", action.name()),
+            _ => return None,
+        };
+        Some(Self { summary, diff })
+    }
+
+    pub fn detail(&self, result: &ToolResult) -> String {
+        if let ToolResult::Read {
+            lines,
+            revision,
+            next_start,
+            ..
+        } = result
+        {
+            let mut text = lines
+                .iter()
+                .map(|row| format!("{:>5}  {}", row.number, row.text))
+                .collect::<Vec<_>>()
+                .join("\n");
+            if let Some(n) = next_start {
+                text.push_str(&format!("\nContinue at L{n}"));
+            }
+            if let Some(rev) = revision {
+                text.push_str(&format!("\nRevision  {rev}"));
+            }
+            text
+        } else {
+            self.diff.clone().unwrap_or_default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

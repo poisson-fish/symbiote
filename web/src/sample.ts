@@ -329,6 +329,9 @@ export function sample(origin = "https://gateway.local", exampleSessions = true)
     async inspect(worker, section) {
       return JSON.stringify({ worker, section, preview: true, cpu_percent: 12, memory_percent: 52 }, null, 2)
     },
+    async agents() {
+      return []
+    },
     async review() {
       throw Error("No pending review")
     },

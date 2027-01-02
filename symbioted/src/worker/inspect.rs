@@ -87,7 +87,10 @@ impl Worker {
             })
             .unwrap_or_default();
         #[cfg(windows)]
-        let (free, total) = (None, None);
+        let (free, total) = symbiote_windows::disk_space(&self.root)
+            .ok()
+            .map(|(free, total)| (Some(free), Some(total)))
+            .unwrap_or_default();
         let shell = env::var_os("SHELL").and_then(|s| {
             Path::new(&s)
                 .file_name()

@@ -4,6 +4,8 @@ mod anthropic;
 #[cfg(feature = "gateway")]
 mod budget;
 #[cfg(feature = "gateway")]
+pub(crate) use budget::{Allowance, Budget};
+#[cfg(feature = "gateway")]
 mod context;
 #[cfg(feature = "gateway")]
 pub(crate) use context::WorkerContext;
@@ -16,6 +18,8 @@ pub mod profile;
 pub mod provider;
 mod recovery;
 mod replay;
+mod scheduler;
+pub use scheduler::Permit as InferencePermit;
 mod sse;
 #[cfg(feature = "gateway")]
 pub use history::History;
@@ -182,6 +186,8 @@ impl std::fmt::Display for NotDispatched {
 }
 
 pub enum Chunk {
+    Queued,
+    Started,
     Text(String),
     ToolJson(String),
     Usage(Counts),
@@ -194,6 +200,21 @@ pub type Stream = Box<dyn Iterator<Item = Result<Chunk>> + Send>;
 pub type LiveStream<'a> = Box<dyn Iterator<Item = Result<Chunk>> + Send + 'a>;
 
 pub trait Provider: Send + Sync {
+    fn max_concurrent_requests(&self) -> u8 {
+        0
+    }
+    // Proxies report admission from the publisher via the model stream.
+    fn reports_admission(&self) -> bool {
+        false
+    }
+    fn acquire(
+        &self,
+        _: Control<'_>,
+        _: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<InferencePermit>> {
+        Ok(None)
+    }
+
     // Gateways may reuse a configured provider across sessions. Private
     // continuation state must always belong to a single execution.
     #[cfg(feature = "gateway")]
@@ -372,8 +393,16 @@ fn add(total: &mut Option<u64>, n: u64) {
     *total = Some(total.unwrap_or(0).saturating_add(n));
 }
 
+enum Output {
+    Queued,
+    Started,
+    Text(String),
+}
+
 #[derive(Default)]
 pub(crate) struct Completion {
+    dispatched: bool,
+    queued: bool,
     pub(crate) reported: Option<Counts>,
     pub(crate) pending: Option<Tool>,
     // Only a strictly decoded, offered call can be corrected. Invalid JSON,
@@ -394,13 +423,18 @@ impl Completion {
         request: &ModelRequest,
         control: Control<'_>,
         usage: &mut Usage,
-        mut emit: impl FnMut(String) -> Result<()>,
+        mut emit: impl FnMut(Output) -> Result<()>,
     ) -> Result<()> {
+        self.dispatched = !provider.reports_admission();
         for item in provider.controlled(request, control)? {
             if control.stopped() {
                 break;
             }
             let chunk = item?;
+            ensure!(
+                self.dispatched || matches!(chunk, Chunk::Queued | Chunk::Started | Chunk::Length),
+                "provider output before admission"
+            );
             if matches!(chunk, Chunk::ToolJson(_)) && self.bytes != 0 {
                 ensure!(
                     provider.allows_tool_preamble(),
@@ -424,10 +458,22 @@ impl Completion {
         chunk: Chunk,
         request: &ModelRequest,
         usage: &mut Usage,
-        emit: &mut impl FnMut(String) -> Result<()>,
+        emit: &mut impl FnMut(Output) -> Result<()>,
     ) -> Result<()> {
         ensure!(!self.stopped, "unexpected chunk after stop");
         match chunk {
+            Chunk::Queued => {
+                ensure!(!self.dispatched && !self.queued, "unexpected queue state");
+                self.queued = true;
+                emit(Output::Queued)?;
+            }
+            Chunk::Started => {
+                ensure!(!self.dispatched, "unexpected admission");
+                self.dispatched = true;
+                if self.queued {
+                    emit(Output::Started)?;
+                }
+            }
             Chunk::ToolJson(raw) => {
                 ensure!(
                     self.pending.is_none() && self.rejected.is_none() && raw.len() <= 4096,
@@ -453,7 +499,7 @@ impl Completion {
                 self.bytes += text.len();
                 if estimate(self.bytes) <= request.reply_tokens {
                     for part in text_frames(&text) {
-                        emit(part.to_owned())?;
+                        emit(Output::Text(part.to_owned()))?;
                     }
                 }
             }
@@ -508,11 +554,13 @@ impl Run<'_> {
         let worker = self.worker;
         let cancel = self.cancel;
         self.execute_with(
+            &mut Budget::new(self.provider.limits(), self.tool_call_limit),
             user,
             emit,
             sample,
             |_| Ok(()),
-            |call, req, deadline| {
+            |call, req, budget, diff| {
+                let deadline = &mut budget.deadline;
                 let effect = req.action.effect();
                 Ok(match worker.decide(&req) {
                     Decision::Allow if effect == Effect::Read => worker.execute(&req),
@@ -521,6 +569,9 @@ impl Run<'_> {
                         let permit = consent(call, req, decision, *deadline)?;
                         *deadline += start.elapsed();
                         if let Some(permit) = permit {
+                            if effect == Effect::Write {
+                                *diff = Some(permit.review.detail.clone());
+                            }
                             worker.approved(permit, cancel, *deadline)
                         } else {
                             ToolResult::Denied
@@ -534,16 +585,25 @@ impl Run<'_> {
 
     pub(crate) fn execute_with(
         &mut self,
+        budget: &mut Budget,
         user: String,
         mut emit: impl FnMut(EventKind) -> Result<()>,
         sample: impl FnOnce(&[crate::metadata::Section], Instant) -> Option<WorkerContext>,
         mut authorize: impl FnMut(Option<&crate::metadata::WorkerQuery>) -> Result<()>,
-        mut dispatch: impl FnMut(CallId, ToolRequest, &mut Instant) -> Result<ToolResult>,
+        mut dispatch: impl FnMut(
+            CallId,
+            ToolRequest,
+            &mut Budget,
+            &mut Option<String>,
+        ) -> Result<ToolResult>,
     ) -> Result<Finish> {
         let mut scoped = self.provider.for_run();
         let provider = scoped.as_deref().unwrap_or(self.provider);
         let limits = provider.limits();
-        let mut control = Control::new(self.cancel, limits);
+        let mut control = Control {
+            cancel: self.cancel,
+            deadline: budget.deadline,
+        };
         let mut tools = provider.tools(self.worker);
         tools.retain(|name| self.worker.allows_tool(name));
         let workspace = !tools.is_empty();
@@ -590,18 +650,16 @@ impl Run<'_> {
         let prompt_len = request.instruction.len();
         let mut corrected = false;
         let mut repeated = false;
-        let mut spent = 0u64;
         let mut compact_history = Some(|| self.history.render(true, workspace));
         let mut report_reason = None;
+        let mut uncertain_child = false;
         let usage = &mut *self.usage;
         loop {
             // A correction spends an inference, but only a dispatched tool
             // appends an observation. Never allocate from a user-supplied cap.
-            let last_model_call = limits
-                .steps
-                .is_some_and(|cap| usage.model_calls >= cap.get() - 1);
-            let tools_exhausted = self.tool_call_limit != 0
-                && request.observations.len() >= self.tool_call_limit as usize;
+            budget.prepare_step();
+            let last_model_call = budget.last_call();
+            let tools_exhausted = budget.tools_exhausted();
             if self.cancel.load(Ordering::Acquire) {
                 return Ok(Finish::Cancelled);
             }
@@ -611,6 +669,8 @@ impl Run<'_> {
             let provider = scoped.as_deref().unwrap_or(self.provider);
             let closing = if request.tools.is_empty() {
                 report_reason
+            } else if uncertain_child {
+                Some("Child interrupted. Verify its outcome before retrying.")
             } else if tools_exhausted {
                 Some("Tool call limit reached.")
             } else if last_model_call {
@@ -627,7 +687,7 @@ impl Run<'_> {
             }) = budget::next(
                 provider,
                 &mut request,
-                limits.remaining(spent),
+                budget.remaining(),
                 closing,
                 || compact_history.take().and_then(|render| render()),
                 |prompt| {
@@ -642,13 +702,40 @@ impl Run<'_> {
                     "The next request and answer do not fit in the remaining context or run budget.",
                 );
             };
+            let notice = |queued| EventKind::Notice {
+                message: if queued {
+                    "Queued for inference. Waiting for a provider slot."
+                } else {
+                    "Provider available. Starting inference."
+                }
+                .into(),
+            };
+            let mut queued = false;
+            let admission = provider.acquire(control, &mut || {
+                queued = true;
+                emit(notice(true))
+            });
+            if self.cancel.load(Ordering::Acquire) {
+                return Ok(Finish::Cancelled);
+            }
+            if control.stopped() {
+                return pause(&mut emit, "Run time limit reached.");
+            }
+            let permit = admission?;
+            // Permissions may have been revoked during the wait.
             authorize(context.take().as_ref())?;
-            usage.model_calls += 1;
-            usage.estimated_input_tokens += input;
+            if queued {
+                emit(notice(false))?;
+            }
             let mut completion = Completion::default();
             let mut public = markup::PublicText::default();
             let mut visible = false;
-            let result = completion.read(provider, &model_request, control, usage, |text| {
+            let result = completion.read(provider, &model_request, control, usage, |output| {
+                let text = match output {
+                    Output::Queued => return emit(notice(true)),
+                    Output::Started => return emit(notice(false)),
+                    Output::Text(text) => text,
+                };
                 let text = if workspace { public.push(&text) } else { text };
                 if !text.is_empty() {
                     visible |= !text.trim().is_empty();
@@ -656,9 +743,11 @@ impl Run<'_> {
                 }
                 Ok(())
             });
-            if result.as_ref().is_err_and(|e| e.is::<NotDispatched>()) {
-                usage.model_calls -= 1;
-                usage.estimated_input_tokens -= input;
+            drop(permit);
+            if completion.dispatched && !result.as_ref().is_err_and(|e| e.is::<NotDispatched>()) {
+                budget.charge(completion.cost(input));
+                usage.model_calls += 1;
+                usage.estimated_input_tokens += input;
             }
             usage.estimated_output_tokens += estimate(completion.bytes);
             if self.cancel.load(Ordering::Acquire) {
@@ -687,8 +776,7 @@ impl Run<'_> {
                 return pause(&mut emit, message);
             }
             let cost = completion.cost(input);
-            spent = spent.saturating_add(cost);
-            if limits.run_tokens.is_some_and(|cap| spent > cap) || cost > limits.context_tokens {
+            if budget.exceeded() || cost > limits.context_tokens {
                 return pause(&mut emit, "Reported usage exceeded the token limit.");
             }
             // Suppress a leaked envelope even if the provider also sent a
@@ -702,7 +790,7 @@ impl Run<'_> {
                         if let Some(report) = budget::report(
                             fresh.as_deref().unwrap_or(self.provider),
                             &model_request,
-                            limits.available_tokens(spent),
+                            limits.context_tokens.min(budget.remaining()),
                         )? {
                             emit(EventKind::Notice {
                                 message: format!(
@@ -758,19 +846,18 @@ impl Run<'_> {
             let Some(action) = completion.pending else {
                 return Ok(Finish::Complete);
             };
-            if closing.is_some()
-                || !budget::can_report(
-                    provider,
-                    &model_request,
-                    &action,
-                    limits.available_tokens(spent),
-                )?
-            {
+            let reserve = budget::report_reserve(
+                provider,
+                &model_request,
+                &action,
+                limits.context_tokens.min(budget.remaining()),
+            )?;
+            let Some(reserve) = reserve.filter(|_| closing.is_none()) else {
                 return pause(
                     &mut emit,
                     "No room to report another action. This call did not run.",
                 );
-            }
+            };
             request.instruction.truncate(prompt_len);
             let call = CallId::random();
             let req = ToolRequest {
@@ -793,11 +880,15 @@ impl Run<'_> {
                 return pause(&mut emit, "Run time limit reached.");
             }
             // The dispatcher pauses this budget only for human review.
-            let result = dispatch(call, req, &mut control.deadline)?;
+            let mut diff = None;
+            budget.dispatch(reserve);
+            let result = dispatch(call, req, budget, &mut diff)?;
+            control.deadline = budget.deadline;
             let size = serde_json::to_vec(&result)?.len();
             ensure!(size <= MAX_PREVIEW, "oversized tool response");
             usage.tool_bytes += size as u64;
             emit(EventKind::ToolFinished {
+                file: crate::protocol::FileActivity::new(&action, &result, diff),
                 call,
                 result: result.clone(),
             })?;
@@ -807,7 +898,10 @@ impl Run<'_> {
             if control.stopped() {
                 return pause(&mut emit, "Run time limit reached.");
             }
-            if result == ToolResult::Denied && effect != Effect::Read {
+            if result == ToolResult::Denied
+                && effect != Effect::Read
+                && !(action.starts_agent() && budget.only_answer_left())
+            {
                 return pause(
                     &mut emit,
                     "Action denied, unavailable, expired or changed. No automatic retry.",
@@ -833,6 +927,7 @@ impl Run<'_> {
                     &format!("Execution outcome unknown for {call}. Verify before retrying."),
                 );
             }
+            uncertain_child = matches!(&result, ToolResult::Agents { agents } if agents.iter().any(|a| matches!(a.state.as_str(), "interrupted" | "unknown")));
             request.observations.push(Observation { action, result });
             repeated = recovery::repeated_reads(&request.observations);
             if repeated {

@@ -20,6 +20,8 @@ const MAX_PROFILES: usize = 32;
 // Only this many deltas may be outstanding, regardless of socket buffers.
 // A acknowledges consumption, so a slow run also slows the HTTP reader on B.
 const WINDOW: usize = 8;
+// Match the gateway's bounded number of live runs on one link.
+const MAX_IN_FLIGHT: usize = 32;
 
 #[cfg(feature = "gateway")]
 mod inbound;
@@ -80,6 +82,16 @@ enum Frame {
     },
     Dispatch {
         id: Uuid,
+    },
+    Queued {
+        id: Uuid,
+    },
+    Started {
+        id: Uuid,
+    },
+    Capacity {
+        profile: String,
+        max_concurrent_requests: u8,
     },
     Ack {
         id: Uuid,
@@ -187,6 +199,7 @@ fn validate(profiles: &[Advertisement], accounts: &[Uuid]) -> Result<()> {
                 && url.origin().ascii_serialization() == p.origin
                 && destination_ok
                 && p.context_tokens > 1
+                && p.max_concurrent_requests <= 32
                 && p.features
                     .iter()
                     .enumerate()
@@ -301,6 +314,7 @@ mod tests {
             outbound: Outbound::PromptOnly,
             features: vec![Feature::Usage],
             context_tokens: 8192,
+            max_concurrent_requests: 0,
         };
         let mut context: ModelRequest = serde_json::from_value(json!({
             "instruction":"answer","user":"hi","history":"conversation","reply_tokens":32,

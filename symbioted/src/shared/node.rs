@@ -98,6 +98,11 @@ struct Policy {
     #[serde(default)]
     independent: bool,
 }
+#[cfg(unix)]
+pub(super) fn unix_root(path: &Path, meta: &fs::Metadata) -> String {
+    digest(format!("{}:{}:{}", meta.dev(), meta.ino(), path.display()))
+}
+
 #[cfg(feature = "gateway")]
 pub(super) fn local_root(dir: &Path, data: &[u8]) -> Result<String> {
     Ok(local_node(dir, data)?.root)
@@ -261,9 +266,7 @@ impl Node {
         #[cfg(windows)]
         let root = digest(worker.binding()?);
         #[cfg(unix)]
-        let meta = path.metadata()?;
-        #[cfg(unix)]
-        let root = digest(format!("{}:{}:{}", meta.dev(), meta.ino(), path.display()));
+        let root = unix_root(&path, &path.metadata()?);
         let mut tools = vec!["read".into(), "list".into(), "search".into()];
         if cfg!(unix) && policy.transfer && !policy.independent {
             tools.push("transfer".into());
@@ -275,7 +278,8 @@ impl Node {
         #[cfg(not(target_os = "macos"))]
         let _ = policy.desktop;
         if policy.patch && worker.supports(Effect::Write) {
-            tools.push("patch".into())
+            tools.push("patch".into());
+            tools.push("edit_lines".into())
         }
         ensure!(policy.test_runners.len() <= 8, "too many test runners");
         for (id, runner) in &policy.test_runners {

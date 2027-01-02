@@ -66,6 +66,21 @@ impl Session {
                 session: self.id.context("missing session")?,
                 run: self.run.context("inactive")?,
             }),
+            "agents" if self.ready => {
+                if let Some(data) = input["data"].as_str() {
+                    let Reply::Agents { mut agents } = frame(data)? else {
+                        bail!("invalid agent list")
+                    };
+                    for item in &mut agents {
+                        item.summary = plain(&item.summary);
+                    }
+                    Ok(json!({"agents":agents}))
+                } else {
+                    command(Command::Agents {
+                        session: self.id.context("missing session")?,
+                    })
+                }
+            }
             "inspect" if self.ready => {
                 let query = WorkerQuery {
                     worker: field("worker")?.into(),
@@ -90,6 +105,7 @@ impl Session {
                     call,
                     action,
                     review,
+                    handoff,
                     expires_ms,
                 } = frame(raw)?
                 else {
@@ -103,7 +119,24 @@ impl Session {
                     "stale"
                 );
                 action.validate()?;
+                ensure!(
+                    matches!(action, Tool::SpawnAgent { .. }) == handoff.is_some(),
+                    "unexpected handoff"
+                );
                 if input["op"] == "review" {
+                    if let Some(h) = handoff.as_ref() {
+                        ensure!(
+                            HandoffReview::propose(
+                                &action,
+                                h.machine,
+                                h.machine_label.clone(),
+                                h.provider.clone(),
+                                h.workspaces.clone(),
+                                h.new_folder
+                            )? == **h,
+                            "invalid suggestion"
+                        );
+                    }
                     // Show the actual typed vector, separate from the
                     // worker-supplied description of its execution limits.
                     let (limits, detail) = match &action {
@@ -125,9 +158,10 @@ impl Session {
                                 plain(&format!("[{}]", args.join(", "))),
                             )
                         }
-                        Tool::Create { path, .. } | Tool::Patch { path, .. } => {
-                            (plain(path), plain(&review.detail))
-                        }
+                        Tool::Create { path, .. }
+                        | Tool::EditLines { path, .. }
+                        | Tool::Patch { path, .. } => (plain(path), plain(&review.detail)),
+                        Tool::SpawnAgent { task, .. } => (plain(&review.detail), plain(task)),
                         Tool::WebSearch { .. }
                         | Tool::FetchPage { .. }
                         | Tool::Browser { .. }
@@ -138,20 +172,31 @@ impl Session {
                         _ => bail!("not reviewable"),
                     };
                     self.reviewed = Some(raw.into());
-                    return Ok(
-                        json!({"tool":action.name(),"call":call,"expires":expires_ms,
+                    let mut out = json!({"tool":action.name(),"call":call,"expires":expires_ms,
                         "revision":plain(&review.revision),"policy":plain(&review.policy),
-                        "detail":detail,"limits":limits,"arguments":plain(&serde_json::to_string_pretty(&action)?)}),
-                    );
+                        "detail":detail,"limits":limits,"arguments":plain(&serde_json::to_string_pretty(&action)?)});
+                    if handoff.is_some() {
+                        out["handoff"] = json!(handoff);
+                    }
+                    return Ok(out);
                 }
                 ensure!(self.reviewed.as_deref() == Some(raw), "review changed");
                 let approve = input["approve"].as_bool().context("missing decision")?;
+                let chosen = if let (true, Some(review)) = (approve, handoff) {
+                    let config: HandoffConfig = serde_json::from_value(input["handoff"].clone())?;
+                    review.validate(&config)?;
+                    Some(Box::new(config))
+                } else {
+                    ensure!(input["handoff"].is_null(), "unexpected handoff");
+                    None
+                };
                 self.clear();
                 let mut out = command(Command::Decide {
                     session,
                     run,
                     call,
                     approve,
+                    handoff: chosen,
                 })?;
                 out["revision"] = json!(review.revision);
                 Ok(out)
@@ -186,12 +231,13 @@ impl Session {
                 }
                 ensure!(event.sequence == self.after + 1, "gap");
                 let call = match &event.kind {
-                    EventKind::Action { call, .. } | EventKind::ToolFinished { call, .. } => {
-                        Some(*call)
-                    }
+                    EventKind::Action { call, .. }
+                    | EventKind::ToolStarted { call, .. }
+                    | EventKind::ToolFinished { call, .. } => Some(*call),
                     _ => None,
                 };
                 let mut metrics = None;
+                let mut file_title = None;
                 let (label, text) = match event.kind {
                     EventKind::User { text, .. } => {
                         self.clear();
@@ -203,6 +249,15 @@ impl Session {
                     EventKind::Action { effect, .. } => ("Action", format!("{effect:?} requested")),
                     EventKind::ToolStarted { action, .. } => {
                         ("Tool", serde_json::to_string(&action)?)
+                    }
+                    EventKind::ToolFinished {
+                        result,
+                        file: Some(file),
+                        ..
+                    } => {
+                        self.clear();
+                        file_title = Some(plain(&file.summary));
+                        ("Result", file.detail(&result))
                     }
                     EventKind::ToolFinished { result, .. } => {
                         self.clear();
@@ -233,6 +288,9 @@ impl Session {
                 self.after = event.sequence;
                 let mut row = json!({"sequence":self.after,"run":event.run,"call":call,"label":label,"text":plain(&text),
                     "active":self.run.is_some(),"clearReview":self.pending.is_none()});
+                if let Some(summary) = file_title {
+                    row["fileTitle"] = json!(summary);
+                }
                 if let Some(usage) = metrics {
                     row["usage"] = json!(usage);
                 }
@@ -281,6 +339,51 @@ mod tests {
         assert_eq!(s.handle(delta(2))?, json!({}));
         assert_eq!(s.handle(json!({"op":"disconnect"}))?["after"], 2);
         assert!(s.handle(json!({"op":"cancel"})).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn handoff_requires_explicit_parameters_and_preserves_reviewed_edits() -> Result<()> {
+        let mut session = active()?;
+        let task = "Review the server";
+        let worker = format!("nexus/{ID}");
+        let read = json!({"patch":false,"test":false,"host":false});
+        let all = json!({"patch":true,"test":true,"host":true});
+        let binding = "b".repeat(32);
+        let body = json!({"type":"approval","session":ID,"run":RUN,"call":CALL,
+            "action":{"tool":"spawn_agent","worker":worker,"task":task,"new_folder":{"name":"work"}},
+            "expires_ms":1000,"review":{"revision":"abc","policy":"handoff","detail":"review"},
+            "handoff":{"machine":ID,"machine_label":"Laptop",
+                "provider":{"publisher":RUN,"profile":"web-shared","revision":"a".repeat(64)},
+                "workspaces":[{"binding":binding,"label":"Server","permissions":all}],
+                "new_folder":read,
+                "suggested":{"task":task,"workspace":{"kind":"new_folder","parent":"","name":"work"},"permissions":read}}});
+        let data = wire(body.clone());
+        session.receive(frame(&data)?)?;
+        let review = |body| json!({"op":"review","data":wire(body),"now":1});
+        let mut forged = body.clone();
+        forged["handoff"]["suggested"]["permissions"]["host"] = json!(true);
+        assert!(session.handle(review(forged)).is_err());
+        let ui = session.handle(review(body.clone()))?;
+        assert_eq!(ui["handoff"], body["handoff"]);
+        let decide = |config: Value| json!({"op":"decide","approve":true,"data":data,"now":2,"handoff":config});
+        assert!(session.handle(decide(Value::Null)).is_err());
+        let mut config = ui["handoff"]["suggested"].clone();
+        config["permissions"] = all;
+        assert!(session.handle(decide(config.clone())).is_err());
+        config["workspace"] = json!({"kind":"existing","binding":binding});
+        config["task"] = json!("Implement the server");
+        config["machine"] = json!(RUN);
+        assert!(session.handle(decide(config.clone())).is_err());
+        config.as_object_mut().unwrap().remove("machine");
+        let output = session.handle(decide(config.clone()))?;
+        assert_eq!(output["revision"], "abc");
+        let input = output["command"].as_str().unwrap();
+        let cmd: Command = protocol::receive(&mut input.as_bytes())?.unwrap();
+        assert!(
+            matches!(cmd,Command::Decide{approve:true, handoff:Some(choice),..} if json!(choice)==config)
+        );
+        assert!(session.handle(decide(config)).is_err());
         Ok(())
     }
 

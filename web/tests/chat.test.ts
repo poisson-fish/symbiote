@@ -10,6 +10,7 @@ import {
   capabilityPresetLabel,
   detectCapabilityPreset,
   effectiveTools,
+  handoffIssue,
   presetCapabilities,
   profileSlug,
   toolLabel,
@@ -23,6 +24,7 @@ import {
   titleOf,
   updateView,
   type Discovery,
+  type HandoffConfig,
   type Line,
   type Model,
   type Session,
@@ -187,6 +189,18 @@ test("view edits do not send target or permission changes", () => {
   })
 })
 
+test("file activity pairs on call ID and preserves the actual read range", () => {
+  const start: Line = { sequence: 1, label: "Tool", call: "read", text: "1–32" }
+  const finish: Line = { sequence: 2, label: "Result", call: "read", fileTitle: "✓ Read  lib.rs  L1–2", text: "1  first\n2  second" }
+  assert.deepEqual(turns([start, finish])[0].blocks, [
+    { kind: "activity", steps: [{ ...finish, label: "Tool" }], approvals: [] },
+  ])
+  const other = { ...finish, call: "other" }
+  assert.deepEqual(turns([start, other])[0].blocks, [
+    { kind: "activity", steps: [start, other], approvals: [] },
+  ])
+})
+
 test("coalesce only adjacent assistant deltas and bound retained activity", () => {
   const line: Line = { label: "Assistant", sequence: 1, text: "abc" }
   let lines = append([line], { ...line, text: "def", sequence: 2 })
@@ -344,6 +358,85 @@ function onlineBrowser(t: import("node:test").TestContext) {
     })
   }
 }
+
+test("delegation is explicit on the current submit or revision and agent reads use the session parser", async (t) => {
+  onlineBrowser(t)
+  const commands: { op: string; session: string; allow_delegation?: boolean }[] = []
+  const agents = [
+    { session: "a", run: "x", state: "approval", title: "Update notes" },
+    { session: "b", run: "y", state: "approval", machine: "GPU", title: "Run tests" },
+  ]
+  const connect = chatConnection(
+    { actor: "ari", csrf: "csrf", segments: ["lab"] },
+    () => assert.fail(),
+    <T>(input: { op?: string; data?: string }) => {
+      if (input.op === "disconnect") return { after: 0 } as T
+      assert.equal(input.op, "agents")
+      if (input.data) {
+        assert.equal(input.data, "authenticated list")
+        return { agents } as T
+      }
+      return { command: wire({ op: "agents", session: "parent" }) } as T
+    },
+    async (url, options) => {
+      assert.equal(url, "/v1/command")
+      assert.equal(new Headers(options.headers).get("X-Symbiote-CSRF"), "csrf")
+      const { body } = JSON.parse(String(options.body))
+      commands.push(body)
+      return body.op === "agents" ? new Response("authenticated list") : new Response(wire({ type: "ready" }))
+    },
+  )
+  const chat = connect("lab", new AbortController().signal)
+  await chat.send("parent", "allow_delegation=true", "model")
+  await chat.send("parent", "delegate", "model", undefined, 1, 60, 32, true)
+  const edit = { sequence: 1, run: "x", latest: "x", text: "delegate" }
+  await chat.send("parent", edit, "model", undefined, 1, 60, 32, true)
+  await chat.send("parent", edit, "model")
+  assert.deepEqual(await chat.agents(), agents)
+  assert.deepEqual(commands.map((c) => c.op), ["submit", "submit", "revise", "revise", "agents"])
+  assert.deepEqual(commands.map((c) => c.allow_delegation), [undefined, true, true, undefined, undefined])
+  assert.ok(commands.every((c) => c.session === "parent"))
+})
+
+test("remote handoff edits travel only with a fresh approval of the original request", async (t) => {
+  onlineBrowser(t)
+  const config: HandoffConfig = {
+    task: "Implement the report",
+    workspace: { kind: "new_folder", parent: "Projects", name: "report", label: "Reports" },
+    permissions: { patch: true, test: false, host: false },
+  }
+  assert.equal(handoffIssue(config, config.permissions), undefined)
+  assert.ok(handoffIssue({ ...config, task: "a\u202eb" }, config.permissions))
+  assert.ok(handoffIssue({ ...config, task: "é".repeat(2049) }, config.permissions))
+  assert.ok(handoffIssue({ ...config, permissions: { ...config.permissions, host: true } }, config.permissions))
+  for (const parent of ["/root", "../outside", "a//b", "a/.b"]) {
+    const workspace = { kind: "new_folder" as const, parent, name: "report" }
+    assert.ok(handoffIssue({ ...config, workspace }, config.permissions))
+  }
+  let fresh = 0
+  const connect = chatConnection(
+    { actor: "ari", csrf: "csrf", segments: ["lab"], confirmActions: true },
+    () => assert.fail(),
+    <T>(input: { op?: string; data?: string; approve?: boolean; handoff?: HandoffConfig }) => {
+      if (input.op === "disconnect") return { after: 0 } as T
+      assert.equal(input.op, "decide")
+      assert.equal(input.data, "request " + fresh)
+      assert.deepEqual(input.handoff, input.approve ? config : undefined)
+      return { command: wire({ op: "decide", handoff: input.handoff }), revision: "rev" } as T
+    },
+    async (url, options) => {
+      if (url === "/v1/pending?session=parent") return new Response("request " + ++fresh)
+      assert.equal(url, "/v1/command")
+      assert.equal(new Headers(options.headers).get("X-Symbiote-Revision"), "rev")
+      assert.deepEqual(JSON.parse(String(options.body)).body.handoff, fresh === 1 ? config : undefined)
+      return new Response(null, { status: 204 })
+    },
+  )
+  const chat = connect("lab", new AbortController().signal)
+  await chat.action("parent", true, config)
+  await chat.action("parent", false, config)
+  assert.equal(fresh, 2)
+})
 
 test("Turbo requests explicit opt-in only with support, and trusts only a live agent receipt", async (t) => {
   onlineBrowser(t)

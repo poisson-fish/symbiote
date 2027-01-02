@@ -218,6 +218,7 @@ impl Providers {
             access,
             device: device.into(),
             binding: binding.into(),
+            peers: self.clone(),
             profile: ad.profile.clone(),
             revision: ad.revision.clone(),
             limits: Limits {
@@ -265,7 +266,7 @@ impl Providers {
         validate(&profiles, &accounts)?;
         enroll(&mut db, &provider, &pin, ticket.as_deref(), &offered)?;
         let binding = offered.binding.clone();
-        let (tx, rx) = channel::channel(4);
+        let (tx, rx) = channel::channel(MAX_IN_FLIGHT);
         let revoked = Arc::new(AtomicBool::default());
         {
             let mut peers = self.0.lock().unwrap();
@@ -279,6 +280,7 @@ impl Providers {
                 },
             );
         }
+        let key = binding.clone();
         let result = async move {
             send(&mut ws, &Frame::ProviderWelcome {}).await?;
             serve(
@@ -299,6 +301,18 @@ impl Providers {
                 rx,
                 presence_seconds,
                 &revoked,
+                |profile, n| {
+                    ensure!(n <= 32, "invalid provider limit");
+                    let mut peers = self.0.lock().unwrap();
+                    let peer = peers.get_mut(&key).context("unknown provider")?;
+                    let ad = peer
+                        .profiles
+                        .iter_mut()
+                        .find(|ad| ad.profile.name == profile)
+                        .context("unknown profile")?;
+                    ad.profile.max_concurrent_requests = n;
+                    Ok(())
+                },
                 move |db| {
                     ensure!(
                         offer(db, &provider, &pin, None)? == offered,
@@ -341,6 +355,7 @@ pub(in crate::shared) struct Remote {
     access: Access,
     device: String,
     binding: String,
+    peers: Providers,
     profile: PublicProfile,
     revision: String,
     limits: Limits,
@@ -400,6 +415,24 @@ impl Remote {
 }
 
 impl Provider for Remote {
+    fn reports_admission(&self) -> bool {
+        true
+    }
+
+    fn max_concurrent_requests(&self) -> u8 {
+        self.peers
+            .0
+            .lock()
+            .unwrap()
+            .get(&self.binding)
+            .and_then(|peer| {
+                peer.profiles
+                    .iter()
+                    .find(|a| a.profile.name == self.profile.name)
+            })
+            .map_or(0, |ad| ad.profile.max_concurrent_requests)
+    }
+
     fn prepare_answer(&self, request: &mut ModelRequest) -> Result<()> {
         if self.turn.is_some() {
             request.tools.clear();
@@ -458,7 +491,7 @@ impl Provider for Remote {
             .filter(|_| self.has_image() || envelope.len() > 1024);
         let (ack, consumed) = channel::channel(WINDOW);
         // Reserve space for the final usage, tool and stop independently.
-        let (reply, rx) = mpsc::sync_channel(WINDOW + 3);
+        let (reply, rx) = mpsc::sync_channel(WINDOW + 5);
         let dispatched = self.dispatched.clone();
         let revoked = self.revoked.clone();
         self.tx
@@ -561,36 +594,40 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     mut calls: channel::Receiver<Call>,
     cadence: Cadence,
     revoked: &AtomicBool,
+    capacity: impl Fn(&str, u8) -> Result<()>,
     check: impl Fn(&Connection) -> Result<()>,
     mut db: Connection,
 ) -> Result<()> {
     let mut tick = interval(TICK);
     let mut presence = Presence::new(cadence);
-    let mut active: Option<Call> = None;
+    let mut active = HashMap::<Uuid, Call>::new();
     loop {
         tokio::select! {
             _ = tick.tick() => {
-                presence.check(active.is_some())?;
+                presence.check(!active.is_empty())?;
                 check(&db)?;
-                if active.is_some() {
+                if !active.is_empty() {
                     channel.send(&Frame::Beat {}).await?;
                 }
             }
-            Some(mut call) = calls.recv(), if active.is_none() => {
+            Some(mut call) = calls.recv(), if active.len() < MAX_IN_FLIGHT => {
                 check(&db)?;
                 if call.consumed.is_closed() || Instant::now() >= call.deadline { continue; }
                 if !call.authorized(&db) {
                     call.deliver(Err(Problem::Revoked.refused()))?;
                     continue;
                 }
-                presence.observe(false)?;
+                if active.is_empty() { presence.observe(false)?; }
                 let mut frame = call.request.take().context("missing request")?;
                 if call.image.is_some() || call.previous.is_some() {
                     let Frame::Infer {id, request} = frame else { bail!("missing inference") };
                     let previous = call.previous.as_ref().map(|p| std::mem::take(&mut *p.lock().unwrap()));
-                    let mut authorize = || {
+                    let mut authorize = |incoming: Option<Frame>| {
                         let db = &mut db;
                         check(db)?;
+                        if let Some(frame) = incoming {
+                            route(&mut active, frame, db, revoked, &capacity)?;
+                        }
                         ensure!(!call.consumed.is_closed() && Instant::now() < call.deadline
                             && call.authorized(db), "transfer stopped");
                         Ok(())
@@ -599,21 +636,25 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                     // an arbitrary residual binary fragment as another command.
                     let context = timeout(LEASE, transfer::upload(&mut channel, id, &request,
                         previous.as_deref(), call.image.as_ref(), &mut authorize)).await??;
-                    authorize()?;
+                    authorize(None)?;
                     presence.observe(true)?;
                     if let Some(p) = &call.previous {
                         *p.lock().unwrap() = context;
                     }
                     frame = Frame::Dispatch {id};
                 }
-                call.dispatched.store(true,Ordering::Release);
                 channel.send(&frame).await?;
-                active = Some(call);
+                active.insert(call.id, call);
             }
-            ack = async { active.as_mut().unwrap().consumed.recv().await },
-                if active.as_ref().is_some_and(|c| !c.cancelled) => {
-                let call = active.as_mut().unwrap();
-                let id = call.id;
+            (id, ack) = std::future::poll_fn(|cx| {
+                for (&id, call) in &mut active {
+                    if !call.cancelled && let std::task::Poll::Ready(ack) = call.consumed.poll_recv(cx) {
+                        return std::task::Poll::Ready((id, ack));
+                    }
+                }
+                std::task::Poll::Pending
+            }) => {
+                let call = active.get_mut(&id).unwrap();
                 if ack.is_none() || Instant::now() >= call.deadline {
                     call.cancelled = true;
                     channel.send(&Frame::Cancel {id}).await?;
@@ -622,62 +663,103 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             }
             msg = channel.receive() => {
-                presence.observe(active.is_some())?;
+                presence.observe(!active.is_empty())?;
                 match msg? {
                     Frame::Beat {} => {
-                        if active.is_none() {
+                        if active.is_empty() {
                             channel.send(&Frame::Beat {}).await?;
                         }
                     }
-                    Frame::Revoked {} => {
-                        revoked.store(true,Ordering::Release);
-                        bail!("provider policy changed");
-                    }
-                    Frame::Delta {id, text} => {
-                        let call = active.as_ref().context("unsolicited delta")?;
-                        ensure!(call.id == id && (1..=8192).contains(&text.len()), "invalid delta");
-                        call.deliver(Ok(Chunk::Text(text)))?;
-                    }
-                    Frame::Finished {id, tool, usage, replay_bytes} => {
-                        let call = active.take().context("unsolicited completion")?;
-                        ensure!(call.id == id, "wrong completion");
+                    frame => {
                         check(&db)?;
-                        call.dispatched.store(false,Ordering::Release);
-                        if !call.authorized(&db) {
-                            call.deliver(Err(Problem::Revoked.into()))?;
-                            continue;
-                        }
-                        match (&call.replay_bytes,replay_bytes) {
-                            (Some(total),Some(bytes)) if bytes<=256*1024 => total.store(bytes as usize, Ordering::Release),
-                            (None,None)=>(),
-                            _=>bail!("unnegotiated replay"),
-                        }
-                        if let Some(counts) = usage { call.deliver(Ok(Chunk::Usage(counts)))?; }
-                        if let Some(action) = tool {
-                            call.deliver(Ok(Chunk::ToolJson(serde_json::to_string(&action)?)))?;
-                        }
-                        call.deliver(Ok(Chunk::Stop))?;
+                        route(&mut active, frame, &db, revoked, &capacity)?;
                     }
-                    Frame::Failed {id, code} => {
-                        let call = active.take().context("unsolicited failure")?;
-                        ensure!(call.id == id, "wrong failure");
-                        call.dispatched.store(false,Ordering::Release);
-                        call.deliver(match code {
-                            ErrorCode::LimitReached => Ok(Chunk::Length),
-                            ErrorCode::QuotaExhausted => Err(Problem::Quota.refused()),
-                            ErrorCode::Busy => Err(Problem::Busy.refused()),
-                            ErrorCode::Duplicate => Err(Problem::Duplicate.refused()),
-                            ErrorCode::Revoked => Err(Problem::Revoked.refused()),
-                            ErrorCode::SignInRequired => Err(Problem::SignInRequired.into()),
-                            ErrorCode::ProfileUnavailable => Err(Problem::Unavailable.refused()),
-                            ErrorCode::InvalidRequest | ErrorCode::InferenceFailed => Err(Problem::InvalidResponse.into()),
-                        })?;
-                    }
-                    _ => bail!("unexpected provider frame"),
                 }
             }
         }
     }
+}
+
+// A transfer handshake can race other requests' output frames. Route
+// them by UUID even while waiting for the receiver's Ready message.
+fn route(
+    active: &mut HashMap<Uuid, Call>,
+    frame: Frame,
+    db: &Connection,
+    revoked: &AtomicBool,
+    capacity: impl Fn(&str, u8) -> Result<()>,
+) -> Result<()> {
+    match frame {
+        Frame::Capacity {
+            profile,
+            max_concurrent_requests,
+        } => capacity(&profile, max_concurrent_requests)?,
+        Frame::Queued { id } => active
+            .get(&id)
+            .context("unsolicited queue")?
+            .deliver(Ok(Chunk::Queued))?,
+        Frame::Started { id } => {
+            let call = active.get(&id).context("unsolicited admission")?;
+            // Sending the envelope only enqueues work on the publisher.
+            // Its admission frame is the boundary used by usage accounting.
+            call.dispatched.store(true, Ordering::Release);
+            call.deliver(Ok(Chunk::Started))?;
+        }
+        Frame::Revoked {} => {
+            revoked.store(true, Ordering::Release);
+            bail!("provider policy changed");
+        }
+        Frame::Delta { id, text } => {
+            let call = active.get(&id).context("unsolicited delta")?;
+            ensure!((1..=8192).contains(&text.len()), "invalid delta");
+            call.deliver(Ok(Chunk::Text(text)))?;
+        }
+        Frame::Finished {
+            id,
+            tool,
+            usage,
+            replay_bytes,
+        } => {
+            let call = active.remove(&id).context("unsolicited completion")?;
+            call.dispatched.store(false, Ordering::Release);
+            if !call.authorized(db) {
+                call.deliver(Err(Problem::Revoked.into()))?;
+                return Ok(());
+            }
+            match (&call.replay_bytes, replay_bytes) {
+                (Some(total), Some(bytes)) if bytes <= 256 * 1024 => {
+                    total.store(bytes as usize, Ordering::Release)
+                }
+                (None, None) => (),
+                _ => bail!("unnegotiated replay"),
+            }
+            if let Some(counts) = usage {
+                call.deliver(Ok(Chunk::Usage(counts)))?;
+            }
+            if let Some(action) = tool {
+                call.deliver(Ok(Chunk::ToolJson(serde_json::to_string(&action)?)))?;
+            }
+            call.deliver(Ok(Chunk::Stop))?;
+        }
+        Frame::Failed { id, code } => {
+            let call = active.remove(&id).context("unsolicited failure")?;
+            call.dispatched.store(false, Ordering::Release);
+            call.deliver(match code {
+                ErrorCode::LimitReached => Ok(Chunk::Length),
+                ErrorCode::QuotaExhausted => Err(Problem::Quota.refused()),
+                ErrorCode::Busy => Err(Problem::Busy.refused()),
+                ErrorCode::Duplicate => Err(Problem::Duplicate.refused()),
+                ErrorCode::Revoked => Err(Problem::Revoked.refused()),
+                ErrorCode::SignInRequired => Err(Problem::SignInRequired.into()),
+                ErrorCode::ProfileUnavailable => Err(Problem::Unavailable.refused()),
+                ErrorCode::InvalidRequest | ErrorCode::InferenceFailed => {
+                    Err(Problem::InvalidResponse.into())
+                }
+            })?;
+        }
+        _ => bail!("unexpected provider frame"),
+    }
+    Ok(())
 }
 
 #[cfg(test)]

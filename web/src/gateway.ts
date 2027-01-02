@@ -1,5 +1,5 @@
 import type { Audit, Selection } from "./approvals.ts"
-import type { Account, Connect, Discovery, Frame, Library, Review, Route } from "./model"
+import type { Account, Agent, Connect, Discovery, Frame, Library, Review, Route } from "./model"
 
 interface Wasm {
   reserve(len: number): number
@@ -161,6 +161,7 @@ export function chatConnection(
         approval_version,
         approval_timeout_seconds,
         tool_call_limit,
+        allowDelegation,
       ) {
         const cmd = wire({
           ...(typeof message === "string"
@@ -171,6 +172,7 @@ export function chatConnection(
           approval_version,
           approval_timeout_seconds,
           tool_call_limit,
+          ...(allowDelegation && { allow_delegation: true }),
         })
         const response = image
           ? await api("image", new Blob([cmd, image]), {
@@ -262,15 +264,27 @@ export function chatConnection(
         check()
         return client<{ text: string }>({ ...input, data }).text
       },
+      async agents() {
+        // The parser binds this read to the open, authenticated session.
+        const input = { op: "agents" }
+        const data = await (await api("command", client<Command>(input).command)).text()
+        check()
+        return client<{ agents: Agent[] }>({ ...input, data }).agents
+      },
       async review(session) {
         const { proposal, verifiedUntil } = await fresh(session)
         return { ...client<Review>({ op: "review", ...proposal }), verifiedUntil }
       },
-      async action(session, approve) {
+      async action(session, approve, handoff) {
         const input =
           approve === undefined
             ? { op: "cancel" }
-            : { op: "decide", approve, ...(await fresh(session)).proposal }
+            : {
+                op: "decide",
+                approve,
+                ...(approve && handoff && { handoff }),
+                ...(await fresh(session)).proposal,
+              }
         const { command, revision } = client<Command>(input)
         await api("command", command, revision ? { "X-Symbiote-Revision": revision } : undefined)
       },

@@ -20,8 +20,8 @@ pub fn serve(
 ) -> anyhow::Result<()> {
     // Neither deserialization errors nor adapter errors are safe wire messages.
     let reply = match protocol::receive(&mut input) {
-        Ok(Some(request)) => respond(path, name, request, |text| {
-            protocol::send(&mut output, &Reply::Delta { text })
+        Ok(Some(request)) => respond(path, name, request, |reply| {
+            protocol::send(&mut output, &reply)
         }),
         _ => Err(ErrorCode::InvalidRequest),
     };
@@ -35,7 +35,7 @@ fn respond(
     path: &Path,
     name: &str,
     request: Request,
-    emit: impl FnMut(String) -> anyhow::Result<()>,
+    emit: impl FnMut(Reply) -> anyhow::Result<()>,
 ) -> Result<Reply, ErrorCode> {
     let model = ChatCompletions::shared(path, name).map_err(|_| ErrorCode::ProfileUnavailable)?;
     match request {
@@ -49,7 +49,7 @@ fn respond(
 fn prompt(
     provider: &dyn Provider,
     text: String,
-    emit: impl FnMut(String) -> anyhow::Result<()>,
+    mut emit: impl FnMut(Reply) -> anyhow::Result<()>,
 ) -> Result<Reply, ErrorCode> {
     let limits = provider.limits();
     let cancel = AtomicBool::new(false);
@@ -69,8 +69,26 @@ fn prompt(
         .fit(provider, limits.available_tokens(0))
         .map_err(|_| ErrorCode::InferenceFailed)?
         .ok_or(ErrorCode::LimitReached)?;
+    let mut queued = false;
+    let _permit = provider
+        .acquire(control, &mut || {
+            queued = true;
+            emit(Reply::Queued)
+        })
+        .map_err(|_| {
+            if control.stopped() {
+                ErrorCode::LimitReached
+            } else {
+                ErrorCode::ProfileUnavailable
+            }
+        })?;
     let mut usage = Usage::default();
-    infer(provider, &request, input, control, &mut usage, emit)?;
+    if queued {
+        emit(Reply::Started).map_err(|_| ErrorCode::InferenceFailed)?;
+    }
+    infer(provider, &request, input, control, &mut usage, |text| {
+        emit(Reply::Delta { text })
+    })?;
     Ok(Reply::Finished { usage })
 }
 
@@ -105,7 +123,7 @@ pub(crate) fn infer(
     input: u64,
     control: Control<'_>,
     usage: &mut Usage,
-    emit: impl FnMut(String) -> anyhow::Result<()>,
+    mut emit: impl FnMut(String) -> anyhow::Result<()>,
 ) -> Result<Completion, ErrorCode> {
     let start = Instant::now();
     let limits = provider.limits();
@@ -115,7 +133,10 @@ pub(crate) fn infer(
         ..Usage::default()
     };
     let mut completion = Completion::default();
-    let result = completion.read(provider, request, control, usage, emit);
+    let result = completion.read(provider, request, control, usage, |output| match output {
+        super::Output::Text(text) => emit(text),
+        _ => Ok(()),
+    });
     usage.estimated_output_tokens = estimate(completion.bytes);
     usage.elapsed_ms = start.elapsed().as_millis() as u64;
     if control.stopped()

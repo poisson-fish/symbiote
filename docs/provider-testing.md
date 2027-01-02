@@ -10,11 +10,16 @@ From the repository root, follow [Verify](../README.md#verify) with Linux, Docke
 cargo test --locked -p symbioted --no-default-features --features remote-provider --lib
 cargo test --locked -p symbioted --features remote-provider
 cargo build --locked --workspace --features symbioted/remote-provider
+SYMBIOTE_TUI=target/debug/symbiote python3 scripts/check-harness.py target/debug/symbioted
+python3 scripts/check-agent-load.py target/debug/symbioted
+python3 scripts/check-parallel.py target/debug/symbioted
 SYMBIOTE_TUI=target/debug/symbiote SYMBIOTE_PROVIDER=target/debug/symbioted \
   python3 scripts/check-provider.py target/debug/symbioted -v
 SYMBIOTE_TEST_PROVIDER=1 scripts/check-shared.sh
 scripts/check-phase7.sh
 ```
+
+Run the three agent checks in order on a machine with the local gateway port available. They use temporary SQLite state and a loopback streaming provider. The first checks file review, live concurrency limits, explicit authorization at zero, serial child sessions, parent cancellation, approval waits and the final response budget. The load check fills all 32 ordinary run slots, then verifies that every child can still complete. It also interrupts a review, restarts the gateway and checks that replaying the original request does no work. Both checks must pass before testing parallel execution. The third check holds two child requests open simultaneously, decides their approvals independently, resizes a live provider and exercises cancellation, restart and aggregate budget limits.
 
 The combined and separate builds use disposable service accounts, pinned certificates, paired terminals, two gateways and fresh worker roots. Both exercise a scripted loopback endpoint and a simulated hosted HTTPS endpoint. The split script also freezes A after approval, lets C commit using local consent and restarts A to check journal reconciliation. The fixture uses synthetic certificates to inspect actual gateway-to-worker frames. Never point the harness at a deployed gateway or its keys.
 

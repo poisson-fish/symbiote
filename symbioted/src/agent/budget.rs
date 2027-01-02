@@ -1,12 +1,243 @@
 //! Admission is based on rendered input, independently of transport framing.
 //! New actions must leave space to report their results.
 use super::*;
-use std::borrow::Cow;
+use std::{
+    borrow::Cow,
+    sync::{Arc, Mutex},
+};
 
 const ANSWER: &str = "\nNo more tools. Answer the user now using only the available evidence. \
     Summarize findings and unfinished work. Do not request or simulate calls, print tool markup \
     or promise further actions.";
 const MIN_REPLY: u64 = 128;
+
+// Every active run holds its next inference. Before offering tools, reserve
+// another inference for the answer and one dispatch. Thus two completions
+// arriving together cannot spend the same allowance. A queued or failed
+// admission returns its reservation without charging usage.
+struct Pool {
+    calls: u32,
+    tools: u32,
+    returned_tokens: u64,
+    child_cost: u64,
+}
+
+// A remote turn gets a disjoint part of this pool. Keep zero distinct from
+// "unlimited" on the wire, in particular for the last tool in a chain.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Allowance {
+    calls: u32,
+    tools: u32,
+    tokens: u64,
+}
+
+impl Allowance {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!(self.calls > 0 && self.tokens > 0, "empty allowance");
+        Ok(())
+    }
+}
+
+pub(crate) struct Budget {
+    pool: Arc<Mutex<Pool>>,
+    calls: u32,
+    tool: bool,
+    tokens: u64,
+    spent: u64,
+    pub(crate) deadline: Instant,
+    reserve: u64,
+    child: bool,
+    shares: u32,
+}
+
+impl Drop for Budget {
+    fn drop(&mut self) {
+        let mut pool = self.pool.lock().unwrap();
+        pool.calls += self.calls;
+        pool.tools += u32::from(self.tool);
+        if self.child {
+            pool.returned_tokens += self.tokens;
+            pool.child_cost = pool.child_cost.saturating_add(self.spent);
+        }
+    }
+}
+
+impl Budget {
+    pub(crate) fn new(limits: Limits, tools: u32) -> Self {
+        Self {
+            pool: Arc::new(Mutex::new(Pool {
+                calls: limits.steps.map_or(u32::MAX, |s| s.get()) - 1,
+                tools: if tools == 0 { u32::MAX } else { tools },
+                returned_tokens: 0,
+                child_cost: 0,
+            })),
+            calls: 1,
+            tool: false,
+            tokens: limits.run_tokens.unwrap_or(u64::MAX),
+            spent: 0,
+            deadline: Instant::now() + Duration::from_secs(limits.seconds),
+            reserve: 0,
+            child: false,
+            shares: 1,
+        }
+    }
+
+    // Assume the full allowance was spent once it leaves the gateway. Only
+    // a final, validated receipt from the original stream can return credit.
+    pub(crate) fn lend(&mut self) -> Allowance {
+        let mut pool = self.pool.lock().unwrap();
+        let calls = pool.calls / self.shares;
+        let tools = pool.tools / self.shares;
+        pool.calls -= calls;
+        pool.tools -= tools;
+        let grant = Allowance {
+            calls: calls + std::mem::take(&mut self.calls),
+            tools,
+            tokens: std::mem::take(&mut self.tokens),
+        };
+        self.spent = 0;
+        grant
+    }
+
+    pub(crate) fn receive(grant: Allowance, limits: Limits, deadline: Instant) -> Self {
+        debug_assert!(grant.validate().is_ok());
+        let mut budget = Self::new(limits, grant.tools);
+        budget.child = true;
+        budget.tokens = budget.tokens.min(grant.tokens);
+        budget.deadline = budget.deadline.min(deadline);
+        {
+            let mut pool = budget.pool.lock().unwrap();
+            pool.calls = pool.calls.min(grant.calls - 1);
+            pool.tools = grant.tools;
+        }
+        budget
+    }
+
+    // Only an isolated destination budget can issue a receipt. A destination
+    // provider may have imposed tighter limits since the parent's admission.
+    pub(crate) fn unused(&self) -> Allowance {
+        let pool = self.pool.lock().unwrap();
+        Allowance {
+            calls: self.calls + pool.calls,
+            tools: u32::from(self.tool) + pool.tools,
+            tokens: self.remaining(),
+        }
+    }
+
+    pub(crate) fn settle(&mut self, grant: Allowance, unused: Allowance) -> Result<()> {
+        ensure!(
+            unused.calls <= grant.calls
+                && unused.tools <= grant.tools
+                && unused.tokens <= grant.tokens,
+            "invalid receipt"
+        );
+        let mut pool = self.pool.lock().unwrap();
+        pool.calls += unused.calls;
+        pool.tools += unused.tools;
+        self.tokens = unused.tokens;
+        Ok(())
+    }
+
+    fn reclaim(&mut self) {
+        let mut pool = self.pool.lock().unwrap();
+        self.tokens += std::mem::take(&mut pool.returned_tokens);
+        self.spent = self
+            .spent
+            .saturating_add(std::mem::take(&mut pool.child_cost));
+    }
+
+    pub(super) fn prepare_step(&mut self) {
+        if !self.child {
+            self.reclaim();
+        }
+        let mut pool = self.pool.lock().unwrap();
+        if self.calls == 1 && pool.calls > 0 {
+            pool.calls -= 1;
+            self.calls += 1;
+        }
+        if !self.tool && self.calls > 1 && pool.tools > 0 {
+            pool.tools -= 1;
+            self.tool = true;
+        }
+    }
+
+    pub(super) fn last_call(&self) -> bool {
+        self.calls <= 1
+    }
+    pub(super) fn only_answer_left(&self) -> bool {
+        self.last_call() && self.pool.lock().unwrap().calls == 0
+    }
+    pub(super) fn tools_exhausted(&self) -> bool {
+        !self.tool && (!self.last_call() || self.pool.lock().unwrap().tools == 0)
+    }
+    pub(super) fn remaining(&self) -> u64 {
+        self.tokens.saturating_sub(self.spent)
+    }
+    pub(super) fn charge(&mut self, cost: u64) {
+        self.calls -= 1;
+        self.spent = self.spent.saturating_add(cost);
+    }
+    pub(super) fn exceeded(&self) -> bool {
+        self.spent > self.tokens
+    }
+    pub(super) fn dispatch(&mut self, reserve: u64) {
+        self.tool = false;
+        self.reserve = reserve;
+    }
+
+    // A serial child borrows everything except the parent's final answer.
+    // Parallel requests need disjoint token windows even before usage arrives.
+    // Prefer running inline when the parent cannot afford a wait and an answer.
+    pub(crate) fn child(&mut self, parallel_slots: usize) -> Option<(Self, bool)> {
+        if self.child {
+            return None;
+        }
+        self.reclaim();
+        let time = self.deadline.saturating_duration_since(Instant::now());
+        let deadline = self.deadline - (time / 4).min(Duration::from_secs(5));
+        let mut pool = self.pool.lock().unwrap();
+        let available = self.remaining().saturating_sub(self.reserve);
+        if pool.calls == 0 || available == 0 || deadline <= Instant::now() {
+            return None;
+        }
+        pool.calls -= 1;
+        let parallel =
+            parallel_slots > 0 && pool.calls > 0 && pool.tools > 0 && available > self.reserve;
+        let tokens = if parallel {
+            // Guarantee the parent a continuation even if its child requests
+            // several tools before the parent gets scheduled again.
+            pool.calls -= 1;
+            pool.tools -= 1;
+            self.calls += 1;
+            self.tool = true;
+            (available / (parallel_slots as u64 + 1))
+                .max(self.reserve)
+                .min(available / 2)
+        } else {
+            available
+        };
+        self.tokens -= tokens;
+        Some((
+            Self {
+                pool: self.pool.clone(),
+                calls: 1,
+                tool: false,
+                tokens,
+                spent: 0,
+                deadline,
+                reserve: 0,
+                child: true,
+                shares: if parallel {
+                    parallel_slots as u32 + 1
+                } else {
+                    1
+                },
+            },
+            parallel,
+        ))
+    }
+}
 
 // Use the worker's existing partial-preview representation. Keep every
 // action, vendor continuation, result type and first row. In particular,
@@ -19,7 +250,17 @@ fn shorten(result: &mut ToolResult) {
         }
     }
     match result {
-        ToolResult::Read { lines, truncated } => first(lines, truncated),
+        ToolResult::Read {
+            lines,
+            truncated,
+            end,
+            next_start,
+            ..
+        } if lines.len() > 1 => {
+            *next_start = Some(lines[1].number);
+            *end = Some(lines[0].number);
+            first(lines, truncated);
+        }
         ToolResult::Grep { hits, truncated } => first(hits, truncated),
         ToolResult::List { entries, truncated } => first(entries, truncated),
         _ => (),
@@ -213,15 +454,15 @@ fn fit_reply(
 // Guard against a model consuming more of the remaining budget than expected
 // before requesting a consequential action. Size the exact proposed arguments
 // and a worst-case escaped result. This projection is never sent or journaled.
-pub(super) fn can_report(
+pub(super) fn report_reserve(
     provider: &dyn Provider,
     request: &ModelRequest,
     action: &Tool,
     available: u64,
-) -> Result<bool> {
+) -> Result<Option<u64>> {
     let mut projected = request.clone();
     let result = match action {
-        Tool::Create { .. } | Tool::Patch { .. } => ToolResult::Applied,
+        Tool::Create { .. } | Tool::EditLines { .. } | Tool::Patch { .. } => ToolResult::Applied,
         Tool::EditPrompt { .. } => ToolResult::PromptEdit { pending: false },
         // Reads have no side effects. Forecast the envelope itself and
         // measure the actual preview on return, even on small local models.
@@ -237,7 +478,7 @@ pub(super) fn can_report(
         action: action.clone(),
         result,
     });
-    Ok(answer(provider, &mut projected, available)?.is_some())
+    Ok(answer(provider, &mut projected, available)?.map(|input| input + MIN_REPLY))
 }
 
 #[cfg(test)]
@@ -245,6 +486,113 @@ mod tests {
     use super::*;
     use crate::protocol::SourceLine;
     use serde_json::json;
+
+    fn delegated() -> Budget {
+        let mut parent = Budget::new(
+            Limits {
+                run_tokens: Some(8_000),
+                steps: std::num::NonZeroU32::new(8),
+                ..Default::default()
+            },
+            5,
+        );
+        parent.prepare_step();
+        parent.charge(500);
+        parent.dispatch(1_500);
+        parent
+    }
+
+    #[test]
+    fn remote_allowance_is_disjoint_and_only_confirmed_credit_returns() -> Result<()> {
+        let mut parent = delegated();
+        let (mut child, parallel) = parent.child(0).unwrap();
+        assert!(!parallel);
+        let grant = child.lend();
+        assert_eq!(
+            grant,
+            Allowance {
+                calls: 6,
+                tools: 4,
+                tokens: 6_000
+            }
+        );
+        assert_eq!(parent.remaining(), 1_500);
+        assert!(parent.only_answer_left());
+        let mut destination = Budget::receive(grant, Limits::default(), child.deadline);
+        assert!(destination.child(1).is_none());
+        destination.prepare_step();
+        destination.charge(640);
+        destination.dispatch(200);
+        destination.prepare_step();
+        destination.charge(360);
+        let unused = destination.unused();
+        assert_eq!(
+            unused,
+            Allowance {
+                calls: 4,
+                tools: 3,
+                tokens: 5_000
+            }
+        );
+        for forged in [
+            Allowance { calls: 7, ..unused },
+            Allowance { tools: 5, ..unused },
+            Allowance {
+                tokens: 6_001,
+                ..unused
+            },
+        ] {
+            assert!(child.settle(grant, forged).is_err());
+        }
+        child.settle(grant, unused)?;
+        drop(child);
+        parent.reclaim();
+        assert_eq!(
+            parent.unused(),
+            Allowance {
+                calls: 5,
+                tools: 3,
+                tokens: 6_500
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn disconnected_turn_never_returns_unconfirmed_budget_or_spends_the_answer() {
+        for slots in [0, 2] {
+            let mut parent = delegated();
+            let (mut child, parallel) = parent.child(slots).unwrap();
+            let grant = child.lend();
+            drop(child);
+            parent.reclaim();
+            let current = parent.unused();
+            assert_eq!(current.calls + grant.calls, 7);
+            assert_eq!(current.tools + grant.tools, 4);
+            assert_eq!(current.tokens + grant.tokens, 7_500);
+            assert!(current.calls >= 1 && current.tokens >= 1_500);
+            if parallel {
+                assert!(current.tools >= 1 && current.calls >= 2);
+            } else {
+                assert!(parent.only_answer_left());
+            }
+        }
+    }
+
+    #[test]
+    fn zero_transferred_tools_never_means_unlimited() {
+        let grant = Allowance {
+            calls: 4,
+            tools: 0,
+            tokens: 1500,
+        };
+        assert!(Allowance { calls: 0, ..grant }.validate().is_err());
+        assert!(Allowance { tokens: 0, ..grant }.validate().is_err());
+        let mut destination = Budget::receive(grant, Limits::default(), Instant::now());
+        destination.prepare_step();
+        assert!(destination.tools_exhausted());
+        assert_eq!(destination.unused(), grant);
+    }
 
     fn example() -> Result<ModelRequest> {
         Ok(serde_json::from_value(json!({
@@ -283,6 +631,10 @@ mod tests {
                 count: 1,
             },
             result: ToolResult::Read {
+                revision: None,
+                start: None,
+                end: None,
+                next_start: None,
                 lines: vec![SourceLine {
                     number,
                     text: text.to_owned(),
@@ -339,8 +691,8 @@ mod tests {
             before: "old".into(),
             after: "new".into(),
         };
-        assert!(!can_report(&model, &request, &patch, 1)?);
-        assert!(can_report(&model, &request, &patch, 1024)?);
+        assert!(report_reserve(&model, &request, &patch, 1)?.is_none());
+        assert!(report_reserve(&model, &request, &patch, 1024)?.is_some());
         request.observations = vec![
             read(1, &"x".repeat(1800)),
             Observation {

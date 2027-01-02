@@ -115,6 +115,7 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
 
     def send(text):
         page.locator("#prompt:enabled").fill(text)
+        expect(page.get_by_role("button", name="Send message", exact=True)).to_be_enabled()
         page.press("#prompt", "Enter")
 
     # Hold back the next inference while checking that earlier text and
@@ -240,6 +241,13 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
     expect(records.first).to_contain_text("Auto-approved")
     expect(records.nth(2)).to_contain_text("Denied")
     assert "printf hidden" not in page.locator("#timeline").text_content()
+    activity = timeline.locator("details.activity").filter(has_text="✓ Edited").last
+    activity.locator(":scope > summary").click()
+    diff = activity.locator("details").filter(has_text="✓ Edited")
+    diff.locator("summary").click()
+    expect(diff.locator("pre")).to_contain_text("+private-reviewed-change")
+    diff.locator("summary").click()
+    expect(diff.locator("pre")).to_have_count(0)
     assert pick.input_value() == "Restricted"
     print("PASS cross-tab switch, automatic and reviewed patches, denied command and redacted replay")
     pick.select_option(value="Read Only")
@@ -444,3 +452,84 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         assert not db.execute(f"SELECT 1 FROM {table} WHERE session=?", (session,)).fetchone()
     assert db.execute("SELECT count(*) FROM runs WHERE session=?", (session,)).fetchone() == (5,)
     print("PASS archive, restore, cancel deletion and delete across tabs with quota records intact")
+
+    # A prompt is not consent. The separate edit control applies to that
+    # revision only. Exercise the real parser, browser, gateway and worker.
+    peer.close()
+    page.click("#model")
+    page.locator("dialog .option").filter(has_text="one via gateway").click()
+    pick.select_option(value="Restricted")
+    delegate = page.locator("#allow-delegation")
+    expect(delegate).not_to_be_checked()
+    server.replies.put(provider["text"]("Ordinary response"))
+    send("Please spawn_agent and allow_delegation")
+    expect(messages.last).to_have_text("Ordinary response")
+
+    def can_spawn():
+        tools = json.loads(server.requests[-1][0]).get("tools", [])
+        return any(t["function"]["name"] == "spawn_agent" for t in tools)
+
+    assert not can_spawn()
+    edit.last.click()
+    page.locator("#edit-allow-delegation").check()
+    server.replies.put(provider["text"]("Revised with delegation enabled"))
+    save.click()
+    expect(messages.last).to_have_text("Revised with delegation enabled")
+    assert can_spawn()
+    expect(delegate).not_to_be_checked()
+    server.replies.put(provider["text"]("Ordinary again"))
+    send("another message")
+    expect(messages.last).to_have_text("Ordinary again")
+    assert not can_spawn()
+
+    def delegate_patch():
+        server.replies.put(provider["tool"]("spawn_agent", json.dumps(dict(task="Update the fixture"))))
+        server.replies.put(provider["tool"]("patch", json.dumps(
+            dict(path=fixture.name, before=fixture.read_text(), after="delegated patch"))))
+        delegate.check()
+        send("request a reviewed change")
+        pending = page.locator('button[data-agent][data-state="approval"]')
+        expect(pending).to_have_count(1)
+        expect(page.locator("#subagents-toggle")).to_contain_text("1 approval required")
+        expect(timeline.locator(".activity > summary").last).to_contain_text("Subagent needs approval")
+        if page.locator("#subagents-toggle").get_attribute("aria-expanded") == "false":
+            page.click("#subagents-toggle")
+        expect(pending).to_contain_text("Update the fixture")
+        pending.click()
+        expect(page.locator("#detail")).to_contain_text("delegated patch")
+        expect(delegate).to_have_count(0)
+        expect(pick).to_have_count(0)
+        assert not can_spawn()
+
+    page.set_viewport_size(dict(width=375, height=800))
+    delegate_patch()
+    assert page.evaluate("document.documentElement.scrollWidth<=innerWidth")
+    expect(page.locator("#allow")).to_be_in_viewport()
+    page.click("#cancel")
+    expect(page.locator("#review")).to_have_count(0)
+    server.replies.put(provider["text"]("Agent stopped"))
+    page.click("#back-to-parent")
+    expect(messages.last).to_have_text("Agent stopped")
+    expect(page.locator('[data-state="cancelled"]')).to_have_count(1)
+    assert fixture.read_text() == "private-reviewed-change"
+    expect(delegate).not_to_be_checked()
+    delegate_patch()
+    server.replies.put(provider["text"]("Child changed the file"))
+    server.replies.put(provider["text"]("Parent resumed"))
+    page.click("#allow")
+    expect(messages.last).to_have_text("Child changed the file")
+    assert fixture.read_text() == "delegated patch"
+    server.replies.put(provider["text"]("Child followed up"))
+    send("one more instruction")
+    expect(messages.last).to_have_text("Child followed up")
+    assert not can_spawn()
+    page.click("#back-to-parent")
+    expect(messages.last).to_have_text("Parent resumed")
+    expect(delegate).not_to_be_checked()
+    page.reload()
+    expect(messages.last).to_have_text("Parent resumed")
+    page.click("#subagents-toggle")
+    expect(page.locator('[data-state="complete"]')).to_contain_text("Child followed up")
+    expect(page.locator('[data-state="cancelled"]')).to_have_count(1)
+    expect(timeline).not_to_contain_text("one more instruction")
+    print("PASS explicit send and edit, child approval, cancellation, follow-up, parent return and reload")

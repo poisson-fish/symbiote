@@ -52,8 +52,14 @@ impl Tool {
             Self::WebSearch { .. } | Self::FetchPage { .. } | Self::Browser { .. } => {
                 Effect::Disclose
             }
-            Self::EditPrompt { .. } | Self::Create { .. } | Self::Patch { .. } => Effect::Write,
-            Self::PowerShell { .. }
+            Self::EditPrompt { .. }
+            | Self::Create { .. }
+            | Self::EditLines { .. }
+            | Self::Patch { .. } => Effect::Write,
+            Self::SpawnAgent { .. }
+            | Self::SendAgentMessage { .. }
+            | Self::CancelAgent { .. }
+            | Self::PowerShell { .. }
             | Self::Shell { .. }
             | Self::Sandbox { .. }
             | Self::Test { .. } => Effect::Execute,
@@ -63,6 +69,13 @@ impl Tool {
 
     pub fn name(&self) -> &'static str {
         match self {
+            Self::ListWorkers {} => "list_workers",
+            Self::InspectWorker { .. } => "inspect_worker",
+            Self::SpawnAgent { .. } => "spawn_agent",
+            Self::AgentStatus { .. } => "agent_status",
+            Self::SendAgentMessage { .. } => "send_agent_message",
+            Self::WaitAgent { .. } => "wait_agent",
+            Self::CancelAgent { .. } => "cancel_agent",
             Self::EditPrompt { .. } => "edit_prompt",
             Self::WebSearch { .. } => "web_search",
             Self::FetchPage { .. } => "fetch_page",
@@ -73,6 +86,7 @@ impl Tool {
             Self::Read { .. } => "read",
             Self::Range { .. } => "range",
             Self::Create { .. } => "create",
+            Self::EditLines { .. } => "edit_lines",
             Self::Patch { .. } => "patch",
             Self::Test { .. } => "test",
             Self::PowerShell { .. } => "powershell",

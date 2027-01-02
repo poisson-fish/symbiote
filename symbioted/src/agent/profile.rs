@@ -1,6 +1,6 @@
 //! Direct gateways and the provider role resolve credentials and pin endpoints locally.
 pub(crate) use super::replay::ReplayStore;
-use super::{Chunk, Control, Limits, LiveStream, ModelRequest, Provider, Stream};
+use super::{Chunk, Control, Limits, LiveStream, ModelRequest, Provider, Stream, scheduler::Queue};
 use super::{
     anthropic,
     replay::{self, Continuation},
@@ -37,6 +37,7 @@ struct Profile {
     model: String,
     features: Vec<Feature>,
     context_tokens: u64,
+    max_concurrent_requests: Option<u8>,
     secret_file: Option<PathBuf>,
     ca_file: Option<PathBuf>,
     #[serde(default)]
@@ -45,6 +46,9 @@ struct Profile {
 
 #[derive(Clone)]
 pub struct ChatCompletions {
+    queue: Option<Queue>,
+    #[cfg(feature = "remote-provider")]
+    pub(crate) explicit_max: Option<u8>,
     replay: Option<ReplayStore>,
     #[cfg(feature = "remote-provider")]
     pub(crate) image: Option<std::sync::Arc<[u8]>>,
@@ -138,9 +142,34 @@ fn http(builder: reqwest::ClientBuilder) -> Result<Client> {
 }
 
 impl ChatCompletions {
+    // A handoff is the only reason to probe. Use this profile's own transport
+    // and trust policy, without a prompt, a credential or an inference POST.
+    // POST-only endpoints commonly reject HEAD with 405 or 501.
+    #[cfg(feature = "gateway")]
+    pub(crate) async fn reachable(&self) -> bool {
+        self.client
+            .head(&self.endpoint)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .is_ok_and(|res| {
+                let status = res.status();
+                status.as_u16() == 501
+                    || (!status.is_server_error() && !matches!(status.as_u16(), 408 | 429))
+            })
+    }
+
     #[cfg(any(feature = "gateway", feature = "remote-provider"))]
     pub(crate) fn set_replay(&mut self, replay: ReplayStore) {
         self.replay = Some(replay);
+    }
+
+    pub(crate) fn schedule(
+        &mut self,
+        source: &Path,
+        limit: impl Fn() -> Result<u8> + Send + Sync + 'static,
+    ) {
+        self.queue = Some(Queue::new(source, &self.profile.name, limit));
     }
 
     fn render(&self, request: &ModelRequest, png: Option<&str>) -> Result<Vec<u8>> {
@@ -171,8 +200,12 @@ impl ChatCompletions {
             outbound: Outbound::PromptOnly,
             features: vec![],
             context_tokens: limits.context_tokens,
+            max_concurrent_requests: 0,
         };
         Ok(Self {
+            queue: None,
+            #[cfg(feature = "remote-provider")]
+            explicit_max: None,
             replay: None,
             #[cfg(feature = "remote-provider")]
             image: None,
@@ -212,7 +245,21 @@ impl ChatCompletions {
             serde_json::from_slice(&private_file(path, workspace, 64 * 1024)?)
                 .map_err(|_| anyhow::anyhow!("invalid profile configuration"))?;
         let config = profiles.remove(name).context("unknown profile")?;
-        Self::configured(config, name, workspace, None)
+        let mut model = Self::configured(config, name, workspace, None)?;
+        let source = path.canonicalize()?;
+        let path = source.clone();
+        let name = name.to_string();
+        let workspace = workspace.map(Path::to_owned);
+        model.schedule(&source, move || {
+            let profiles: BTreeMap<String, Profile> =
+                serde_json::from_slice(&private_file(&path, workspace.as_deref(), 64 * 1024)?)?;
+            Ok(profiles
+                .get(&name)
+                .context("profile removed")?
+                .max_concurrent_requests
+                .unwrap_or(0))
+        });
+        Ok(model)
     }
 
     // Only the paired provider role can construct this adapter. Sign-in is
@@ -240,6 +287,7 @@ impl ChatCompletions {
             destination: Destination::Local,
             outbound: Outbound::PromptOnly,
             context_tokens,
+            max_concurrent_requests: None,
             limits,
             tailnet_ip: None,
             ca_file: None,
@@ -345,6 +393,11 @@ impl ChatCompletions {
             "grep requires read and create requires patch"
         );
         config.limits.validate(config.context_tokens)?;
+        let max_concurrent_requests = config.max_concurrent_requests.unwrap_or(0);
+        ensure!(
+            max_concurrent_requests <= 32,
+            "maximum concurrent requests must be 0–32"
+        );
         let key = config
             .secret_file
             .as_deref()
@@ -407,6 +460,9 @@ impl ChatCompletions {
             None => scope,
         };
         Ok(Self {
+            queue: None,
+            #[cfg(feature = "remote-provider")]
+            explicit_max: config.max_concurrent_requests,
             replay: None,
             #[cfg(feature = "remote-provider")]
             trust_anchor: config.ca_file.zip(trust),
@@ -421,6 +477,7 @@ impl ChatCompletions {
                 outbound: config.outbound,
                 features: config.features,
                 context_tokens: config.context_tokens,
+                max_concurrent_requests,
             },
             endpoint: config.endpoint,
             limits: config.limits,
@@ -456,7 +513,13 @@ fn result_content(observation: &super::Observation) -> Result<String> {
         v["next_offset"] = json!(*offset as usize + text.len());
         return Ok(v.to_string());
     }
-    if let ToolResult::Read { lines, truncated } = &observation.result
+    if let ToolResult::Read {
+        lines,
+        truncated,
+        revision,
+        next_start,
+        ..
+    } = &observation.result
         && let Some(first) = lines.first()
         && lines
             .iter()
@@ -464,7 +527,13 @@ fn result_content(observation: &super::Observation) -> Result<String> {
             .all(|(i, row)| first.number.checked_add(i as u32) == Some(row.number))
     {
         let texts: Vec<_> = lines.iter().map(|row| &row.text).collect();
-        return Ok(json!({"start":first.number, "lines":texts, "truncated":truncated}).to_string());
+        let mut page = json!({"start":first.number, "lines":texts, "truncated":truncated});
+        if let Some(revision) = revision {
+            page["revision"] = json!(revision);
+            page["end"] = json!(lines.last().unwrap().number);
+            page["next_start"] = json!(next_start);
+        }
+        return Ok(page.to_string());
     }
     Ok(raw)
 }
@@ -517,6 +586,11 @@ impl PublicProfile {
                 names.push("grep");
             }
         }
+        for &name in crate::protocol::AGENT_TOOLS {
+            if worker.is_none_or(|w| w.gateway_tool(name)) {
+                names.push(name);
+            }
+        }
         if worker.is_none_or(|w| w.gateway_tool("edit_prompt")) {
             names.push("edit_prompt");
         }
@@ -524,6 +598,11 @@ impl PublicProfile {
             && worker.is_none_or(|w| w.supports(Effect::Write))
         {
             names.push("patch");
+            if names.contains(&"read")
+                && worker.is_none_or(|w| w.file_tool("edit_lines") && w.allows_tool("read"))
+            {
+                names.push("edit_lines");
+            }
             if self.features.contains(&Feature::Create)
                 && worker.is_none_or(|w| w.file_tool("create"))
             {
@@ -700,6 +779,32 @@ fn schema(name: &str) -> Value {
     let s = json!({"type":"string"});
     let n = json!({"type":"integer","minimum":1});
     let (description, props) = match name {
+        "list_workers" => ("List eligible workspaces for delegation.", json!({})),
+        "inspect_worker" => (
+            "Query permitted information about a listed worker.",
+            json!({"worker":s}),
+        ),
+        "spawn_agent" => (
+            "Delegate a focused task. Omit worker for this workspace. For remote review use a listed nexus/<machine>/<binding> or nexus/<machine> with new_folder (parent relative to browse root, empty for root). Default read-only. Suggest patch only for edits, test only for isolated tests. Keep the session ID.",
+            json!({"task":{"type":"string","maxLength":4096},"worker":s,
+                "new_folder":{"type":"object","additionalProperties":false,"required":["name"],
+                    "properties":{"parent":{"type":"string","maxLength":512},"name":{"type":"string","maxLength":80},"label":{"type":"string","maxLength":80}}},
+                "permissions":{"type":"object","additionalProperties":false,
+                    "properties":{"patch":{"type":"boolean"},"test":{"type":"boolean"}}}}),
+        ),
+        "agent_status" => (
+            "Check a child session's status and latest result.",
+            json!({"session":s}),
+        ),
+        "send_agent_message" => (
+            "Continue a child conversation with a focused instruction.",
+            json!({"session":s,"message":{"type":"string","maxLength":4096}}),
+        ),
+        "wait_agent" => (
+            "Wait for the listed child sessions without polling.",
+            json!({"sessions":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":true,"items":s}}),
+        ),
+        "cancel_agent" => ("Stop a child session's current task.", json!({"session":s})),
         "edit_prompt" => (
             "Replace your future reply style preferences for this workspace. Give a short reason. May require owner review.",
             json!({"preferences":{"type":"array","minItems":1,"maxItems":6,"uniqueItems":true,
@@ -718,7 +823,7 @@ fn schema(name: &str) -> Value {
             json!({"path":s,"query":s}),
         ),
         "read" => (
-            "Read up to 32 lines, starting at line 1 or later.",
+            "Read 1-32 lines. Lines are numbered consecutively from start. Use next_start to continue. Save revision for edit_lines.",
             json!({"path":s,"start":n,"count":{"type":"integer","minimum":1,"maximum":32}}),
         ),
         "web_search" => (
@@ -736,6 +841,12 @@ fn schema(name: &str) -> Value {
         "create" => (
             "Propose a new UTF-8 file (up to 3072 bytes) in an existing directory. Never overwrites. Requires review.",
             json!({"path":s,"content":{"type":"string","maxLength":3072}}),
+        ),
+        "edit_lines" => (
+            "Atomically edit original lines at a read revision. Each start is one-based. Replace count lines with lines (no newline characters), [] deletes. Count 0 inserts before start or at EOF+1. No overlaps or duplicate starts. Up to 3072 bytes including line separators.",
+            json!({"path":s,"revision":s,"edits":{"type":"array","minItems":1,"maxItems":32,
+                "items":{"type":"object","properties":{"start":n,"count":{"type":"integer","minimum":0},
+                "lines":{"type":"array","items":s}},"required":["start","count","lines"],"additionalProperties":false}}}),
         ),
         "patch" => (
             "Propose replacing one unique exact substring in an existing file. Owner approval required.",
@@ -765,12 +876,36 @@ fn schema(name: &str) -> Value {
         ),
         _ => unreachable!(),
     };
-    let required = props.as_object().unwrap().keys().collect::<Vec<_>>();
+    let required = props
+        .as_object()
+        .unwrap()
+        .keys()
+        .filter(|k| name != "spawn_agent" || *k == "task")
+        .collect::<Vec<_>>();
     json!({"type":"function","function":{"name":name,"description":description,
         "parameters":{"type":"object","properties":props,"required":required,"additionalProperties":false}}})
 }
 
 impl Provider for ChatCompletions {
+    fn max_concurrent_requests(&self) -> u8 {
+        self.queue
+            .as_ref()
+            .map_or(self.profile.max_concurrent_requests, |q| {
+                q.setting().unwrap_or(0)
+            })
+    }
+
+    fn acquire(
+        &self,
+        control: Control<'_>,
+        queued: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Option<super::InferencePermit>> {
+        self.queue
+            .as_ref()
+            .map(|q| q.acquire(control, queued))
+            .transpose()
+    }
+
     #[cfg(feature = "gateway")]
     fn for_run(&self) -> Option<Box<dyn Provider>> {
         let mut scoped = self.clone();
@@ -1064,7 +1199,7 @@ mod replay_tests {
                     ..Continuation::default()
                 };
                 store.record(target, step, raw, metadata, native)?;
-                assert!(super::super::budget::can_report(&model, &r, &action, 4096)?);
+                assert!(super::super::budget::report_reserve(&model, &r, &action, 4096)?.is_some());
                 r.observations.push(Observation {
                     action: action.clone(),
                     result: ToolResult::Denied,
@@ -1174,6 +1309,10 @@ mod replay_tests {
                 count: 2,
             },
             result: ToolResult::Read {
+                revision: None,
+                start: None,
+                end: None,
+                next_start: None,
                 lines,
                 truncated: true,
             },

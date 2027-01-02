@@ -78,6 +78,12 @@ jobs:
           python3 scripts/check-setup.py target/debug/symbioted
           SYMBIOTE_TUI=target/debug/symbiote SYMBIOTE_PROVIDER=target/debug/symbioted \
             python3 scripts/check-provider.py target/debug/symbioted -v
+      - name: Require single-slot delegation and recovery before parallel checks
+        run: |
+          SYMBIOTE_TUI=target/debug/symbiote python3 scripts/check-harness.py target/debug/symbioted
+          python3 scripts/check-agent-load.py target/debug/symbioted
+      - name: Exercise parallel children, approvals, cancellation and resizing
+        run: python3 scripts/check-parallel.py target/debug/symbioted
       # These three fixtures need Bubblewrap mounts in a nested user namespace.
       # Only the containers that opt in use this profile on the ephemeral VM.
       - name: Load the test container AppArmor profile
