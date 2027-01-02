@@ -61,6 +61,31 @@ fn approvals_respect_every_limit_and_never_automate_edits() {
     );
 }
 
+#[test]
+fn web_failure_notices_include_only_sanitized_categories() {
+    let call = CallId::random();
+    let usage = Usage::default();
+    let progress = ToolProgress::Web(call);
+    assert_eq!(
+        progress.failure_notice(&usage, Some(egress::Failure::ResponseTooLarge)),
+        format!(
+            "The outcome of web request {call} is unknown (response exceeded 4 MiB limit). Check the destination before retrying."
+        )
+    );
+    assert_eq!(
+        progress.failure_notice(&usage, Some(egress::Failure::HttpStatus(429))),
+        format!(
+            "The outcome of web request {call} is unknown (HTTP 429 rate limited). Check the destination before retrying."
+        )
+    );
+    assert_eq!(
+        progress.failure_notice(&usage, None),
+        format!(
+            "The outcome of web request {call} is unknown. Check the destination before retrying."
+        )
+    );
+}
+
 struct Pending {
     call: CallId,
     action: Action,
@@ -87,7 +112,18 @@ enum ToolProgress {
 }
 
 impl ToolProgress {
-    fn failure_notice(&self, usage: &Usage) -> String {
+    fn stage(&self) -> &'static str {
+        match self {
+            Self::None => "model",
+            Self::Preparing => "tool_prepare",
+            Self::Reading => "workspace_read",
+            Self::Worker(_) => "worker_action",
+            Self::Web(_) => "web_request",
+            Self::Returned => "post_tool",
+        }
+    }
+
+    fn failure_notice(&self, usage: &Usage, web_failure: Option<egress::Failure>) -> String {
         match self {
             Self::None if usage.model_calls == 0 => {
                 "The turn stopped before contacting the model. No tool ran.".into()
@@ -104,9 +140,14 @@ impl ToolProgress {
             Self::Worker(call) => format!(
                 "The outcome of worker action {call} is unknown. Check the worker and gateway outcomes before retrying."
             ),
-            Self::Web(call) => format!(
-                "The outcome of web request {call} is unknown. Check the destination before retrying."
-            ),
+            Self::Web(call) => match web_failure {
+                Some(failure) => format!(
+                    "The outcome of web request {call} is unknown ({failure}). Check the destination before retrying."
+                ),
+                None => format!(
+                    "The outcome of web request {call} is unknown. Check the destination before retrying."
+                ),
+            },
             Self::Returned => {
                 "The turn stopped after a tool returned a result. Check the result before repeating the action.".into()
             }
@@ -486,14 +527,28 @@ pub(super) fn submit(
         } else if run.cancel.load(Ordering::Acquire) {
             Finish::Cancelled
         } else {
-            result.unwrap_or(Finish::Failed)
+            result.as_ref().copied().unwrap_or(Finish::Failed)
         };
         usage.elapsed_ms = start.elapsed().as_millis() as u64;
         if reason == Finish::Failed && problem.is_none() {
+            let web_failure = result
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<egress::Failure>())
+                .copied();
+            if let Some(failure) = web_failure {
+                eprintln!(
+                    "Shared run {} web request failed: {}",
+                    run.run,
+                    failure.code()
+                );
+            } else {
+                eprintln!("Shared run {} failed during {}", run.run, progress.stage());
+            }
             let _ = store.append(
                 run.run,
                 EventKind::Notice {
-                    message: progress.failure_notice(&usage),
+                    message: progress.failure_notice(&usage, web_failure),
                 },
             );
         }

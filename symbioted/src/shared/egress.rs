@@ -9,6 +9,77 @@ use std::{
     time::Instant,
 };
 
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const SEARCH_COUNT: u8 = 8;
+
+// Only fixed, credential-free categories cross into notices and gateway logs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Failure {
+    Credential,
+    Destination,
+    Dns,
+    Connect,
+    Timeout,
+    Transport,
+    Redirect,
+    HttpStatus(u16),
+    EncodedResponse,
+    UnsupportedType,
+    ResponseTooLarge,
+    InvalidResponse,
+    CredentialEcho,
+    Browser,
+    Stopped,
+}
+
+impl Failure {
+    pub(super) fn code(self) -> String {
+        match self {
+            Self::Credential => "credential".into(),
+            Self::Destination => "destination".into(),
+            Self::Dns => "dns".into(),
+            Self::Connect => "connect".into(),
+            Self::Timeout => "timeout".into(),
+            Self::Transport => "transport".into(),
+            Self::Redirect => "redirect".into(),
+            Self::HttpStatus(code) => format!("http_{code}"),
+            Self::EncodedResponse => "encoded_response".into(),
+            Self::UnsupportedType => "unsupported_type".into(),
+            Self::ResponseTooLarge => "response_too_large".into(),
+            Self::InvalidResponse => "invalid_response".into(),
+            Self::CredentialEcho => "credential_echo".into(),
+            Self::Browser => "browser".into(),
+            Self::Stopped => "stopped".into(),
+        }
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            Self::Credential => f.write_str("search credential unavailable"),
+            Self::Destination => f.write_str("destination refused by policy"),
+            Self::Dns => f.write_str("DNS lookup failed"),
+            Self::Connect => f.write_str("connection failed"),
+            Self::Timeout => f.write_str("request timed out"),
+            Self::Transport => f.write_str("HTTP transport error"),
+            Self::Redirect => f.write_str("redirect refused"),
+            Self::HttpStatus(429) => f.write_str("HTTP 429 rate limited"),
+            Self::HttpStatus(code @ (401 | 403)) => write!(f, "HTTP {code} unauthorized"),
+            Self::HttpStatus(code) => write!(f, "HTTP {code}"),
+            Self::EncodedResponse => f.write_str("compressed response unsupported"),
+            Self::UnsupportedType => f.write_str("unsupported content type"),
+            Self::ResponseTooLarge => f.write_str("response exceeded 4 MiB limit"),
+            Self::InvalidResponse => f.write_str("invalid response format"),
+            Self::CredentialEcho => f.write_str("credential echoed in response"),
+            Self::Browser => f.write_str("browser inspection failed"),
+            Self::Stopped => f.write_str("request stopped or timed out"),
+        }
+    }
+}
+
+impl std::error::Error for Failure {}
+
 #[derive(Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Web {
@@ -222,34 +293,33 @@ impl Web {
             let future = async {
                 match tool {
                     Tool::WebSearch { query } => {
-                        let s = self.search.as_ref().context("no search")?;
-                        let key = secret(s)?;
-                        let body = serde_json::to_vec(&serde_json::json!({"q":query}))?;
-                        let data = fetch(
-                            destination(&s.endpoint)?,
-                            Request::Search(&key, body),
-                            &live,
-                        )
-                        .await?;
-                        ensure!(!data.contains(&key), "credential echoed");
+                        let s = self.search.as_ref().ok_or(Failure::Credential)?;
+                        let key = secret(s).map_err(|_| Failure::Credential)?;
+                        let body = search_body(query)?;
+                        let url = destination(&s.endpoint).map_err(|_| Failure::Destination)?;
+                        let data = fetch(url, Request::Search(&key, body), &live).await?;
+                        if data.contains(&key) {
+                            return Err(Failure::CredentialEcho.into());
+                        }
                         let result = search_hits(&data)?;
-                        ensure!(
-                            !serde_json::to_string(&result)?.contains(&key),
-                            "credential echoed"
-                        );
+                        if serde_json::to_string(&result)?.contains(&key) {
+                            return Err(Failure::CredentialEcho.into());
+                        }
                         Ok(result)
                     }
                     Tool::FetchPage { url } => {
-                        page(&fetch(destination(url)?, Request::Page, &live).await?)
+                        let url = destination(url).map_err(|_| Failure::Destination)?;
+                        page(&fetch(url, Request::Page, &live).await?)
                     }
                     Tool::Browser {
                         url,
                         fields,
                         submit,
                     } => {
-                        let url = destination(url)?;
+                        let url = destination(url).map_err(|_| Failure::Destination)?;
                         let html = fetch(url.clone(), Request::Html, &live).await?;
-                        let text = super::browser::inspect(&html, tool, &live)?;
+                        let text = super::browser::inspect(&html, tool, &live)
+                            .map_err(|_| Failure::Browser)?;
                         if *submit {
                             let form = serde_urlencoded::to_string(
                                 fields
@@ -267,7 +337,9 @@ impl Web {
             };
             tokio::pin!(future);
             loop {
-                ensure!(live(), "stopped");
+                if !live() {
+                    return Err(Failure::Stopped.into());
+                }
                 if let Ok(r) = tokio::time::timeout(Duration::from_millis(50), &mut future).await {
                     return r;
                 }
@@ -276,6 +348,14 @@ impl Web {
         runtime.shutdown_background();
         result
     }
+}
+
+fn search_body(query: &str) -> Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&json!({
+        "q": query,
+        "count": SEARCH_COUNT,
+        "result_filter": ["web"],
+    }))?)
 }
 fn secret(s: &Search) -> Result<String> {
     let value = String::from_utf8(read(&s.secret_file)?)?;
@@ -345,12 +425,13 @@ fn public(ip: IpAddr) -> bool {
     }
 }
 async fn resolve(domain: &str) -> Result<SocketAddr> {
-    let mut answers = tokio::net::lookup_host((format!("{domain}."), 443)).await?;
-    let addr = answers.next().context("no address")?;
-    ensure!(
-        public(addr.ip()) && answers.all(|a| public(a.ip())),
-        "non-public address"
-    );
+    let mut answers = tokio::net::lookup_host((format!("{domain}."), 443))
+        .await
+        .map_err(|_| Failure::Dns)?;
+    let addr = answers.next().ok_or(Failure::Dns)?;
+    if !(public(addr.ip()) && answers.all(|a| public(a.ip()))) {
+        return Err(Failure::Destination.into());
+    }
     Ok(addr)
 }
 
@@ -361,11 +442,75 @@ enum Request<'a> {
     Search(&'a str, Vec<u8>),
 }
 
+fn transport_failure(err: reqwest::Error) -> Failure {
+    if err.is_timeout() {
+        Failure::Timeout
+    } else if err.is_connect() {
+        Failure::Connect
+    } else {
+        Failure::Transport
+    }
+}
+
+fn check_response(
+    status: reqwest::StatusCode,
+    headers: &header::HeaderMap,
+    request: &Request<'_>,
+) -> std::result::Result<(), Failure> {
+    if !status.is_success() {
+        return Err(Failure::HttpStatus(status.as_u16()));
+    }
+    if headers.contains_key(header::CONTENT_ENCODING) {
+        return Err(Failure::EncodedResponse);
+    }
+    let mime = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|s| {
+            s.split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .ok_or(Failure::UnsupportedType)?;
+    let supported = match request {
+        Request::Search(..) => mime == "application/json",
+        Request::Html => mime == "text/html",
+        _ => matches!(mime.as_str(), "text/plain" | "text/html"),
+    };
+    if !supported {
+        return Err(Failure::UnsupportedType);
+    }
+    Ok(())
+}
+
+fn append_chunk(
+    data: &mut Vec<u8>,
+    chunk: &[u8],
+    live: &impl Fn() -> bool,
+) -> std::result::Result<(), Failure> {
+    if !live() {
+        return Err(Failure::Stopped);
+    }
+    if data
+        .len()
+        .checked_add(chunk.len())
+        .is_none_or(|len| len > MAX_RESPONSE_BYTES)
+    {
+        return Err(Failure::ResponseTooLarge);
+    }
+    data.extend_from_slice(chunk);
+    Ok(())
+}
+
 async fn fetch(mut url: Url, request: Request<'_>, live: &impl Fn() -> bool) -> Result<String> {
     for hop in 0..=3 {
-        validate(&url)?;
-        ensure!(live(), "stopped");
-        let domain = url.domain().context("no domain")?;
+        validate(&url).map_err(|_| Failure::Destination)?;
+        if !live() {
+            return Err(Failure::Stopped.into());
+        }
+        let domain = url.domain().ok_or(Failure::Destination)?;
         let addr = resolve(domain).await?;
         // Fresh client with a single approved address per hop. No ambient
         // proxy, cookie jar, redirects, pooled connection or automatic retry.
@@ -376,14 +521,17 @@ async fn fetch(mut url: Url, request: Request<'_>, live: &impl Fn() -> bool) -> 
             .retry(reqwest::retry::never())
             .resolve(domain, addr)
             .timeout(Duration::from_secs(8))
-            .build()?;
+            .build()
+            .map_err(|_| Failure::Transport)?;
         let req = match &request {
             Request::Search(key, body) => {
-                let mut token = header::HeaderValue::from_str(key)?;
+                let mut token =
+                    header::HeaderValue::from_str(key).map_err(|_| Failure::Credential)?;
                 token.set_sensitive(true);
                 client
                     .post(url.clone())
                     .header("X-Subscription-Token", token)
+                    .header(header::ACCEPT, "application/json")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(body.clone())
             }
@@ -393,85 +541,75 @@ async fn fetch(mut url: Url, request: Request<'_>, live: &impl Fn() -> bool) -> 
                 .body(body.clone()),
             _ => client.get(url.clone()),
         };
-        ensure!(public(addr.ip()) && live(), "connection denied");
-        let mut response = req.send().await?;
-        ensure!(response.remote_addr() == Some(addr), "unexpected peer");
+        if !public(addr.ip()) {
+            return Err(Failure::Destination.into());
+        }
+        if !live() {
+            return Err(Failure::Stopped.into());
+        }
+        let mut response = req.send().await.map_err(transport_failure)?;
+        if response.remote_addr() != Some(addr) {
+            return Err(Failure::Destination.into());
+        }
         if response.status().is_redirection() {
-            ensure!(
-                hop < 3 && matches!(request, Request::Page),
-                "redirect refused"
-            );
-            url = url.join(
-                response
-                    .headers()
-                    .get(header::LOCATION)
-                    .context("no location")?
-                    .to_str()?,
-            )?;
+            if !(hop < 3 && matches!(request, Request::Page)) {
+                return Err(Failure::Redirect.into());
+            }
+            let location = response
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or(Failure::Redirect)?;
+            url = url.join(location).map_err(|_| Failure::Redirect)?;
             continue;
         }
-        let mime = response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .context("missing type")?
-            .to_str()?
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        ensure!(
-            response.status().is_success()
-                && !response.headers().contains_key(header::CONTENT_ENCODING)
-                && match request {
-                    Request::Search(..) => mime == "application/json",
-                    Request::Html => mime == "text/html",
-                    _ => matches!(mime.as_str(), "text/plain" | "text/html"),
-                },
-            "unsupported response"
-        );
+        check_response(response.status(), response.headers(), &request)?;
         let mut data = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                data.len() + chunk.len() <= 128 * 1024 && live(),
-                "response limit"
-            );
-            data.extend_from_slice(&chunk);
+        while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
+            append_chunk(&mut data, &chunk, live)?;
         }
-        return Ok(String::from_utf8(data)?);
+        return String::from_utf8(data).map_err(|_| Failure::InvalidResponse.into());
     }
-    bail!("redirect limit")
+    Err(Failure::Redirect.into())
 }
 
 fn search_hits(data: &str) -> Result<ToolResult> {
-    #[derive(Deserialize)]
-    struct Response {
-        web: Option<Results>,
-    }
-    #[derive(Deserialize)]
-    struct Results {
-        results: Vec<Hit>,
-    }
-    #[derive(Deserialize)]
-    struct Hit {
-        title: String,
-        url: String,
-        description: Option<String>,
-    }
+    let root: Value = serde_json::from_str(data).map_err(|_| Failure::InvalidResponse)?;
+    let obj = root.as_object().ok_or(Failure::InvalidResponse)?;
+    let results = match obj.get("web") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(web)) => match web.get("results") {
+            None | Some(Value::Null) => None,
+            Some(Value::Array(items)) => Some(items),
+            Some(_) => return Err(Failure::InvalidResponse.into()),
+        },
+        Some(_) => return Err(Failure::InvalidResponse.into()),
+    };
     let mut hits = Vec::new();
-    let response = serde_json::from_str::<Response>(data)?;
-    for hit in response.web.into_iter().flat_map(|web| web.results) {
-        let mut item = SearchHit {
-            title: hit.title,
-            url: hit.url,
-            excerpt: hit.description.unwrap_or_default(),
+    for hit in results.into_iter().flatten() {
+        let Some(url) = hit.get("url").and_then(Value::as_str) else {
+            continue;
         };
-        if destination(&item.url).is_err() || item.url.len() > 384 {
+        if destination(url).is_err() || url.len() > 384 {
             continue;
         }
-        item.title.truncate(item.title.floor_char_boundary(128));
-        item.excerpt.truncate(item.excerpt.floor_char_boundary(320));
-        hits.push(item);
+        let mut title = hit
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut excerpt = hit
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        title.truncate(title.floor_char_boundary(128));
+        excerpt.truncate(excerpt.floor_char_boundary(320));
+        hits.push(SearchHit {
+            title,
+            url: url.to_owned(),
+            excerpt,
+        });
         if serde_json::to_vec(&hits)?.len() > MAX_PREVIEW - 64 {
             hits.pop();
         }
@@ -585,6 +723,133 @@ mod tests {
         assert!((1..=5).contains(&hits.len()));
         assert_eq!(hits[0].url, "https://example.org/0");
         assert_eq!(hits[0].excerpt.len(), 320);
+        Ok(())
+    }
+
+    #[test]
+    fn search_request_uses_web_filter_and_tolerates_nullable_fields() -> Result<()> {
+        let body: Value = serde_json::from_slice(&search_body("Ukraine war")?)?;
+        assert_eq!(
+            body,
+            json!({
+                "q": "Ukraine war",
+                "count": 8,
+                "result_filter": ["web"],
+            })
+        );
+
+        for empty in [
+            json!({}),
+            json!({"web": null}),
+            json!({"web": {}}),
+            json!({"web": {"results": null}}),
+        ] {
+            let ToolResult::UntrustedSearch { hits } = search_hits(&empty.to_string())? else {
+                panic!("expected search hits");
+            };
+            assert!(hits.is_empty());
+        }
+
+        let mixed = json!({
+            "web": {
+                "results": [
+                    null,
+                    "unexpected",
+                    {"title": "Missing URL"},
+                    {"title": "Null URL", "url": null},
+                    {"title": null, "url": "https://example.org/untitled", "description": null},
+                    {"title": "Valid", "url": "https://example.org/valid", "description": "Summary"}
+                ]
+            }
+        });
+        let ToolResult::UntrustedSearch { hits } = search_hits(&mixed.to_string())? else {
+            panic!("expected search hits");
+        };
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].title, "");
+        assert_eq!(hits[0].url, "https://example.org/untitled");
+        assert_eq!(hits[0].excerpt, "");
+        assert_eq!(hits[1].title, "Valid");
+        assert_eq!(hits[1].url, "https://example.org/valid");
+        assert_eq!(hits[1].excerpt, "Summary");
+
+        for invalid in [
+            "not json",
+            "[1,2,3]",
+            r#"{"web":[]}"#,
+            r#"{"web":{"results":{}}}"#,
+        ] {
+            let err = search_hits(invalid).unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<Failure>(),
+                Some(&Failure::InvalidResponse)
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn response_checks_and_4mib_ceiling_report_sanitized_failures() -> Result<()> {
+        let search = Request::Search("key", Vec::new());
+
+        let mut ok_headers = header::HeaderMap::new();
+        ok_headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        assert_eq!(
+            check_response(reqwest::StatusCode::OK, &ok_headers, &search),
+            Ok(())
+        );
+
+        // Non-2xx status is reported even when Content-Type is absent.
+        let empty = header::HeaderMap::new();
+        assert_eq!(
+            check_response(reqwest::StatusCode::TOO_MANY_REQUESTS, &empty, &search),
+            Err(Failure::HttpStatus(429))
+        );
+        assert_eq!(Failure::HttpStatus(429).code(), "http_429");
+        assert_eq!(
+            Failure::HttpStatus(429).to_string(),
+            "HTTP 429 rate limited"
+        );
+        assert_eq!(
+            check_response(reqwest::StatusCode::UNAUTHORIZED, &empty, &search),
+            Err(Failure::HttpStatus(401))
+        );
+        assert_eq!(
+            Failure::HttpStatus(401).to_string(),
+            "HTTP 401 unauthorized"
+        );
+
+        let mut encoded = ok_headers.clone();
+        encoded.insert(
+            header::CONTENT_ENCODING,
+            header::HeaderValue::from_static("gzip"),
+        );
+        assert_eq!(
+            check_response(reqwest::StatusCode::OK, &encoded, &search),
+            Err(Failure::EncodedResponse)
+        );
+        assert_eq!(
+            check_response(reqwest::StatusCode::OK, &empty, &search),
+            Err(Failure::UnsupportedType)
+        );
+
+        let mut buf = Vec::new();
+        let chunk = vec![b'a'; 256 * 1024];
+        for _ in 0..16 {
+            assert_eq!(append_chunk(&mut buf, &chunk, &|| true), Ok(()));
+        }
+        assert_eq!(buf.len(), MAX_RESPONSE_BYTES);
+        assert_eq!(
+            append_chunk(&mut buf, b"x", &|| true),
+            Err(Failure::ResponseTooLarge)
+        );
+        assert_eq!(
+            append_chunk(&mut Vec::new(), b"x", &|| false),
+            Err(Failure::Stopped)
+        );
         Ok(())
     }
 }
