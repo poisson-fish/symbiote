@@ -20,7 +20,7 @@ import {
   Trash2,
   X,
 } from "lucide-solid"
-import { canSeeImages, titleOf, type Session, type Collection } from "./model"
+import { canSeeImages, titleOf, toolLabel, type Session, type Collection } from "./model"
 import type { Chat } from "./chat"
 import { ProviderEditor } from "./ProviderEditor"
 
@@ -195,42 +195,36 @@ export function Dialog(props: {
                 fallback={
                   <>
                     <For each={c.worker()?.models}>
-                      {(model) => (
-                        <button
-                          class="option"
-                          aria-pressed={model.selector === c.profile()}
-                          onClick={() => select(c.worker()!.worker, model.selector)}
-                        >
-                          <Cpu size={18} />
-                          <div class="min-w-0 flex-1">
-                            <strong>{model.model}</strong>
-                            <p>
-                              {model.selector} via {model.provider} · {model.destination} · {model.origin}
-                            </p>
-                            <Show when={!props.embedded}>
+                      {(model) => {
+                        const visibleFeatures = model.features.filter(
+                          (f) => f !== "usage" && (f !== "images" || canSeeImages(c.worker(), model)),
+                        )
+                        return (
+                          <button
+                            class="option"
+                            aria-pressed={model.selector === c.profile()}
+                            onClick={() => select(c.worker()!.worker, model.selector)}
+                          >
+                            <Cpu size={18} />
+                            <div class="min-w-0 flex-1">
+                              <strong>{model.model}</strong>
+                              <p>
+                                {model.selector} via {model.provider} ·{" "}
+                                {model.destination === "hosted" ? "Hosted" : "Local"} · {model.origin}
+                              </p>
                               <p>
                                 {model.context_tokens.toLocaleString()} tokens ·{" "}
-                                {c.chatOnly() ? "prompt only" : model.outbound.replace("_", " ")} · Billing{" "}
-                                {model.billing_owner}
+                                {c.chatOnly() || model.outbound !== "workspace" ? "Chat only" : "Workspace tools"}
+                                {!props.embedded ? ` · Billing ${model.billing_owner}` : ""}
                               </p>
-                              <Show when={!c.chatOnly()}>
-                                <p>
-                                  {model.features
-                                    .filter((f) => f !== "images" || canSeeImages(c.worker(), model))
-                                    .join(" · ")}
-                                </p>
+                              <Show when={!c.chatOnly() && model.outbound === "workspace" && visibleFeatures.length}>
+                                <p>{visibleFeatures.map(toolLabel).join(" · ")}</p>
                               </Show>
-                            </Show>
-                            <Show when={props.embedded}>
-                              <p>
-                                {c.chatOnly() ? "prompt only" : model.outbound.replace("_", " ")} · Billing{" "}
-                                {model.billing_owner}
-                              </p>
-                            </Show>
-                          </div>
-                          {model.selector === c.profile() && <Check size={16} />}
-                        </button>
-                      )}
+                            </div>
+                            {model.selector === c.profile() && <Check size={16} />}
+                          </button>
+                        )
+                      }}
                     </For>
                     <Show when={c.worker() && !c.worker()?.models.length}>
                       <p class="hint">
@@ -278,8 +272,11 @@ export function Dialog(props: {
                                 ? "Online"
                                 : "Offline"}
                         </p>
-                        <Show when={!props.embedded}>
-                          <p>{w.tools.join(" · ")}</p>
+                        <Show when={w !== c.data()?.chat_only && w.tools.length > 0}>
+                          <p>
+                            {w.tools.slice(0, 5).map(toolLabel).join(" · ")}
+                            {w.tools.length > 5 ? ` · +${w.tools.length - 5} more` : ""}
+                          </p>
                         </Show>
                       </div>
                       {w.worker === c.worker()?.worker && <Check size={16} />}

@@ -1,7 +1,17 @@
 import { createMemo, createSignal, For, Show } from "solid-js"
-import { Pencil, Plus, Trash2 } from "lucide-solid"
+import { ChevronRight, Globe, Pencil, Plus, Trash2 } from "lucide-solid"
 import type { Chat } from "./chat"
-import type { ManagedProfile } from "./model"
+import {
+  capabilityPresetLabel,
+  detectCapabilityPreset,
+  flagsFromSpec,
+  presetCapabilities,
+  profileSlug,
+  type CapabilityFlags,
+  type CapabilityOptions,
+  type CapabilityPreset,
+  type ManagedProfile,
+} from "./model"
 
 const keyWarning = "The machine can’t read the saved API key. Edit this provider to replace it."
 
@@ -36,7 +46,7 @@ export function ProviderEditor(p: { chat: Chat }) {
     try {
       await c.configure(input)
       edit()
-      setNotice(input.remove ? "Provider removed." : "Saved. Choose the model in a new chat.")
+      setNotice(input.remove ? "Model removed." : "Saved. Choose the model in a new chat.")
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -45,12 +55,19 @@ export function ProviderEditor(p: { chat: Chat }) {
   }
   const input =
     "mt-1.5 block h-10 w-full min-w-0 rounded-lg border border-edge bg-[#0f0f15] px-3 text-sm text-white"
+  const webToolsList = () => settings()?.web_tools ?? []
+  const capabilityOptsFor = (hosted: boolean): CapabilityOptions => ({
+    hosted,
+    fileTools: !!settings()?.file_tools,
+    webTools: settings()?.web_tools !== undefined,
+    fetchPage: webToolsList().includes("fetch_page"),
+  })
   return (
     <div class="space-y-3 text-[13px]">
       <p class="leading-5 text-muted">
         {machineWide()
-          ? "Use these providers with or without a workspace. Keys stay on this machine."
-          : "This agent uses folder permissions. Choose folders when you edit a provider."}
+          ? "Models saved here work with or without a workspace. API keys stay on this machine."
+          : "This agent uses folder permissions. Choose folders when you edit a model."}
       </p>
       <Show when={fleet() === "pending"}>
         <p role="status" class="text-muted">
@@ -86,7 +103,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                   </summary>
                   <p class="my-2 text-xs text-muted">
                     {item.model.selector} · {item.model.origin} · Billing {item.model.billing_owner} ·{" "}
-                    {item.model.outbound === "workspace" ? "Workspace data" : "Prompts only"}
+                    {item.model.outbound === "workspace" ? "Workspace tools" : "Chat only"}
                   </p>
                   <form
                     class="space-y-2"
@@ -121,62 +138,74 @@ export function ProviderEditor(p: { chat: Chat }) {
               )}
             </For>
             <For each={settings()?.profiles}>
-              {(item) => (
-                <div class="flex items-center gap-2 border-t border-edge pt-3">
-                  <div class="min-w-0 flex-1">
-                    <div class="flex items-center gap-2 truncate font-medium">
-                      <span class="truncate">{item.id}</span>
-                      <Show when={item.spec.share_fleet && !item.credential_error && fleet() === "shared"}>
-                        <span class="shrink-0 rounded bg-lilac/15 px-1.5 py-0.5 text-[11px] font-normal text-lilac">
-                          Fleet
+              {(item) => {
+                const isHosted = item.spec.destination === "hosted"
+                const detected = detectCapabilityPreset(
+                  flagsFromSpec(item.spec),
+                  capabilityOptsFor(isHosted),
+                )
+                return (
+                  <div class="flex items-center gap-2 border-t border-edge pt-3">
+                    <div class="min-w-0 flex-1">
+                      <div class="flex flex-wrap items-center gap-1.5 font-medium">
+                        <span class="truncate">{item.id.replace(/^web-/, "")}</span>
+                        <span class="shrink-0 rounded bg-white/6 px-1.5 py-0.5 text-[11px] font-normal text-soft">
+                          {capabilityPresetLabel(detected, isHosted)}
                         </span>
-                      </Show>
-                      <Show when={machineWide() && !item.spec.share_fleet}>
-                        <span class="shrink-0 text-xs text-muted">This machine</span>
-                      </Show>
-                      <Show when={!machineWide() && !item.spec.share_fleet && item.workers.length === 0}>
-                        <span class="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-normal text-amber-200">
-                          {bindings().length === 0 ? "No workspaces yet" : "Unassigned"}
-                        </span>
+                        <Show when={item.spec.web_search}>
+                          <span class="inline-flex shrink-0 items-center gap-1 rounded bg-mint/10 px-1.5 py-0.5 text-[11px] font-normal text-mint">
+                            <Globe size={11} /> Web
+                          </span>
+                        </Show>
+                        <Show when={item.spec.share_fleet && !item.credential_error && fleet() === "shared"}>
+                          <span class="shrink-0 rounded bg-lilac/15 px-1.5 py-0.5 text-[11px] font-normal text-lilac">
+                            Fleet
+                          </span>
+                        </Show>
+                        <Show when={!machineWide() && !item.spec.share_fleet && item.workers.length === 0}>
+                          <span class="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-normal text-amber-200">
+                            {bindings().length === 0 ? "No workspaces yet" : "Unassigned"}
+                          </span>
+                        </Show>
+                      </div>
+                      <div class="mt-0.5 truncate text-xs text-muted">
+                        {item.spec.model} · {isHosted ? "Hosted" : "Local"}
+                        {item.spec.share_fleet
+                          ? fleet() === "shared" && !item.credential_error
+                            ? " · Shared across fleet"
+                            : " · Fleet sharing requested"
+                          : !machineWide() && item.workers.length > 0
+                            ? ` · ${item.workers.length} ${item.workers.length === 1 ? "workspace" : "workspaces"}`
+                            : ""}
+                      </div>
+                      <Show when={item.credential_error}>
+                        <p class="mt-1 text-xs text-amber-200">{keyWarning}</p>
                       </Show>
                     </div>
-                    <div class="truncate text-xs text-muted">
-                      {item.spec.model} · {item.spec.daily_runs} runs/day
-                      {item.spec.share_fleet
-                        ? fleet() === "shared" && !item.credential_error
-                          ? " · Shared across fleet"
-                          : " · Fleet sharing requested"
-                        : !machineWide() && item.workers.length > 0
-                          ? ` · ${item.workers.length} ${item.workers.length === 1 ? "workspace" : "workspaces"}`
-                          : ""}
-                    </div>
-                    <Show when={item.credential_error}>
-                      <p class="mt-1 text-xs text-amber-200">{keyWarning}</p>
-                    </Show>
-                  </div>
-                  <button type="button" class="btn" disabled={busy()} onClick={() => edit(item)}>
-                    <Pencil size={14} /> Edit
-                  </button>
-                  <button
-                    type="button"
-                    class="btn"
-                    disabled={busy()}
-                    title={"Remove " + item.id}
-                    onClick={() => {
-                      if (
-                        confirm(
-                          "Remove " +
-                            item.id +
-                            " and its stored key? Existing sessions will become read-only.",
+                    <button type="button" class="btn" disabled={busy()} onClick={() => edit(item)}>
+                      <Pencil size={14} /> Edit
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      disabled={busy()}
+                      title={"Remove " + item.id}
+                      onClick={() => {
+                        if (
+                          confirm(
+                            "Remove " +
+                              item.id +
+                              " and its stored key? Existing sessions will become read-only.",
+                          )
                         )
-                      )
-                        void update({ id: item.id, version: item.version, remove: true })
-                    }}
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                </div>
-              )}
+                          void update({ id: item.id, version: item.version, remove: true })
+                      }}
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  </div>
+                )
+              }}
             </For>
             <button type="button" class="btn w-full" disabled={busy()} onClick={() => edit("new")}>
               <Plus size={15} /> Add provider
@@ -195,19 +224,78 @@ export function ProviderEditor(p: { chat: Chat }) {
           // A visibility refresh may replace the selected worker object
           // while the user is copying a key. Seed these checkboxes once.
           const selectedWorkers = current?.workers ?? bindings()
-          const [readOn, setReadOn] = createSignal(current ? !!spec?.read : true)
-          const [patchOn, setPatchOn] = createSignal(!!spec?.patch)
-          const [sandboxOn, setSandboxOn] = createSignal(!!spec?.sandbox)
-          const [hostOn, setHostOn] = createSignal(!!spec?.host)
+          const [nameInput, setNameInput] = createSignal("")
           const [hosted, setHosted] = createSignal(!spec || spec.destination === "hosted")
-          const webTools = () => settings()?.web_tools ?? []
+          const initialFlags = () =>
+            current
+              ? flagsFromSpec(spec)
+              : presetCapabilities("read_web", capabilityOptsFor(true))
+          const [flags, setFlags] = createSignal<CapabilityFlags>(initialFlags())
           const [shareFleetOn, setShareFleetOn] = createSignal(!!spec?.share_fleet)
+          const [advancedOpen, setAdvancedOpen] = createSignal(false)
+          const activePreset = createMemo<CapabilityPreset>(() =>
+            detectCapabilityPreset(flags(), capabilityOptsFor(hosted())),
+          )
+          const slug = createMemo(() => profileSlug(nameInput()))
+          const webTools = () => settings()?.web_tools ?? []
           // A fleet model can serve a different chat host. Only that host needs
           // the search credential. Older agents omit web_tools altogether.
           const showSearch = () =>
-            spec?.web_search ||
+            flags().web_search ||
             webTools().includes("web_search") ||
             (settings()?.web_tools !== undefined && (machineWide() || shareFleetOn()))
+
+          function applyDestination(nextHosted: boolean) {
+            const prevPreset = activePreset()
+            setHosted(nextHosted)
+            if (!nextHosted) {
+              setFlags((prev) => ({ ...prev, web_search: false, fetch_page: false, browser: false }))
+            } else if (prevPreset === "read_web" || prevPreset === "coding") {
+              setFlags(presetCapabilities(prevPreset, capabilityOptsFor(true)))
+            }
+          }
+
+          function applyPreset(next: Exclude<CapabilityPreset, "custom">) {
+            setFlags(presetCapabilities(next, capabilityOptsFor(hosted())))
+          }
+
+          function setFlag<K extends keyof CapabilityFlags>(key: K, value: boolean) {
+            setFlags((prev) => {
+              const next = { ...prev, [key]: value }
+              if (key === "read" && !value) next.grep = false
+              if (key === "patch" && !value) next.create = false
+              return next
+            })
+          }
+
+          const presetCards: Array<{
+            id: Exclude<CapabilityPreset, "custom">
+            title: () => string
+            summary: () => string
+          }> = [
+            {
+              id: "chat",
+              title: () => "Chat only",
+              summary: () => "Prompts and replies only. No workspace files, commands, or web access.",
+            },
+            {
+              id: "read_web",
+              title: () => (hosted() ? "Read & Web" : "Read only"),
+              summary: () =>
+                hosted()
+                  ? "Read and search workspace files, plus web search and public pages."
+                  : "Read and search workspace files. No edits or commands.",
+            },
+            {
+              id: "coding",
+              title: () => "Full coding agent",
+              summary: () =>
+                hosted()
+                  ? "Read, edit, create files, run tests & commands, plus web access. Workspace limits still apply."
+                  : "Read, edit, create files, and run tests & commands. Workspace limits still apply.",
+            },
+          ]
+
           let key!: HTMLInputElement
           return (
             <form
@@ -216,15 +304,23 @@ export function ProviderEditor(p: { chat: Chat }) {
                 const data = new FormData(e.currentTarget)
                 const endpoint = address().trim()
                 const workers = data.getAll("workers")
-                const id = current?.id ?? "web-" + data.get("name")
-                const destination = spec?.destination ?? data.get("destination")
-                const url = new URL(endpoint)
+                const cleanSlug = current ? "" : profileSlug(String(data.get("name") || ""))
+                if (!current && !cleanSlug)
+                  return setError("Enter a name using letters or numbers.")
+                const id = current?.id ?? "web-" + cleanSlug
+                const destination = spec?.destination ?? (hosted() ? "hosted" : "local")
+                let url: URL
+                try {
+                  url = new URL(endpoint)
+                } catch {
+                  return setError("Enter a valid endpoint URL, such as https://api.openai.com/v1.")
+                }
                 const local =
                   (/^127\./.test(url.hostname) && /^\d+(\.\d+){3}$/.test(url.hostname)) ||
                   url.hostname === "[::1]"
                 if (!current && settings()?.profiles.some((p) => p.id === id))
                   return setError(
-                    "That name is already in use. Edit the existing profile or choose another name.",
+                    "That name is already in use. Edit the existing model or choose another name.",
                   )
                 if (
                   url.username ||
@@ -242,18 +338,20 @@ export function ProviderEditor(p: { chat: Chat }) {
                     : !local || !["http:", "https:"].includes(url.protocol)
                 )
                   return setError(
-                    "Hosted endpoints require HTTPS. For a local model use a machine loopback address such as http://127.0.0.1:11434/v1.",
+                    "Hosted endpoints require HTTPS. For a local model use a loopback address such as http://127.0.0.1:11434/v1.",
                   )
-                if (Number(data.get("reply_tokens")) >= Number(data.get("context_tokens")))
+                if (!contextReplies() && Number(data.get("reply_tokens")) >= Number(data.get("context_tokens")))
                   return setError("Reply tokens must be less than context tokens.")
                 const runTokens = Number(data.get("run_tokens"))
-                if (runTokens && runTokens <= Number(data.get("reply_tokens")))
+                if (!contextReplies() && runTokens && runTokens <= Number(data.get("reply_tokens")))
                   return setError("Run tokens must be greater than reply tokens.")
                 const token = key.value.trim()
                 if (current?.credential_error && !token)
-                  return setError("Enter a replacement API key to save this provider.")
+                  return setError("Enter a replacement API key to save this model.")
                 if (token && !confirm("Save this key on this machine for " + endpoint + "?")) return
                 key.value = ""
+                const f = flags()
+                const isHosted = destination === "hosted"
                 void update({
                   id,
                   version: current?.version,
@@ -263,7 +361,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                     model: String(data.get("model")).trim(),
                     endpoint,
                     destination,
-                    daily_runs: Number(data.get("daily_runs")),
+                    daily_runs: Number(data.get("daily_runs")) || 100,
                     ...(data.has("steps")
                       ? {
                           run_limits: {
@@ -274,14 +372,14 @@ export function ProviderEditor(p: { chat: Chat }) {
                           },
                         }
                       : {}),
-                    context_tokens: Number(data.get("context_tokens")),
-                    ...(contextReplies() ? {} : { reply_tokens: Number(data.get("reply_tokens")) }),
-                    read: data.has("read"),
-                    patch: data.has("patch"),
-                    ...(settings()?.file_tools ? { grep: data.has("grep"), create: data.has("create") } : {}),
-                    test: data.has("test"),
-                    sandbox: data.has("sandbox"),
-                    host: data.has("host"),
+                    context_tokens: Number(data.get("context_tokens")) || 16384,
+                    ...(contextReplies() ? {} : { reply_tokens: Number(data.get("reply_tokens")) || 1024 }),
+                    read: f.read,
+                    patch: f.patch,
+                    ...(settings()?.file_tools ? { grep: f.read && f.grep, create: f.patch && f.create } : {}),
+                    test: f.test,
+                    sandbox: f.sandbox,
+                    host: f.host,
                     ...(settings()?.worker_context
                       ? {
                           worker_system: data.has("worker_system"),
@@ -291,28 +389,36 @@ export function ProviderEditor(p: { chat: Chat }) {
                       : {}),
                     ...(settings()?.web_tools
                       ? {
-                          web_search: data.has("web_search"),
-                          fetch_page: data.has("fetch_page"),
+                          web_search: isHosted && f.web_search,
+                          fetch_page: isHosted && f.fetch_page,
                           ...(webTools().includes("browser") || spec?.browser
-                            ? { browser: data.has("browser") }
+                            ? { browser: isHosted && f.browser }
                             : {}),
                         }
                       : {}),
                     usage: data.has("usage"),
                     command_approval: String(data.get("command_approval") || "ask"),
-                    share_fleet: data.has("share_fleet"),
+                    share_fleet: shareFleetOn(),
                   },
                 })
               }}
             >
-              <fieldset class="min-w-0 space-y-3" disabled={busy()}>
+              <fieldset class="min-w-0 space-y-3.5" disabled={busy()}>
                 <Show
                   when={!current}
                   fallback={
-                    <p>
-                      Editing <strong>{current?.id}</strong>. A change of model or data access requires a new
-                      session.
-                    </p>
+                    <div class="rounded-lg border border-edge bg-canvas/60 px-3 py-2.5 text-xs">
+                      <div class="font-medium text-ink">
+                        Editing {current!.id.replace(/^web-/, "")}
+                        <span class="ml-1.5 font-normal text-muted">({current!.id})</span>
+                      </div>
+                      <div class="mt-1 truncate font-mono text-muted">
+                        {address()} · {hosted() ? "Hosted" : "Local"}
+                      </div>
+                      <p class="mt-1 text-muted">
+                        Changing the model or capabilities requires starting a new chat.
+                      </p>
+                    </div>
                   }
                 >
                   <label class="block">
@@ -322,70 +428,83 @@ export function ProviderEditor(p: { chat: Chat }) {
                       value={preset()}
                       onChange={(e) => {
                         key.value = ""
-                        setPreset(e.currentTarget.value)
-                        setAddress(preset())
-                        setHosted(!preset().startsWith("http:"))
+                        const next = e.currentTarget.value
+                        setPreset(next)
+                        setAddress(next)
+                        applyDestination(!next.startsWith("http:"))
                       }}
                     >
                       <option value="">Custom · OpenAI-compatible</option>
                       <For each={presets}>{([name, url]) => <option value={url}>{name}</option>}</For>
                     </select>
                   </label>
-                  <label class="block">
-                    Profile name
-                    <div class="flex items-center gap-1">
-                      <span class="text-muted">web-</span>
+                  <Show
+                    when={!preset()}
+                    fallback={
+                      <p class="text-xs leading-5 text-muted">
+                        Endpoint: <code class="text-soft">{address()}</code> ·{" "}
+                        {hosted() ? "Hosted HTTPS" : "Local loopback"}
+                        <Show when={address().includes("googleapis.com")}>
+                          {" "}
+                          — Use a Google AI Studio key for your project.
+                        </Show>
+                        <Show when={address().includes("api.openai.com")}>
+                          {" "}
+                          — API usage is billed separately from ChatGPT plans.
+                        </Show>
+                      </p>
+                    }
+                  >
+                    <label class="block">
+                      Endpoint
                       <input
                         class={input}
-                        name="name"
+                        type="url"
+                        maxlength="512"
                         required
-                        pattern="[a-zA-Z0-9_\-]{1,44}"
-                        placeholder="my-model"
+                        value={address()}
+                        placeholder="https://example.com/v1"
+                        onInput={(e) => {
+                          setAddress(e.currentTarget.value)
+                          key.value = ""
+                        }}
                       />
-                    </div>
-                  </label>
-                </Show>
-                <label class="block">
-                  Endpoint
-                  <input
-                    class={input}
-                    type="url"
-                    maxlength="512"
-                    required
-                    readOnly={!!current || !!preset()}
-                    value={address()}
-                    placeholder="https://example.com/v1"
-                    onInput={(e) => {
-                      setAddress(e.currentTarget.value)
-                      key.value = ""
-                    }}
-                  />
-                </label>
-                <Show when={!current}>
+                    </label>
+                    <label class="block">
+                      Destination
+                      <select
+                        class={input}
+                        name="destination"
+                        value={hosted() ? "hosted" : "local"}
+                        onChange={(e) => applyDestination(e.currentTarget.value === "hosted")}
+                      >
+                        <option value="hosted">Hosted · HTTPS</option>
+                        <option value="local">This machine · local model</option>
+                      </select>
+                    </label>
+                    <p class="text-xs leading-5 text-muted">
+                      Use a /v1 base, /chat/completions, or native /messages endpoint.
+                    </p>
+                  </Show>
                   <label class="block">
-                    Destination
-                    <select
+                    Name
+                    <input
                       class={input}
-                      name="destination"
-                      value={hosted() ? "hosted" : "local"}
-                      onChange={(e) => setHosted(e.currentTarget.value === "hosted")}
-                    >
-                      <option value="hosted">Hosted · HTTPS</option>
-                      <option value="local">This machine · local model</option>
-                    </select>
+                      name="name"
+                      required
+                      maxlength="44"
+                      placeholder="e.g. Claude Sonnet or local-qwen"
+                      value={nameInput()}
+                      onInput={(e) => setNameInput(e.currentTarget.value)}
+                    />
+                    <Show when={slug()}>
+                      <span class="mt-1 block text-xs font-normal text-muted">
+                        Profile ID: <code class="text-soft">web-{slug()}</code>
+                      </span>
+                    </Show>
                   </label>
                 </Show>
-                <p class="text-xs leading-5 text-muted">
-                  Use a /v1 base, a /chat/completions endpoint or a native /messages endpoint.
-                  <Show when={address().includes("googleapis.com")}>
-                    {" "}
-                    Use a Google AI Studio key for the project with your developer credits.
-                  </Show>
-                  <Show when={address().includes("api.openai.com")}>
-                    {" "}
-                    API usage is billed separately from personal ChatGPT plans.
-                  </Show>
-                </p>
+
                 <label class="block">
                   Model ID
                   <input
@@ -395,14 +514,16 @@ export function ProviderEditor(p: { chat: Chat }) {
                     maxlength="128"
                     pattern="[!-~]+"
                     title="Use the exact model ID without spaces"
+                    placeholder={hosted() ? "e.g. claude-sonnet-4-5 or gpt-5" : "e.g. qwen3:32b"}
                     value={spec?.model ?? ""}
                   />
                 </label>
+
                 <label class="block">
                   API key
                   <Show when={current?.credential_error}>
                     <span class="block text-xs text-amber-200">
-                      This machine can’t read the saved key. Enter a replacement to save this profile.
+                      This machine can’t read the saved key. Enter a replacement to save this model.
                     </span>
                   </Show>
                   <input
@@ -417,240 +538,78 @@ export function ProviderEditor(p: { chat: Chat }) {
                         ? "Enter a replacement key"
                         : current?.has_key
                           ? "Leave blank to keep existing key"
-                          : "Optional for unauthenticated endpoints"
+                          : hosted()
+                            ? "Enter provider API key"
+                            : "Optional for local endpoints"
                     }
                   />
                 </label>
-                <div class="grid grid-cols-2 gap-3">
-                  <label>
-                    Context tokens
-                    <input
-                      class={input}
-                      type="number"
-                      name="context_tokens"
-                      min="2"
-                      max="1000000"
-                      required
-                      value={spec?.context_tokens ?? 16384}
-                    />
-                  </label>
-                  <Show when={!contextReplies()}>
-                    <label>
-                      Reply tokens
-                      <input
-                        class={input}
-                        type="number"
-                        name="reply_tokens"
-                        min="1"
-                        max="16384"
-                        required
-                        value={spec?.reply_tokens ?? 1024}
-                      />
-                    </label>
-                  </Show>
-                  <Show when={settings()?.run_limits}>
-                    <label>
-                      Run tokens
-                      <input
-                        class={input}
-                        type="number"
-                        name="run_tokens"
-                        min="2"
-                        max="1000000"
-                        placeholder={contextReplies() ? "No cumulative cap" : "Match context"}
-                        value={spec?.run_limits?.tokens ?? ""}
-                      />
-                    </label>
-                    <label>
-                      Model calls per run
-                      <input
-                        class={input}
-                        type="number"
-                        name="steps"
-                        min="1"
-                        max={accountLimit() ? "4294967295" : "32"}
-                        required={!accountLimit()}
-                        placeholder="No provider cap"
-                        value={modelCap}
-                      />
-                    </label>
-                  </Show>
-                  <label>
-                    Runs per day
-                    <input
-                      class={input}
-                      type="number"
-                      name="daily_runs"
-                      min="1"
-                      max="4294967295"
-                      required
-                      value={spec?.daily_runs ?? 100}
-                    />
-                  </label>
-                </div>
-                <Show when={settings()?.run_limits}>
-                  <p class="text-xs leading-5 text-muted">
-                    <Show when={contextReplies()} fallback="Context limits one call. Leave run tokens blank to match context.">
-                      Each reply can use the context left after input. Leave run tokens blank for no cumulative cap.
-                    </Show>{" "}
-                    Run tokens cover input and output across all calls, including the final answer.
-                    <Show when={accountLimit()}>
-                      {" "}An optional model call cap includes the final answer and can stop a turn before
-                      the tool limit in your account settings.
+
+                <fieldset class="space-y-2 border-t border-edge pt-3">
+                  <div class="flex items-center justify-between gap-2">
+                    <legend class="font-medium text-ink">Capabilities</legend>
+                    <Show when={activePreset() === "custom"}>
+                      <span class="rounded bg-lilac/15 px-1.5 py-0.5 text-[11px] text-lilac">
+                        Custom (configured below)
+                      </span>
                     </Show>
-                  </p>
-                </Show>
-                <Show when={shareFleetOn()}>
-                  <p class="text-xs leading-5 text-muted">
-                    Each local turn and each incoming fleet model call uses one daily unit.
-                  </p>
-                </Show>
-                <label class="flex items-center gap-2">
-                  <input class="!m-0 !size-4 shrink-0" name="usage" type="checkbox" checked={spec?.usage} />
-                  Request streamed token usage
-                </label>
-                <label class="flex items-center gap-2">
-                  <input
-                    class="!m-0 !size-4 shrink-0"
-                    name="read"
-                    type="checkbox"
-                    checked={readOn()}
-                    onChange={(e) => setReadOn(e.currentTarget.checked)}
-                  />
-                  Allow file reads and send results to this model when a workspace is selected
-                </label>
-                <Show when={settings()?.file_tools && readOn()}>
-                  <label class="ml-6 flex items-center gap-2">
-                    <input class="!m-0 !size-4 shrink-0" name="grep" type="checkbox" checked={spec?.grep} />
-                    Allow recursive text search across workspace files
-                  </label>
-                </Show>
-                <p class="text-xs leading-5 text-muted">
-                  {c.account.verifiedTurbo
-                    ? "Verified Turbo auto-approves enabled actions for 15 minutes, even with Ask every time. Other Nexus profiles require manual review."
-                    : c.account.confirmActions
-                      ? "This agent requires confirmation for each edit, test, command and web request, even with Turbo."
-                      : "Turbo and custom approval profiles can approve enabled actions automatically, including commands set to ask every time."}
-                </p>
-                <label class="flex items-center gap-2">
-                  <input
-                    class="!m-0 !size-4 shrink-0"
-                    name="patch"
-                    type="checkbox"
-                    checked={patchOn()}
-                    onChange={(e) => setPatchOn(e.currentTarget.checked)}
-                  />
-                  Allow file edits
-                </label>
-                <Show when={settings()?.file_tools && patchOn()}>
-                  <label class="ml-6 flex items-center gap-2">
-                    <input class="!m-0 !size-4 shrink-0" name="create" type="checkbox" checked={spec?.create} />
-                    Allow creation of new files
-                  </label>
-                </Show>
-                <label class="flex items-center gap-2">
-                  <input class="!m-0 !size-4 shrink-0" name="test" type="checkbox" checked={spec?.test} />
-                  Allow isolated tests
-                </label>
-                <label class="flex items-center gap-2">
-                  <input
-                    class="!m-0 !size-4 shrink-0"
-                    name="sandbox"
-                    type="checkbox"
-                    checked={sandboxOn()}
-                    onChange={(e) => setSandboxOn(e.currentTarget.checked)}
-                  />
-                  Allow sandbox commands (Docker)
-                </label>
-                <label class="flex items-center gap-2">
-                  <input
-                    class="!m-0 !size-4 shrink-0"
-                    name="host"
-                    type="checkbox"
-                    checked={hostOn()}
-                    onChange={(e) => setHostOn(e.currentTarget.checked)}
-                  />
-                  Allow full host commands
-                </label>
-                <Show when={sandboxOn() || hostOn()}>
-                  <label class="block">
-                    Command approval mode
-                    <select class={input} name="command_approval" value={spec?.command_approval ?? "ask"}>
-                      <option value="ask">Ask every time</option>
-                      <option value="task">Ask once per task</option>
-                      <option value="unattended">Unattended</option>
-                    </select>
-                  </label>
-                </Show>
-                <Show when={settings()?.worker_context}>
-                  <fieldset class="space-y-2 border-t border-edge pt-3">
-                    <legend class="pr-2 font-medium">Worker details in the system prompt</legend>
+                  </div>
+                  <div class="grid gap-2">
+                    <For each={presetCards}>
+                      {(card) => {
+                        const selected = () => activePreset() === card.id
+                        return (
+                          <button
+                            type="button"
+                            aria-pressed={selected()}
+                            class="flex w-full items-start gap-3 rounded-xl border px-3 py-2.5 text-left transition-colors"
+                            classList={{
+                              "border-lilac/70 bg-lilac/10": selected(),
+                              "border-edge bg-[#101016] hover:border-[#454557]": !selected(),
+                            }}
+                            onClick={() => applyPreset(card.id)}
+                          >
+                            <span
+                              class="mt-0.5 grid size-4 shrink-0 place-items-center rounded-full border"
+                              classList={{
+                                "border-lilac bg-lilac": selected(),
+                                "border-dim": !selected(),
+                              }}
+                            >
+                              <Show when={selected()}>
+                                <span class="size-1.5 rounded-full bg-[#121218]" />
+                              </Show>
+                            </span>
+                            <span class="min-w-0 flex-1">
+                              <span class="block text-[13px] font-medium text-ink">{card.title()}</span>
+                              <span class="mt-0.5 block text-xs leading-5 text-muted">{card.summary()}</span>
+                            </span>
+                          </button>
+                        )
+                      }}
+                    </For>
+                  </div>
+                  <Show when={!hosted() && settings()?.web_tools !== undefined}>
                     <p class="text-xs leading-5 text-muted">
-                      Send selected details to this model on each workspace turn. Requires matching
-                      diagnostic permissions. Replies can repeat these details.
+                      Web search and page fetch require a hosted API model on this agent version.
                     </p>
-                    <label class="flex items-center gap-2">
-                      <input class="!m-0 !size-4" type="checkbox" name="worker_system" checked={spec?.worker_system} />
-                      OS, CPU, memory, free disk space and shell
-                    </label>
-                    <label class="flex items-center gap-2">
-                      <input class="!m-0 !size-4" type="checkbox" name="worker_gpus" checked={spec?.worker_gpus} />
-                      Detected GPUs
-                    </label>
-                    <label class="flex items-center gap-2">
-                      <input class="!m-0 !size-4" type="checkbox" name="worker_network" checked={spec?.worker_network} />
-                      Network interfaces and IP addresses
-                    </label>
-                  </fieldset>
-                </Show>
-                <Show when={!hosted() && webTools().includes("web_search")}>
-                  <p class="text-xs text-muted">Web search requires a hosted model. This profile is local.</p>
-                </Show>
-                <Show when={hosted() && (webTools().length || showSearch() || spec?.fetch_page || spec?.browser)}>
-                  <fieldset class="space-y-2 border-t border-edge pt-3">
-                    <legend class="pr-2 font-medium">Public web</legend>
-                    <p class="text-xs leading-5 text-muted">
-                      {machineWide()
-                        ? "Also enable access in the workspace’s tool settings."
-                        : "Requires gateway configuration and workspace grants."}{" "}
-                      {c.account.verifiedTurbo
-                        ? "Verified Turbo can send web requests automatically."
-                        : c.account.confirmActions
-                          ? "Confirm each web request in Nexus."
-                          : "Turbo and custom profiles can send requests automatically."}
+                  </Show>
+                  <Show
+                    when={
+                      hosted() &&
+                      flags().web_search &&
+                      settings()?.web_tools !== undefined &&
+                      !webTools().includes("web_search")
+                    }
+                  >
+                    <p class="text-xs leading-5 text-amber-200">
+                      Search key isn’t saved on this machine yet — add a Brave Search key in Web services
+                      (or share this model with a host that has one).
                     </p>
-                    <Show when={showSearch()}>
-                      <label class="flex items-center gap-2">
-                        <input
-                          class="!m-0 !size-4"
-                          type="checkbox"
-                          name="web_search"
-                          checked={spec?.web_search}
-                        />
-                        Search the web
-                      </label>
-                      <Show when={!webTools().includes("web_search")}>
-                        <p class="text-xs leading-5 text-muted">
-                          Search is off on this machine. Set up search on the chat host under Tools → Web
-                          services. A shared model uses the chat host’s key.
-                        </p>
-                      </Show>
-                    </Show>
-                    <Show when={webTools().includes("fetch_page") || spec?.fetch_page}>
-                      <label class="flex items-center gap-2">
-                        <input class="!m-0 !size-4" type="checkbox" name="fetch_page" checked={spec?.fetch_page} />
-                        Fetch public pages
-                      </label>
-                    </Show>
-                    <Show when={webTools().includes("browser") || spec?.browser}>
-                      <label class="flex items-center gap-2">
-                        <input class="!m-0 !size-4" type="checkbox" name="browser" checked={spec?.browser} />
-                        Use the isolated browser
-                      </label>
-                    </Show>
-                  </fieldset>
-                </Show>
-                <label class="flex items-start gap-2 border-t border-edge pt-3">
+                  </Show>
+                </fieldset>
+
+                <label class="flex items-start gap-2.5 border-t border-edge pt-3">
                   <input
                     class="!m-0 mt-0.5 !size-4 shrink-0"
                     name="share_fleet"
@@ -659,19 +618,20 @@ export function ProviderEditor(p: { chat: Chat }) {
                     onChange={(e) => setShareFleetOn(e.currentTarget.checked)}
                   />
                   <span>
-                    <strong class="font-medium">Share across fleet</strong>
-                    <span class="mt-0.5 block text-xs text-muted">
-                      Make this model available to other connected machines in your team. Credentials and
-                      local endpoints stay on this machine.
+                    <strong class="font-medium text-ink">Share across fleet</strong>
+                    <span class="mt-0.5 block text-xs font-normal text-muted">
+                      Let other connected machines in your team use this model. Keys and local endpoints stay
+                      on this machine.
                     </span>
                   </span>
                 </label>
+
                 <Show when={!machineWide()}>
                   <fieldset class="space-y-2 border-t border-edge pt-2">
                     <legend class="pr-2 font-medium">Allow in workspaces</legend>
                     <Show when={bindings().length > 0 && shareFleetOn()}>
                       <p class="text-xs text-muted">
-                        This enables all your local workspaces. Other machines need Nexus to confirm sharing.
+                        Enables all local workspaces. Other machines wait for Nexus to confirm fleet sharing.
                       </p>
                     </Show>
                     <Show
@@ -680,16 +640,15 @@ export function ProviderEditor(p: { chat: Chat }) {
                       }
                     >
                       <p class="text-xs text-amber-200">
-                        Select at least one workspace below (or enable Share across fleet) so this provider
-                        appears for inference.
+                        Select at least one workspace below (or enable Share across fleet) so this model
+                        appears in chat.
                       </p>
                     </Show>
                     <For
                       each={bindings()}
                       fallback={
                         <p class="text-xs text-muted">
-                          No folders attached. For local chat, add a folder and then allow this provider in
-                          it.
+                          No folders attached. Add a folder first to allow this model in it.
                         </p>
                       }
                     >
@@ -708,6 +667,271 @@ export function ProviderEditor(p: { chat: Chat }) {
                     </For>
                   </fieldset>
                 </Show>
+
+                <details
+                  class="rounded-xl border border-edge bg-[#101016]/70"
+                  open={advancedOpen()}
+                  onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
+                >
+                  <summary class="flex cursor-pointer items-center gap-2 px-3.5 py-2.5 text-[13px] font-medium text-soft hover:text-ink">
+                    <ChevronRight
+                      size={15}
+                      class="transition-transform"
+                      classList={{ "rotate-90": advancedOpen() }}
+                    />
+                    Advanced settings
+                    <span class="ml-auto text-xs font-normal text-muted">
+                      Tools, token limits &amp; system info
+                    </span>
+                  </summary>
+                  <div class="space-y-4 border-t border-edge px-3.5 py-3.5">
+                    <div class="space-y-2">
+                      <div class="text-xs font-semibold tracking-wide text-muted uppercase">
+                        Individual tool permissions
+                      </div>
+                      <label class="flex items-center gap-2">
+                        <input
+                          class="!m-0 !size-4 shrink-0"
+                          name="read"
+                          type="checkbox"
+                          checked={flags().read}
+                          onChange={(e) => setFlag("read", e.currentTarget.checked)}
+                        />
+                        Read workspace files
+                      </label>
+                      <Show when={settings()?.file_tools && flags().read}>
+                        <label class="ml-6 flex items-center gap-2">
+                          <input
+                            class="!m-0 !size-4 shrink-0"
+                            name="grep"
+                            type="checkbox"
+                            checked={flags().grep}
+                            onChange={(e) => setFlag("grep", e.currentTarget.checked)}
+                          />
+                          Search across workspace files (grep)
+                        </label>
+                      </Show>
+                      <label class="flex items-center gap-2">
+                        <input
+                          class="!m-0 !size-4 shrink-0"
+                          name="patch"
+                          type="checkbox"
+                          checked={flags().patch}
+                          onChange={(e) => setFlag("patch", e.currentTarget.checked)}
+                        />
+                        Edit existing files
+                      </label>
+                      <Show when={settings()?.file_tools && flags().patch}>
+                        <label class="ml-6 flex items-center gap-2">
+                          <input
+                            class="!m-0 !size-4 shrink-0"
+                            name="create"
+                            type="checkbox"
+                            checked={flags().create}
+                            onChange={(e) => setFlag("create", e.currentTarget.checked)}
+                          />
+                          Create new files
+                        </label>
+                      </Show>
+                      <label class="flex items-center gap-2">
+                        <input
+                          class="!m-0 !size-4 shrink-0"
+                          name="test"
+                          type="checkbox"
+                          checked={flags().test}
+                          onChange={(e) => setFlag("test", e.currentTarget.checked)}
+                        />
+                        Run isolated tests
+                      </label>
+                      <label class="flex items-center gap-2">
+                        <input
+                          class="!m-0 !size-4 shrink-0"
+                          name="sandbox"
+                          type="checkbox"
+                          checked={flags().sandbox}
+                          onChange={(e) => setFlag("sandbox", e.currentTarget.checked)}
+                        />
+                        Run sandbox commands (Docker)
+                      </label>
+                      <label class="flex items-center gap-2">
+                        <input
+                          class="!m-0 !size-4 shrink-0"
+                          name="host"
+                          type="checkbox"
+                          checked={flags().host}
+                          onChange={(e) => setFlag("host", e.currentTarget.checked)}
+                        />
+                        Run full host commands
+                      </label>
+                      <Show when={flags().sandbox || flags().host}>
+                        <label class="block pt-1">
+                          {c.account.confirmActions
+                            ? "Command approval (paired CLI clients)"
+                            : "Command approval mode"}
+                          <select class={input} name="command_approval" value={spec?.command_approval ?? "ask"}>
+                            <option value="ask">Ask every time</option>
+                            <option value="task">Ask once per task</option>
+                            <option value="unattended">Unattended</option>
+                          </select>
+                        </label>
+                        <Show when={c.account.confirmActions}>
+                          <p class="text-xs leading-5 text-muted">
+                            Applies only to independently paired clients. Nexus chats use the approval picker
+                            in chat.
+                          </p>
+                        </Show>
+                      </Show>
+                    </div>
+
+                    <Show when={hosted() && (webTools().length || showSearch() || spec?.fetch_page || spec?.browser)}>
+                      <fieldset class="space-y-2 border-t border-edge pt-3">
+                        <legend class="pr-2 text-xs font-semibold tracking-wide text-muted uppercase">
+                          Public web
+                        </legend>
+                        <Show when={showSearch()}>
+                          <label class="flex items-center gap-2">
+                            <input
+                              class="!m-0 !size-4"
+                              type="checkbox"
+                              name="web_search"
+                              checked={flags().web_search}
+                              onChange={(e) => setFlag("web_search", e.currentTarget.checked)}
+                            />
+                            Search the web
+                          </label>
+                        </Show>
+                        <Show when={webTools().includes("fetch_page") || spec?.fetch_page || settings()?.web_tools !== undefined}>
+                          <label class="flex items-center gap-2">
+                            <input
+                              class="!m-0 !size-4"
+                              type="checkbox"
+                              name="fetch_page"
+                              checked={flags().fetch_page}
+                              onChange={(e) => setFlag("fetch_page", e.currentTarget.checked)}
+                            />
+                            Fetch public pages
+                          </label>
+                        </Show>
+                        <Show when={webTools().includes("browser") || spec?.browser}>
+                          <label class="flex items-center gap-2">
+                            <input
+                              class="!m-0 !size-4"
+                              type="checkbox"
+                              name="browser"
+                              checked={flags().browser}
+                              onChange={(e) => setFlag("browser", e.currentTarget.checked)}
+                            />
+                            Use the isolated browser
+                          </label>
+                        </Show>
+                        <p class="text-xs leading-5 text-muted">
+                          Also enable matching web toggles in each workspace’s tool settings.
+                        </p>
+                      </fieldset>
+                    </Show>
+
+                    <div class="space-y-3 border-t border-edge pt-3">
+                      <div class="text-xs font-semibold tracking-wide text-muted uppercase">
+                        Token &amp; run limits
+                      </div>
+                      <div class="grid grid-cols-2 gap-3">
+                        <label>
+                          Context tokens
+                          <input
+                            class={input}
+                            type="number"
+                            name="context_tokens"
+                            min="2"
+                            max="1000000"
+                            required
+                            value={spec?.context_tokens ?? 16384}
+                          />
+                        </label>
+                        <Show when={!contextReplies()}>
+                          <label>
+                            Reply tokens
+                            <input
+                              class={input}
+                              type="number"
+                              name="reply_tokens"
+                              min="1"
+                              max="16384"
+                              required
+                              value={spec?.reply_tokens ?? 1024}
+                            />
+                          </label>
+                        </Show>
+                        <Show when={settings()?.run_limits}>
+                          <label>
+                            Run tokens
+                            <input
+                              class={input}
+                              type="number"
+                              name="run_tokens"
+                              min="2"
+                              max="1000000"
+                              placeholder={contextReplies() ? "No cumulative cap" : "Match context"}
+                              value={spec?.run_limits?.tokens ?? ""}
+                            />
+                          </label>
+                          <label>
+                            Model calls per run
+                            <input
+                              class={input}
+                              type="number"
+                              name="steps"
+                              min="1"
+                              max={accountLimit() ? "4294967295" : "32"}
+                              required={!accountLimit()}
+                              placeholder="No provider cap"
+                              value={modelCap}
+                            />
+                          </label>
+                        </Show>
+                        <label>
+                          Runs per day
+                          <input
+                            class={input}
+                            type="number"
+                            name="daily_runs"
+                            min="1"
+                            max="4294967295"
+                            required
+                            value={spec?.daily_runs ?? 100}
+                          />
+                        </label>
+                      </div>
+                      <label class="flex items-center gap-2">
+                        <input class="!m-0 !size-4 shrink-0" name="usage" type="checkbox" checked={spec?.usage} />
+                        Request streamed token usage
+                      </label>
+                    </div>
+
+                    <Show when={settings()?.worker_context}>
+                      <fieldset class="space-y-2 border-t border-edge pt-3">
+                        <legend class="pr-2 text-xs font-semibold tracking-wide text-muted uppercase">
+                          Machine context in system prompt
+                        </legend>
+                        <p class="text-xs leading-5 text-muted">
+                          Include selected machine info on workspace turns (requires matching diagnostics).
+                        </p>
+                        <label class="flex items-center gap-2">
+                          <input class="!m-0 !size-4" type="checkbox" name="worker_system" checked={spec?.worker_system} />
+                          OS, CPU, memory, free disk &amp; shell
+                        </label>
+                        <label class="flex items-center gap-2">
+                          <input class="!m-0 !size-4" type="checkbox" name="worker_gpus" checked={spec?.worker_gpus} />
+                          Detected GPUs
+                        </label>
+                        <label class="flex items-center gap-2">
+                          <input class="!m-0 !size-4" type="checkbox" name="worker_network" checked={spec?.worker_network} />
+                          Network interfaces &amp; IPs
+                        </label>
+                      </fieldset>
+                    </Show>
+                  </div>
+                </details>
+
                 <Show when={error()}>
                   <p role="alert" class="text-amber-200">
                     {error()}

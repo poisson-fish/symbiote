@@ -251,6 +251,189 @@ export const canSeeImages = (worker?: Worker, model?: Model) =>
     model.features.includes("images")
   )
 
+export type CapabilityPreset = "chat" | "read_web" | "coding" | "custom"
+export interface CapabilityFlags {
+  read: boolean
+  grep: boolean
+  patch: boolean
+  create: boolean
+  test: boolean
+  sandbox: boolean
+  host: boolean
+  web_search: boolean
+  fetch_page: boolean
+  browser: boolean
+}
+export interface CapabilityOptions {
+  hosted: boolean
+  fileTools: boolean
+  webTools: boolean
+  fetchPage?: boolean
+}
+
+export function profileSlug(raw: string) {
+  const cleaned = raw
+    .trim()
+    .replace(/^web-/i, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/-{2,}/g, "-")
+    .replace(/^[-_]+|[-_]+$/g, "")
+  return cleaned.slice(0, 44)
+}
+
+export function presetCapabilities(
+  preset: Exclude<CapabilityPreset, "custom">,
+  options: CapabilityOptions,
+): CapabilityFlags {
+  const webOn = options.hosted && options.webTools
+  const fetchOn = webOn && (options.fetchPage ?? true)
+  if (preset === "chat") {
+    return {
+      read: false,
+      grep: false,
+      patch: false,
+      create: false,
+      test: false,
+      sandbox: false,
+      host: false,
+      web_search: false,
+      fetch_page: false,
+      browser: false,
+    }
+  }
+  if (preset === "read_web") {
+    return {
+      read: true,
+      grep: options.fileTools,
+      patch: false,
+      create: false,
+      test: false,
+      sandbox: false,
+      host: false,
+      web_search: webOn,
+      fetch_page: fetchOn,
+      browser: false,
+    }
+  }
+  return {
+    read: true,
+    grep: options.fileTools,
+    patch: true,
+    create: options.fileTools,
+    test: true,
+    sandbox: true,
+    host: true,
+    web_search: webOn,
+    fetch_page: fetchOn,
+    browser: false,
+  }
+}
+
+export function flagsFromSpec(spec?: ManagedProfile["spec"]): CapabilityFlags {
+  return {
+    read: !!spec?.read,
+    grep: !!spec?.grep,
+    patch: !!spec?.patch,
+    create: !!spec?.create,
+    test: !!spec?.test,
+    sandbox: !!spec?.sandbox,
+    host: !!spec?.host,
+    web_search: !!spec?.web_search,
+    fetch_page: !!spec?.fetch_page,
+    browser: !!spec?.browser,
+  }
+}
+
+export function detectCapabilityPreset(
+  flags: CapabilityFlags,
+  options: CapabilityOptions,
+): CapabilityPreset {
+  const anyWrite = flags.patch || flags.create || flags.test || flags.sandbox || flags.host
+  const anyWeb = flags.web_search || flags.fetch_page || flags.browser
+  if (!flags.read && !flags.grep && !anyWrite && !anyWeb) return "chat"
+  for (const preset of ["read_web", "coding"] as const) {
+    const target = presetCapabilities(preset, options)
+    const keys: (keyof CapabilityFlags)[] = [
+      "read",
+      "patch",
+      "test",
+      "sandbox",
+      "host",
+      "browser",
+      ...(options.fileTools ? (["grep", "create"] as const) : []),
+      ...(options.hosted && options.webTools ? (["web_search"] as const) : []),
+    ]
+    const fetchMatches =
+      !options.hosted || !options.webTools || flags.fetch_page === target.fetch_page || flags.fetch_page
+    if (fetchMatches && keys.every((k) => flags[k] === target[k])) return preset
+  }
+  return "custom"
+}
+
+export function capabilityPresetLabel(preset: CapabilityPreset, hosted = true) {
+  if (preset === "chat") return "Chat only"
+  if (preset === "read_web") return hosted ? "Read & Web" : "Read only"
+  if (preset === "coding") return "Full coding agent"
+  return "Custom"
+}
+
+const TOOL_LABELS: Record<string, string> = {
+  list: "List folders",
+  read: "Read files",
+  search: "Find in file",
+  grep: "Search across files",
+  patch: "Edit files",
+  create: "Create files",
+  test: "Run tests",
+  range: "Read extra output",
+  sandbox: "Sandbox commands",
+  shell: "Host shell",
+  powershell: "Host PowerShell",
+  web_search: "Web search",
+  fetch_page: "Fetch web pages",
+  browser: "Isolated browser",
+  edit_prompt: "Reply preferences",
+  images: "Images",
+  inspect: "Diagnostics",
+  terminal: "Interactive terminal",
+  transfer: "File transfer",
+  desktop: "Desktop control",
+}
+
+export function toolLabel(id: string) {
+  if (TOOL_LABELS[id]) return TOOL_LABELS[id]
+  if (id.startsWith("runner:")) return "Test runner: " + id.slice(7)
+  return id.replaceAll("_", " ")
+}
+
+export type ToolApprovalState = "auto" | "ask"
+export interface ActiveTool {
+  id: string
+  label: string
+  approval: ToolApprovalState
+}
+export interface BlockedTool {
+  id: string
+  label: string
+  reason: string
+  target?: "models" | "workspace" | "approval"
+}
+export interface EffectiveTools {
+  mode: "unavailable" | "chat_only" | "tools"
+  active: ActiveTool[]
+  blocked: BlockedTool[]
+}
+
+function hasRecoveryNotice(lines?: Line[]) {
+  if (!lines?.length) return false
+  return lines.some(
+    (line) =>
+      line.label === "Notice" &&
+      /unresolved|interrupted action|read-only recovery/i.test(line.text),
+  )
+}
+
 // Discovery lists the union of tools for all models on the worker. A chat
 // also needs the selected provider's opt-in and a permitting approval profile.
 export function webSearchStatus(
@@ -258,6 +441,7 @@ export function webSearchStatus(
   worker: Worker | undefined,
   model: Model | undefined,
   approval: Profile,
+  lines?: Line[],
 ) {
   if (!data || !worker || !model) return
   const settings = data.provider_settings
@@ -269,10 +453,10 @@ export function webSearchStatus(
   if (!worker.online || worker.enabled === false) return "Resume or reconnect this workspace."
   if (model.destination !== "hosted" || model.subscription)
     return "Choose a hosted API model that supports workspace tools."
-  if (service === false) return "Set up search on the chat host under Tools → Web services."
+  if (service === false) return "Set up search on the chat host under Models & Web → Web services."
   if (!offered || model.outbound !== "workspace") {
     if (model.selector.includes("/")) return "Enable search on the machine sharing this model."
-    return "Enable Search the web in Model providers → Public web, then start a new chat."
+    return "Enable Search the web in Models & Web → Public web, then start a new chat."
   }
   if (!permitted) return "Check Search the web in this workspace’s tool settings and your account access."
   if (rulesFor(approval).search === "block")
@@ -280,7 +464,306 @@ export function webSearchStatus(
   const limits = settings?.profiles.find((p) => p.id === model.selector)?.spec.run_limits
   if ((limits?.model_calls ?? limits?.steps) === 1)
     return "Allow at least two model calls per run for the search and the answer."
+  if (hasRecoveryNotice(lines))
+    return "This session is recovering from an interrupted action. Start a new chat to use web search."
   return "Enabled for this model and workspace."
+}
+
+export function effectiveTools(
+  data: Discovery | undefined,
+  worker: Worker | undefined,
+  model: Model | undefined,
+  approval: Profile,
+  lines?: Line[],
+): EffectiveTools {
+  if (!data || !worker || !model) return { mode: "unavailable", active: [], blocked: [] }
+  if (data.hosting === false || worker.enabled === false || !worker.online) {
+    return { mode: "unavailable", active: [], blocked: [] }
+  }
+  const active: ActiveTool[] = []
+  const blocked: BlockedTool[] = []
+  const settings = data.provider_settings
+  const webTools = settings?.web_tools
+  const isChatOnly = data.chat_only === worker
+  const rules = rulesFor(approval)
+  const approvalState = (rule: ReturnType<typeof rulesFor>[keyof ReturnType<typeof rulesFor>]): ToolApprovalState =>
+    rule === "auto" ? "auto" : "ask"
+
+  if (isChatOnly || model.outbound !== "workspace") {
+    const search = webSearchStatus(data, worker, model, approval, lines)
+    if (search && !search.startsWith("Enabled")) {
+      blocked.push({
+        id: "web_search",
+        label: toolLabel("web_search"),
+        reason: search,
+        target: isChatOnly ? "workspace" : "models",
+      })
+    }
+    return { mode: "chat_only", active, blocked }
+  }
+
+  const wTools = new Set(worker.tools)
+  const mFeatures = new Set(model.features)
+  const limits = settings?.profiles.find((p) => p.id === model.selector)?.spec.run_limits
+  const singleCall = (limits?.model_calls ?? limits?.steps) === 1
+  const recovery = hasRecoveryNotice(lines)
+
+  // File reading tools
+  const readTools = (["list", "read", "search"] as const).filter((t) => wTools.has(t))
+  if (readTools.length) {
+    if (!mFeatures.has("read")) {
+      blocked.push({
+        id: "read",
+        label: toolLabel("read"),
+        reason: "Enable file reads on this model in Models & Web.",
+        target: "models",
+      })
+    } else if (rules.reads === "block") {
+      blocked.push({
+        id: "read",
+        label: toolLabel("read"),
+        reason: "Blocked by the current approval mode.",
+        target: "approval",
+      })
+    } else {
+      for (const id of readTools) active.push({ id, label: toolLabel(id), approval: "auto" })
+    }
+  } else if (mFeatures.has("read")) {
+    blocked.push({
+      id: "read",
+      label: toolLabel("read"),
+      reason: "File reading is disabled in this workspace’s tool settings.",
+      target: "workspace",
+    })
+  }
+
+  // Recursive grep
+  if (wTools.has("grep") || mFeatures.has("grep")) {
+    if (wTools.has("grep") && mFeatures.has("read") && mFeatures.has("grep") && rules.reads !== "block") {
+      active.push({ id: "grep", label: toolLabel("grep"), approval: "auto" })
+    } else if (wTools.has("grep") && (!mFeatures.has("read") || !mFeatures.has("grep"))) {
+      blocked.push({
+        id: "grep",
+        label: toolLabel("grep"),
+        reason: "Enable file search on this model in Models & Web.",
+        target: "models",
+      })
+    } else if (mFeatures.has("grep") && !wTools.has("grep")) {
+      blocked.push({
+        id: "grep",
+        label: toolLabel("grep"),
+        reason: "Disabled in this workspace’s tool settings.",
+        target: "workspace",
+      })
+    }
+  }
+
+  // Edits & file creation
+  for (const id of ["patch", "create"] as const) {
+    const modelHas = id === "patch" ? mFeatures.has("patch") : mFeatures.has("patch") && mFeatures.has("create")
+    const workerHas = wTools.has(id)
+    if (!modelHas && !workerHas) continue
+    if (modelHas && workerHas && rules.files !== "block" && !recovery) {
+      active.push({ id, label: toolLabel(id), approval: approvalState(rules.files) })
+    } else if (recovery && modelHas && workerHas) {
+      blocked.push({
+        id,
+        label: toolLabel(id),
+        reason: "Start a new chat to resume actions after an interrupted turn.",
+      })
+    } else if (!modelHas) {
+      blocked.push({
+        id,
+        label: toolLabel(id),
+        reason: "Enable file edits on this model in Models & Web.",
+        target: "models",
+      })
+    } else if (!workerHas) {
+      blocked.push({
+        id,
+        label: toolLabel(id),
+        reason: "Disabled in this workspace’s tool settings.",
+        target: "workspace",
+      })
+    } else {
+      blocked.push({
+        id,
+        label: toolLabel(id),
+        reason: "Blocked by the current approval mode (Read Only).",
+        target: "approval",
+      })
+    }
+  }
+
+  // Isolated tests
+  if (wTools.has("test") || mFeatures.has("test")) {
+    if (wTools.has("test") && mFeatures.has("test") && rules.tests !== "block" && !recovery) {
+      active.push({ id: "test", label: toolLabel("test"), approval: approvalState(rules.tests) })
+    } else if (!mFeatures.has("test")) {
+      blocked.push({
+        id: "test",
+        label: toolLabel("test"),
+        reason: "Enable isolated tests on this model in Models & Web.",
+        target: "models",
+      })
+    } else if (!wTools.has("test")) {
+      blocked.push({
+        id: "test",
+        label: toolLabel("test"),
+        reason: "Disabled in this workspace’s tool settings.",
+        target: "workspace",
+      })
+    } else if (rules.tests === "block") {
+      blocked.push({
+        id: "test",
+        label: toolLabel("test"),
+        reason: "Blocked by the current approval mode.",
+        target: "approval",
+      })
+    }
+  }
+
+  // Sandbox commands
+  if (wTools.has("sandbox") || mFeatures.has("sandbox")) {
+    if (wTools.has("sandbox") && mFeatures.has("sandbox") && rules.sandbox !== "block" && !recovery) {
+      active.push({ id: "sandbox", label: toolLabel("sandbox"), approval: approvalState(rules.sandbox) })
+    } else if (!mFeatures.has("sandbox")) {
+      blocked.push({
+        id: "sandbox",
+        label: toolLabel("sandbox"),
+        reason: "Enable sandbox commands on this model in Models & Web.",
+        target: "models",
+      })
+    } else if (!wTools.has("sandbox")) {
+      blocked.push({
+        id: "sandbox",
+        label: toolLabel("sandbox"),
+        reason: "Commands are not set to Sandbox in this workspace’s settings.",
+        target: "workspace",
+      })
+    } else if (rules.sandbox === "block") {
+      blocked.push({
+        id: "sandbox",
+        label: toolLabel("sandbox"),
+        reason: "Blocked by the current approval mode.",
+        target: "approval",
+      })
+    }
+  }
+
+  // Host commands (shell / powershell)
+  const hostTools = (["shell", "powershell"] as const).filter((t) => wTools.has(t))
+  if (hostTools.length || mFeatures.has("host")) {
+    if (hostTools.length && mFeatures.has("host") && rules.host !== "block" && !recovery) {
+      for (const id of hostTools)
+        active.push({ id, label: toolLabel(id), approval: approvalState(rules.host) })
+    } else if (!mFeatures.has("host")) {
+      blocked.push({
+        id: hostTools[0] ?? "shell",
+        label: toolLabel(hostTools[0] ?? "shell"),
+        reason: "Enable host commands on this model in Models & Web.",
+        target: "models",
+      })
+    } else if (!hostTools.length) {
+      blocked.push({
+        id: "shell",
+        label: "Host commands",
+        reason: "Commands are not set to Full host in this workspace’s settings.",
+        target: "workspace",
+      })
+    } else if (rules.host === "block") {
+      blocked.push({
+        id: hostTools[0] ?? "shell",
+        label: toolLabel(hostTools[0] ?? "shell"),
+        reason: "Blocked by the current approval mode.",
+        target: "approval",
+      })
+    }
+  }
+
+  // Extra output reading
+  if (
+    wTools.has("range") &&
+    active.some((t) => ["test", "sandbox", "shell", "powershell"].includes(t.id))
+  ) {
+    active.push({ id: "range", label: toolLabel("range"), approval: "auto" })
+  }
+
+  // Web search
+  const search = webSearchStatus(data, worker, model, approval, lines)
+  if (search) {
+    if (search.startsWith("Enabled")) {
+      active.push({ id: "web_search", label: toolLabel("web_search"), approval: approvalState(rules.search) })
+    } else {
+      const target =
+        rules.search === "block"
+          ? "approval"
+          : !wTools.has("web_search") &&
+              model.destination === "hosted" &&
+              !model.subscription &&
+              mFeatures.has("web_search") &&
+              webTools?.includes("web_search") !== false
+            ? "workspace"
+            : "models"
+      blocked.push({ id: "web_search", label: toolLabel("web_search"), reason: search, target })
+    }
+  }
+
+  // Fetch public pages & isolated browser
+  for (const id of ["fetch_page", "browser"] as const) {
+    const service = webTools === undefined ? undefined : webTools.includes(id)
+    const offered = mFeatures.has(id)
+    const permitted = wTools.has(id)
+    if (!service && !offered && !permitted) continue
+    if (
+      model.destination === "hosted" &&
+      !model.subscription &&
+      service !== false &&
+      offered &&
+      permitted &&
+      rules.web !== "block" &&
+      !singleCall &&
+      !recovery
+    ) {
+      active.push({ id, label: toolLabel(id), approval: approvalState(rules.web) })
+    } else {
+      let reason = ""
+      let target: BlockedTool["target"] = "models"
+      if (model.destination !== "hosted" || model.subscription) {
+        reason = "Requires a hosted API model."
+      } else if (service === false) {
+        reason =
+          id === "fetch_page"
+            ? "Enable public page retrieval under Models & Web → Web services."
+            : "Browser isolation is not enabled on this machine."
+      } else if (!offered) {
+        reason = `Enable ${toolLabel(id)} on this model in Models & Web.`
+      } else if (!permitted) {
+        reason = `Enable ${toolLabel(id)} in this workspace’s tool settings.`
+        target = "workspace"
+      } else if (rules.web === "block") {
+        reason = "Blocked by the current approval mode."
+        target = "approval"
+      } else if (singleCall) {
+        reason = "Allow at least two model calls per run."
+      } else if (recovery) {
+        reason = "Start a new chat to resume web actions."
+      }
+      if (reason) blocked.push({ id, label: toolLabel(id), reason, target })
+    }
+  }
+
+  // Reply preferences
+  if (wTools.has("edit_prompt") && rules.preferences !== "block" && !recovery) {
+    active.push({ id: "edit_prompt", label: toolLabel("edit_prompt"), approval: approvalState(rules.preferences) })
+  }
+
+  // Images
+  if (canSeeImages(worker, model)) {
+    active.push({ id: "images", label: toolLabel("images"), approval: "auto" })
+  }
+
+  return { mode: "tools", active, blocked }
 }
 
 export function routeFor(data?: Discovery, worker?: Worker, model?: Model): Route | undefined {

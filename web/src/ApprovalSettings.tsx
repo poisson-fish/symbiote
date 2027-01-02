@@ -1,5 +1,5 @@
 import { createSignal, For, Show } from "solid-js"
-import { Copy, Gauge, Pencil, Plus, ShieldCheck, Trash2, Zap } from "lucide-solid"
+import { ChevronRight, Copy, Gauge, Pencil, Plus, ShieldCheck, Trash2, Zap } from "lucide-solid"
 import {
   approvalWindows,
   byId,
@@ -73,8 +73,7 @@ function ToolLimit(props: { value: number; save: (limit: number) => void }) {
         </button>
       </div>
       <p class="text-xs leading-5 text-muted">
-        Applies to each message you send on updated agents. The final answer is separate.
-        Token, time and provider limits still apply. More calls may increase costs.
+        Max tool calls per message (excluding the final answer). Provider token and daily limits still apply.
       </p>
     </form>
   )
@@ -85,6 +84,7 @@ export function ApprovalEditor(props: { nexus?: boolean; settings: ApprovalSetti
   const [busy, setBusy] = createSignal(false)
   const [error, setError] = createSignal("")
   const [warning, setWarning] = createSignal(false)
+  const [advancedOpen, setAdvancedOpen] = createSignal(false)
   function edit(p: Profile, duplicate = false) {
     setError("")
     setWarning(false)
@@ -129,6 +129,87 @@ export function ApprovalEditor(props: { nexus?: boolean; settings: ApprovalSetti
   }
   const hasSpace = () => props.settings.custom.length < 16
   const selected = () => byId(props.settings)
+  const primaryProfiles = (): Profile[] =>
+    props.nexus ? (["read_only", "restricted", "turbo"] as const) : profiles(props.settings)
+  const defaultOptions = (): Profile[] => {
+    if (!props.nexus) return profiles(props.settings)
+    const items: Profile[] = ["read_only", "restricted", "turbo", ...props.settings.custom]
+    if (props.settings.default === "unrestricted") items.splice(2, 0, "unrestricted")
+    return items
+  }
+  const advancedProfiles = (): Profile[] =>
+    props.nexus ? (["unrestricted", ...props.settings.custom] as Profile[]) : []
+
+  function modeDescription(p: Profile) {
+    if (props.nexus && p === "turbo")
+      return "Verify once per chat to auto-approve enabled tools for 15 minutes."
+    if (props.nexus && p === "unrestricted")
+      return "Applies only to independently paired CLI clients. Nexus browser chats still ask before acting."
+    if (typeof p === "string") return descriptions[p]
+    return "Custom · v" + p.revision
+  }
+
+  function ProfileRow(r: { p: Profile }) {
+    const p = r.p
+    return (
+      <div class="flex items-center gap-1 py-3">
+        <div class="min-w-0 flex-1">
+          <strong
+            class="flex flex-wrap items-center gap-1.5 break-all font-medium"
+            classList={{ "text-amber-200": p === "turbo" }}
+          >
+            <Show when={p === "turbo"}>
+              <Zap size={15} />
+            </Show>
+            {profileName(p)}
+            <Show when={profileId(p) === profileId(selected())}>
+              <span class="text-xs text-lilac">Default</span>
+            </Show>
+          </strong>
+          <div class="mt-1 text-xs leading-5 text-muted">{modeDescription(p)}</div>
+        </div>
+        <Show when={!props.nexus || typeof p !== "string" || p === "unrestricted"}>
+          <button
+            type="button"
+            class="icon icon-btn"
+            disabled={!hasSpace()}
+            title={"Duplicate " + profileName(p)}
+            onClick={() => edit(p, true)}
+          >
+            <Copy size={15} />
+          </button>
+        </Show>
+        {typeof p !== "string" && (
+          <>
+            <button
+              type="button"
+              class="icon icon-btn"
+              title={"Edit " + p.name}
+              onClick={() => edit(p)}
+            >
+              <Pencil size={15} />
+            </button>
+            <button
+              type="button"
+              class="icon icon-btn"
+              title={"Delete " + p.name}
+              onClick={() => {
+                if (confirm("Delete " + p.name + "? Existing chats keep their saved revision."))
+                  void save({
+                    ...props.settings,
+                    default: p.id === props.settings.default ? "restricted" : props.settings.default,
+                    custom: props.settings.custom.filter((q) => q.id !== p.id),
+                  })
+              }}
+            >
+              <Trash2 size={15} />
+            </button>
+          </>
+        )}
+      </div>
+    )
+  }
+
   return (
     <fieldset disabled={busy()} class="min-w-0 space-y-4 text-sm">
       <Show keyed when={props.settings.tool_call_limit !== undefined && String(props.settings.tool_call_limit)}>
@@ -141,7 +222,7 @@ export function ApprovalEditor(props: { nexus?: boolean; settings: ApprovalSetti
       </Show>
       <div class="flex items-center gap-2">
         <ShieldCheck size={18} class="text-lilac" />
-        <h2>Approval profiles</h2>
+        <h2>Approval mode</h2>
       </div>
       <Show
         when={draft()}
@@ -160,7 +241,7 @@ export function ApprovalEditor(props: { nexus?: boolean; settings: ApprovalSetti
                   if (value !== "turbo") void save({ ...props.settings, default: value })
                 }}
               >
-                <For each={profiles(props.settings)}>
+                <For each={defaultOptions()}>
                   {(p) => (
                     <option value={profileId(p)} selected={profileId(p) === props.settings.default}>
                       {profileName(p)}
@@ -180,12 +261,11 @@ export function ApprovalEditor(props: { nexus?: boolean; settings: ApprovalSetti
                 </strong>
                 <p>
                   {props.nexus
-                    ? "On updated agents, verify once per chat to auto-approve enabled actions for 15 minutes. Independently paired clients can run them automatically without this step. "
-                    : "New chats can change files, run commands and send data to external services without asking. "}
-                  Host commands can reach files and credentials outside your workspace. Unintended changes,
-                  data loss or disclosure are possible.
+                    ? "Verify once per chat to auto-approve enabled actions for 15 minutes. "
+                    : "New chats can edit files, run commands, and make web requests without asking. "}
+                  Host commands can access files and credentials outside your workspace. All automatic
+                  approvals are logged in chat history.
                 </p>
-                <p>Automatic approvals will appear in chat history.</p>
                 <div class="flex flex-wrap gap-2">
                   <button type="button" class="btn" onClick={() => setWarning(false)}>
                     Cancel
@@ -201,10 +281,7 @@ export function ApprovalEditor(props: { nexus?: boolean; settings: ApprovalSetti
               </div>
             </Show>
             <p class="text-xs leading-5 text-muted">
-              Existing chats keep their selection and revision.{" "}
-              {props.nexus
-                ? "On updated agents, Turbo runs enabled actions automatically for 15 minutes after verification in that chat. Lock Turbo or reload to stop. Other profiles and older agents still require a click for each permitted change, command, test and web request."
-                : "Turbo skips approval prompts. If a worker requires independent consent, Turbo cannot run that action."}
+              Applies to new chats. Existing chats keep their selected mode.
             </p>
             <Show when={props.settings.approval_timeout_seconds !== undefined}>
               <label class="block text-[13px] font-medium text-soft">
@@ -229,84 +306,50 @@ export function ApprovalEditor(props: { nexus?: boolean; settings: ApprovalSetti
                 </select>
               </label>
               <p class="text-xs leading-5 text-muted">
-                Applies to each request starting with your next message in any chat.{" "}
                 {props.settings.approval_timeout_seconds === 0
-                  ? "No limit keeps the turn waiting until you decide or the turn stops."
-                  : "An expired request won’t run."}
+                  ? "No limit keeps a pending action waiting until you approve or deny it."
+                  : "Expired approval requests are automatically skipped."}
               </p>
             </Show>
             <div class="divide-y divide-edge border-y border-edge">
-              <For each={profiles(props.settings)}>
-                {(p) => (
-                  <div class="flex items-center gap-1 py-3">
-                    <div class="min-w-0 flex-1">
-                      <strong
-                        class="flex flex-wrap items-center gap-1.5 break-all font-medium"
-                        classList={{ "text-amber-200": p === "turbo" }}
-                      >
-                        <Show when={p === "turbo"}>
-                          <Zap size={15} />
-                        </Show>
-                        {profileName(p)}
-                        <Show when={profileId(p) === profileId(selected())}>
-                          <span class="text-xs text-lilac">Default</span>
-                        </Show>
-                      </strong>
-                      <div class="mt-1 text-xs leading-5 text-muted">
-                        {props.nexus && p === "turbo"
-                          ? "Verify once to auto-approve enabled actions for 15 minutes on this connection."
-                          : props.nexus && p === "unrestricted"
-                            ? "Configured automatic approvals apply only to independently paired clients."
-                            : typeof p === "string"
-                              ? descriptions[p]
-                              : "Custom · v" + p.revision}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      class="icon icon-btn"
-                      disabled={!hasSpace()}
-                      title={"Duplicate " + profileName(p)}
-                      onClick={() => edit(p, true)}
-                    >
-                      <Copy size={15} />
-                    </button>
-                    {typeof p !== "string" && (
-                      <>
-                        <button
-                          type="button"
-                          class="icon icon-btn"
-                          title={"Edit " + p.name}
-                          onClick={() => edit(p)}
-                        >
-                          <Pencil size={15} />
-                        </button>
-                        <button
-                          type="button"
-                          class="icon icon-btn"
-                          title={"Delete " + p.name}
-                          onClick={() => {
-                            if (confirm("Delete " + p.name + "? Existing chats keep their saved revision."))
-                              void save({
-                                ...props.settings,
-                                default:
-                                  p.id === props.settings.default ? "restricted" : props.settings.default,
-                                custom: props.settings.custom.filter((q) => q.id !== p.id),
-                              })
-                          }}
-                        >
-                          <Trash2 size={15} />
-                        </button>
-                      </>
-                    )}
-                  </div>
-                )}
-              </For>
+              <For each={primaryProfiles()}>{(p) => <ProfileRow p={p} />}</For>
             </div>
-            <button type="button" class="btn" disabled={!hasSpace()} onClick={() => edit("restricted")}>
-              <Plus size={16} />
-              New profile
-            </button>
+            <Show
+              when={props.nexus}
+              fallback={
+                <button type="button" class="btn" disabled={!hasSpace()} onClick={() => edit("restricted")}>
+                  <Plus size={16} />
+                  New profile
+                </button>
+              }
+            >
+              <details
+                class="rounded-xl border border-edge bg-[#101016]/70"
+                open={advancedOpen() || props.settings.custom.length > 0}
+                onToggle={(e) => setAdvancedOpen(e.currentTarget.open)}
+              >
+                <summary class="flex cursor-pointer items-center gap-2 px-3.5 py-2.5 text-[13px] font-medium text-soft hover:text-ink">
+                  <ChevronRight
+                    size={15}
+                    class="transition-transform"
+                    classList={{ "rotate-90": advancedOpen() || props.settings.custom.length > 0 }}
+                  />
+                  Advanced &amp; paired-client profiles
+                  <Show when={props.settings.custom.length > 0}>
+                    <span class="ml-auto text-xs text-muted">{props.settings.custom.length} custom</span>
+                  </Show>
+                </summary>
+                <div class="space-y-3 border-t border-edge px-3.5 pb-3.5">
+                  <div class="divide-y divide-edge">
+                    <For each={advancedProfiles()}>{(p) => <ProfileRow p={p} />}</For>
+                  </div>
+                  <button type="button" class="btn" disabled={!hasSpace()} onClick={() => edit("restricted")}>
+                    <Plus size={16} />
+                    New custom profile
+                  </button>
+                </div>
+              </details>
+            </Show>
           </>
         }
       >
@@ -350,9 +393,8 @@ export function ApprovalEditor(props: { nexus?: boolean; settings: ApprovalSetti
             </For>
             <p class="text-xs leading-5 text-muted">
               {props.nexus
-                ? "In Nexus account chats, custom profiles still require manual review. "
+                ? "Custom profiles still require click confirmation in Nexus browser chats. "
                 : "Auto-approved actions run without asking. "}
-              Host commands can access files, the network and credentials even when other tools are blocked.
               Saved changes apply when you next select this profile.
             </p>
             <div class="flex gap-2">

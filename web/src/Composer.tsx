@@ -1,21 +1,24 @@
 import { descriptions, profiles, revisionName, timeLeft, type Profile } from "./approvals"
-import { createEffect, createSignal, For, onCleanup, Show } from "solid-js"
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js"
 import {
   ArrowUp,
+  ArrowUpRight,
   ShieldCheck,
   Zap,
   ChevronDown,
   Cpu,
   FileText,
+  Globe,
   Paperclip,
   Square,
+  Wrench,
   X,
   Folder,
   LoaderCircle,
   CircleAlert,
 } from "lucide-solid"
 import type { Chat } from "./chat"
-import { attach, limit, type Attachment } from "./model"
+import { attach, effectiveTools, limit, type Attachment, type BlockedTool } from "./model"
 
 function Chip(props: { file: Attachment; remove: () => void; disabled: boolean }) {
   const file = props.file,
@@ -68,10 +71,20 @@ function ProfilePicker(props: { chat: Chat }) {
           ? descriptions[p]
           : revisionName(p)
   const key = (p: Profile) => (typeof p === "string" ? revisionName(p) : p.id + ":" + p.revision)
-  // An older revision can still be pinned after the template was edited or removed.
+  const optionLabel = (p: Profile) => {
+    if (p === "read_only") return "Read Only — Read files only"
+    if (p === "restricted") return "Restricted — Ask before acting"
+    if (p === "turbo")
+      return c.account.confirmActions ? "Turbo — Auto-approve (15 min)" : "Turbo — No prompts"
+    return revisionName(p)
+  }
+  // Hide Unrestricted in Nexus browser chats (where it behaves like Restricted),
+  // unless it is already active on this session.
   const choices = () => {
-    const current = c.approval(),
-      items = profiles(c.approvalSettings())
+    const current = c.approval()
+    const items = profiles(c.approvalSettings()).filter(
+      (p) => !(c.account.confirmActions && p === "unrestricted"),
+    )
     if (!items.some((p) => key(p) === key(current))) items.push(current)
     return items
   }
@@ -100,8 +113,7 @@ function ProfilePicker(props: { chat: Chat }) {
         <For each={choices()}>
           {(p) => (
             <option value={key(p)} selected={key(p) === key(c.approval())}>
-              {revisionName(p)}
-              {p === "turbo" && !c.account.confirmActions ? " — No prompts" : ""}
+              {optionLabel(p)}
             </option>
           )}
         </For>
@@ -131,8 +143,8 @@ function NexusApprovalStatus({ chat }: { chat: Chat }) {
           fallback={
             <span>
               {chat.active()
-                ? "Turbo locked. Review the remaining actions individually."
-                : "Turbo locked. Verify on send to auto-approve actions in this chat for 15 minutes."}
+                ? "Turbo locked. Review remaining actions individually."
+                : "Turbo locked. Verify on send to auto-approve actions for 15 minutes."}
             </span>
           }
         >
@@ -146,11 +158,33 @@ function NexusApprovalStatus({ chat }: { chat: Chat }) {
   )
 }
 
-export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") => void }) {
+export function Composer(props: {
+  chat: Chat
+  pick: (kind: "worker" | "model") => void
+  machine?: (worker?: string) => void
+  providers?: () => void
+}) {
   const c = props.chat
   let input!: HTMLInputElement, field!: HTMLTextAreaElement
   const [reading, setReading] = createSignal(false)
   const [dragging, setDragging] = createSignal(false)
+  const [showTools, setShowTools] = createSignal(false)
+  const tools = createMemo(() => effectiveTools(c.data(), c.worker(), c.model(), c.approval(), c.lines()))
+  const webActive = () => tools().active.some((t) => t.id === "web_search")
+  const webBlocked = () => tools().blocked.some((t) => t.id === "web_search")
+
+  function jump(item: BlockedTool) {
+    setShowTools(false)
+    if (item.target === "models") {
+      if (props.providers) props.providers()
+      else props.pick("model")
+    } else if (item.target === "workspace") {
+      if (c.chatOnly()) props.pick("worker")
+      else if (props.machine && c.worker()) props.machine(c.worker()!.worker)
+      else props.pick("worker")
+    }
+  }
+
   async function add(files: File[]) {
     if (c.blocked() || reading() || !files.length) return
     const before = c.files()
@@ -190,6 +224,83 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
         }
       >
         <NexusApprovalStatus chat={c} />
+      </Show>
+      <Show when={showTools() && c.route() && !c.history()}>
+        <div
+          role="region"
+          aria-label="Tools in this chat"
+          class="mb-2 space-y-2.5 rounded-2xl border border-edge bg-panel p-3.5 text-xs"
+        >
+          <div class="flex items-center justify-between gap-2">
+            <strong class="flex items-center gap-1.5 text-[13px] font-medium text-white">
+              <Wrench size={14} class="text-lilac" />
+              Tools available in this chat
+            </strong>
+            <button type="button" class="icon" title="Close" onClick={() => setShowTools(false)}>
+              <X size={14} />
+            </button>
+          </div>
+          <Show
+            when={tools().active.length > 0}
+            fallback={
+              <p class="text-muted">
+                {tools().mode === "chat_only"
+                  ? c.chatOnly()
+                    ? "No workspace selected — prompts and replies only."
+                    : "This model is configured as Chat only (no workspace or web tools)."
+                  : "No tools are active for this model, workspace, and approval mode."}
+              </p>
+            }
+          >
+            <div class="flex flex-wrap gap-1.5">
+              <For each={tools().active}>
+                {(tool) => (
+                  <span class="inline-flex items-center gap-1 rounded-md border border-edge bg-white/[.04] px-2 py-1 text-soft">
+                    <Show when={tool.id === "web_search"}>
+                      <Globe size={12} class="text-mint" />
+                    </Show>
+                    {tool.label}
+                    <Show when={tool.approval === "ask"}>
+                      <span class="text-[10px] text-muted">· Ask</span>
+                    </Show>
+                  </span>
+                )}
+              </For>
+            </div>
+          </Show>
+          <Show when={tools().blocked.length > 0}>
+            <div class="space-y-1.5 border-t border-edge pt-2.5">
+              <div class="text-[11px] font-medium text-muted">Unavailable / needs setup</div>
+              <For each={tools().blocked}>
+                {(item) => (
+                  <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-muted">
+                    <span class="font-medium text-amber-200">{item.label}:</span>
+                    <span class="min-w-0 flex-1">{item.reason}</span>
+                    <Show
+                      when={
+                        (item.target === "models" && (props.providers || c.data()?.provider_settings)) ||
+                        (item.target === "workspace" && (c.chatOnly() || (props.machine && c.worker())))
+                      }
+                    >
+                      <button
+                        type="button"
+                        class="inline-flex items-center gap-0.5 text-lilac hover:underline"
+                        onClick={() => jump(item)}
+                      >
+                        {item.target === "models"
+                          ? "Models & Web"
+                          : c.chatOnly()
+                            ? "Choose workspace"
+                            : "Workspace settings"}
+                        <ArrowUpRight size={12} />
+                      </button>
+                    </Show>
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
+        </div>
       </Show>
       <Show when={c.error()}>
         <div
@@ -234,7 +345,7 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
               </div>
               <Show when={!c.images() && c.files().some((f) => f.image)}>
                 <p class="mb-2 text-xs text-amber-200">
-                  Remove the image or choose a provider with image access.
+                  Remove the image or choose a model with image access.
                 </p>
               </Show>
               <p class="mb-2 text-xs text-muted">
@@ -300,12 +411,12 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
                 id="model"
                 class="choice"
                 aria-label="Choose model provider"
-                title={c.target() || "Choose model provider"}
+                title={c.target() || "Choose model"}
                 disabled={!c.ready() || c.sending()}
                 onClick={() => props.pick("model")}
               >
                 <Cpu class="text-lilac" size={16} />
-                <span class="truncate">{c.model()?.model || c.profile() || "Provider"}</span>
+                <span class="truncate">{c.model()?.model || c.profile() || "Model"}</span>
                 <ChevronDown size={13} />
               </button>
               <button
@@ -353,14 +464,18 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
           </div>
         }
       >
-        <div class="btn w-full">
-          Read-only session{" "}
-          <button class="text-lilac" onClick={() => c.open()}>
+        <div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-edge bg-panel px-4 py-2.5 text-[13px] text-soft">
+          <span>
+            {c.history()
+              ? "Read-only session — model or workspace settings changed since this chat started."
+              : "Read-only session"}
+          </span>
+          <button class="font-medium text-lilac hover:underline" onClick={() => c.open()}>
             New session
           </button>
         </div>
       </Show>
-      <div class="mt-2 flex min-h-4 items-center justify-between gap-2 px-1 text-[11px] text-muted">
+      <div class="mt-2 flex min-h-4 flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-muted">
         <Show when={c.model()?.subscription === "chatgpt"}>
           <span>
             Using ChatGPT plan ·{" "}
@@ -369,26 +484,51 @@ export function Composer(props: { chat: Chat; pick: (kind: "worker" | "model") =
             </a>
           </span>
         </Show>
-        <span role="status">
-          {c.status() ||
-            (c.data()?.hosting === false
-              ? "Chat hosting paused"
-              : c.worker()?.enabled === false
-                ? "Workspace paused"
-                : c.worker() && !c.worker()?.online
-                  ? "Workspace offline"
-                  : !c.worker()
-                    ? c.targets().length
-                      ? "Choose a workspace"
-                      : "No workspaces available"
-                    : !c.route()
-                      ? "Select an available provider"
-                      : c.model()?.origin +
-                        " · " +
-                        (!c.chatOnly() && c.model()?.outbound === "workspace"
-                          ? "Workspace access"
-                          : "Prompt only"))}
-        </span>
+        <Show
+          when={c.route() && !c.status() && !c.history()}
+          fallback={
+            <span role="status">
+              {c.status() ||
+                (c.data()?.hosting === false
+                  ? "Chat hosting paused"
+                  : c.worker()?.enabled === false
+                    ? "Workspace paused"
+                    : c.worker() && !c.worker()?.online
+                      ? "Workspace offline"
+                      : !c.worker()
+                        ? c.targets().length
+                          ? "Choose a workspace"
+                          : "No workspaces available"
+                        : !c.route()
+                          ? "Select an available model"
+                          : c.model()?.origin)}
+            </span>
+          }
+        >
+          <button
+            type="button"
+            class="inline-flex items-center gap-1.5 rounded px-1 py-0.5 text-left text-[11px] text-muted hover:bg-white/5 hover:text-soft"
+            aria-expanded={showTools()}
+            onClick={() => setShowTools(!showTools())}
+          >
+            <Show when={webActive()} fallback={<Wrench size={12} />}>
+              <Globe size={12} class="text-mint" />
+            </Show>
+            <span>
+              {tools().mode === "chat_only"
+                ? "Chat only"
+                : tools().active.length === 0
+                  ? "No active tools"
+                  : `${tools().active.length} ${tools().active.length === 1 ? "tool" : "tools"}${webActive() ? " · Web search" : ""}`}
+            </span>
+            <Show when={webBlocked()}>
+              <span class="text-amber-200">· Web search off</span>
+            </Show>
+            <Show when={!webBlocked() && tools().blocked.length > 0}>
+              <span class="text-amber-200">· {tools().blocked.length} blocked</span>
+            </Show>
+          </button>
+        </Show>
         <Show
           when={c.size() > 3000 || c.files().length}
           fallback={

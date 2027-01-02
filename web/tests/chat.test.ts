@@ -7,6 +7,12 @@ import {
   attach,
   bytes,
   canSeeImages,
+  capabilityPresetLabel,
+  detectCapabilityPreset,
+  effectiveTools,
+  presetCapabilities,
+  profileSlug,
+  toolLabel,
   webSearchStatus,
   prompt,
   chatTargets,
@@ -449,4 +455,110 @@ test("review timeout defaults to five minutes and formats the time remaining", (
   assert.equal(timeLeft(61), "1m 01s left")
   assert.equal(timeLeft(30), "30s left")
   assert.equal(timeLeft(3600), "1h 0m left")
+})
+
+test("profileSlug normalizes friendly model names without doubling the web- prefix", () => {
+  assert.equal(profileSlug("Claude Sonnet 4.5"), "claude-sonnet-4-5")
+  assert.equal(profileSlug("web-demo"), "demo")
+  assert.equal(profileSlug("  my_local--model!! "), "my_local-model")
+  assert.equal(profileSlug("!!!"), "")
+  assert.equal(profileSlug("a".repeat(60)).length, 44)
+})
+
+test("capability presets round-trip across hosted and local models", () => {
+  const hostedOpts = { hosted: true, fileTools: true, webTools: true, fetchPage: true }
+  const localOpts = { hosted: false, fileTools: true, webTools: true, fetchPage: true }
+
+  const chat = presetCapabilities("chat", hostedOpts)
+  assert.equal(detectCapabilityPreset(chat, hostedOpts), "chat")
+  assert.equal(chat.read, false)
+  assert.equal(chat.web_search, false)
+
+  const readWeb = presetCapabilities("read_web", hostedOpts)
+  assert.equal(readWeb.read, true)
+  assert.equal(readWeb.grep, true)
+  assert.equal(readWeb.web_search, true)
+  assert.equal(readWeb.fetch_page, true)
+  assert.equal(readWeb.patch, false)
+  assert.equal(detectCapabilityPreset(readWeb, hostedOpts), "read_web")
+  assert.equal(capabilityPresetLabel("read_web", true), "Read & Web")
+
+  const readLocal = presetCapabilities("read_web", localOpts)
+  assert.equal(readLocal.read, true)
+  assert.equal(readLocal.web_search, false)
+  assert.equal(detectCapabilityPreset(readLocal, localOpts), "read_web")
+  assert.equal(capabilityPresetLabel("read_web", false), "Read only")
+
+  const coding = presetCapabilities("coding", hostedOpts)
+  assert.equal(coding.patch, true)
+  assert.equal(coding.create, true)
+  assert.equal(coding.host, true)
+  assert.equal(coding.web_search, true)
+  assert.equal(detectCapabilityPreset(coding, hostedOpts), "coding")
+
+  assert.equal(detectCapabilityPreset({ ...coding, host: false }, hostedOpts), "custom")
+})
+
+test("effectiveTools computes model ∩ workspace ∩ approval and surfaces actionable blockers", () => {
+  const hosted: Model = {
+    ...model,
+    selector: "web-claude",
+    destination: "hosted",
+    features: ["read", "grep", "patch", "web_search"],
+  }
+  const folder: Worker = {
+    ...worker,
+    tools: ["list", "read", "search", "grep", "patch", "web_search"],
+    models: [hosted],
+  }
+  const chat: Worker = { ...folder, worker: "@chat", workspace_id: "@chat", tools: [] }
+  const machine: Discovery = {
+    ...data,
+    chat_only: chat,
+    workers: [folder],
+    provider_settings: { profiles: [], presets: [], web_tools: ["web_search"] },
+  }
+
+  const full = effectiveTools(machine, folder, hosted, "restricted")
+  assert.equal(full.mode, "tools")
+  assert.deepEqual(
+    full.active.map((t) => [t.id, t.approval]),
+    [
+      ["list", "auto"],
+      ["read", "auto"],
+      ["search", "auto"],
+      ["grep", "auto"],
+      ["patch", "ask"],
+      ["web_search", "ask"],
+    ],
+  )
+  assert.equal(full.blocked.length, 0)
+
+  const readOnly = effectiveTools(machine, folder, hosted, "read_only")
+  assert.deepEqual(
+    readOnly.active.map((t) => t.id),
+    ["list", "read", "search", "grep"],
+  )
+  assert.deepEqual(
+    readOnly.blocked.map((b) => [b.id, b.target]),
+    [
+      ["patch", "approval"],
+      ["web_search", "approval"],
+    ],
+  )
+
+  const noWorkspace = effectiveTools(machine, chat, hosted, "restricted")
+  assert.equal(noWorkspace.mode, "chat_only")
+  assert.equal(noWorkspace.active.length, 0)
+  assert.equal(noWorkspace.blocked[0]?.id, "web_search")
+  assert.equal(noWorkspace.blocked[0]?.target, "workspace")
+
+  const recovery = effectiveTools(machine, folder, hosted, "restricted", [
+    { sequence: 1, label: "Notice", text: "Unresolved action from earlier turn; read-only recovery." },
+  ])
+  assert.ok(recovery.blocked.some((b) => b.id === "web_search" && /interrupted action/.test(b.reason)))
+
+  assert.equal(toolLabel("search"), "Find in file")
+  assert.equal(toolLabel("web_search"), "Web search")
+  assert.equal(toolLabel("runner:pytest"), "Test runner: pytest")
 })

@@ -3,6 +3,7 @@ import { type JSX, createEffect, createMemo, createSignal, For, on, onCleanup, o
 import { render } from "solid-js/web"
 import {
   Archive,
+  ArrowUpRight,
   ChevronRight,
   ChevronsUpDown,
   CircleDot,
@@ -22,6 +23,7 @@ import {
   Server,
   Share2,
   SquarePen,
+  Wrench,
   X,
 } from "lucide-solid"
 import { createChat, type Chat } from "./chat"
@@ -29,8 +31,8 @@ import { Composer } from "./Composer"
 import { Dialog, type Panel } from "./Dialogs"
 import { gateway } from "./gateway"
 import {
+  effectiveTools,
   titleOf,
-  webSearchStatus,
   type Account,
   type Connect,
   type Session,
@@ -43,9 +45,15 @@ import "./style.css"
 
 type MachineLink = (worker?: string) => void
 
-function Details(props: { chat: Chat; gatewayName?: string; close: () => void; machine?: MachineLink }) {
+function Details(props: {
+  chat: Chat
+  gatewayName?: string
+  close: () => void
+  machine?: MachineLink
+  providers?: () => void
+}) {
   const c = props.chat
-  const search = () => webSearchStatus(c.data(), c.worker(), c.model(), c.approval())
+  const tools = createMemo(() => effectiveTools(c.data(), c.worker(), c.model(), c.approval(), c.lines()))
   const usage = () => [...c.lines()].reverse().find((l) => l.usage)?.usage
   const tokens = (reported: number | undefined, estimate: number) =>
     reported?.toLocaleString() ?? "≈ " + estimate.toLocaleString()
@@ -62,7 +70,7 @@ function Details(props: { chat: Chat; gatewayName?: string; close: () => void; m
         <section>
           <h3>
             <Server />
-            Chat host
+            Machine
           </h3>
           <Show when={props.machine} fallback={<p>{props.gatewayName || c.data()?.agent_host.origin}</p>}>
             <button class="menu mb-1 px-0" onClick={() => props.machine?.()}>
@@ -76,32 +84,32 @@ function Details(props: { chat: Chat; gatewayName?: string; close: () => void; m
         <section>
           <h3>
             <Cpu />
-            Inference
+            Model
           </h3>
-          <Show when={c.model()} fallback={<p>{c.target() || "Choose a provider"}</p>}>
+          <Show when={c.model()} fallback={<p>{c.target() || "Choose a model"}</p>}>
             {(model) => (
               <>
-                <p>{model().model}</p>
+                <p class="font-medium text-white">{model().model}</p>
+                <p>
+                  {model().origin} · {model().destination === "hosted" ? "Hosted" : "Local"}
+                </p>
+                <p>
+                  {model().context_tokens.toLocaleString()} tokens ·{" "}
+                  {c.chatOnly() || model().outbound !== "workspace" ? "Chat only" : "Workspace tools"}
+                </p>
                 <Show when={!props.machine}>
                   <p>
-                    {model().selector} via {model().provider}
+                    {model().selector} via {model().provider} · Billing {model().billing_owner}
                   </p>
-                  <p>
-                    {model().destination} · {model().origin}
-                  </p>
-                  <p>
-                    {model().context_tokens.toLocaleString()} tokens ·{" "}
-                    {c.chatOnly() ? "prompt only" : model().outbound.replace("_", " ")}
-                  </p>
-                  <p>Billing · {model().billing_owner}</p>
-                  <Show when={!c.chatOnly()}>
-                    <p>{model().features.join(" · ")}</p>
-                  </Show>
                 </Show>
-                <Show when={props.machine}>
-                  <p>
-                    {model().origin} · {c.chatOnly() ? "prompt only" : model().outbound.replace("_", " ")}
-                  </p>
+                <Show when={props.providers}>
+                  <button
+                    type="button"
+                    class="mt-1 inline-flex items-center gap-1 text-xs text-lilac hover:underline"
+                    onClick={() => props.providers?.()}
+                  >
+                    Configure models &amp; web <ArrowUpRight size={13} />
+                  </button>
                 </Show>
               </>
             )}
@@ -124,7 +132,6 @@ function Details(props: { chat: Chat; gatewayName?: string; close: () => void; m
             <p>
               {c.workspaceName(c.worker()?.worker)} · {c.worker()?.online ? "Online" : "Offline"}
             </p>
-            <p>{c.worker()?.tools.join(" · ")}</p>
             <Show when={c.id() && c.worker()?.online && c.worker()?.sections.length}>
               <details
                 id="inspector"
@@ -146,16 +153,73 @@ function Details(props: { chat: Chat; gatewayName?: string; close: () => void; m
             </Show>
           </Show>
         </section>
-        <Show when={search()}>
-          {(status) => (
-            <section>
-              <h3>
-                <Globe />
-                Web search
-              </h3>
-              <p>{status()}</p>
-            </section>
-          )}
+        <Show when={c.model() && c.worker()}>
+          <section>
+            <h3>
+              <Wrench />
+              Tools in this chat
+            </h3>
+            <Show
+              when={tools().active.length > 0}
+              fallback={
+                <p>
+                  {tools().mode === "chat_only"
+                    ? c.chatOnly()
+                      ? "No workspace selected — chat only."
+                      : "This model is set to Chat only."
+                    : "No active tools for this combination."}
+                </p>
+              }
+            >
+              <div class="flex flex-wrap gap-1.5">
+                <For each={tools().active}>
+                  {(tool) => (
+                    <span class="inline-flex items-center gap-1 rounded-md border border-edge bg-white/[.04] px-2 py-1 text-xs text-soft">
+                      <Show when={tool.id === "web_search"}>
+                        <Globe size={12} class="text-mint" />
+                      </Show>
+                      {tool.label}
+                      <Show when={tool.approval === "ask"}>
+                        <span class="text-[10px] text-muted">· Ask</span>
+                      </Show>
+                    </span>
+                  )}
+                </For>
+              </div>
+            </Show>
+            <Show when={tools().blocked.length > 0}>
+              <div class="mt-3 space-y-2 border-t border-edge pt-3 text-xs">
+                <div class="font-medium text-muted">Unavailable / needs setup</div>
+                <For each={tools().blocked}>
+                  {(item) => (
+                    <div class="space-y-0.5">
+                      <div class="font-medium text-amber-200">{item.label}</div>
+                      <p class="!mb-0 text-muted">{item.reason}</p>
+                      <Show
+                        when={
+                          (item.target === "models" && props.providers) ||
+                          (item.target === "workspace" && props.machine && c.worker() && !c.chatOnly())
+                        }
+                      >
+                        <button
+                          type="button"
+                          class="inline-flex items-center gap-0.5 text-lilac hover:underline"
+                          onClick={() =>
+                            item.target === "models"
+                              ? props.providers?.()
+                              : props.machine?.(c.worker()!.worker)
+                          }
+                        >
+                          {item.target === "models" ? "Open Models & Web" : "Open workspace settings"}
+                          <ArrowUpRight size={12} />
+                        </button>
+                      </Show>
+                    </div>
+                  )}
+                </For>
+              </div>
+            </Show>
+          </section>
         </Show>
         <Show when={usage()}>
           {(u) => (
@@ -681,7 +745,12 @@ export function App(props: {
             </div>
           </Show>
           <Transcript chat={c} draft={draft} pick={() => panel("model")} />
-          <Composer chat={c} pick={panel} />
+          <Composer
+            chat={c}
+            pick={panel}
+            machine={props.host?.machine}
+            providers={props.host?.providers}
+          />
         </section>
       </main>
       <Show when={details()}>
@@ -690,6 +759,7 @@ export function App(props: {
           chat={c}
           gatewayName={props.gatewayName}
           machine={props.host?.machine}
+          providers={props.host?.providers}
           close={() => setDetails(false)}
         />
       </Show>
