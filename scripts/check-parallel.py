@@ -33,7 +33,14 @@ def await_children(g, parent, states):
         if sorted(a["state"] for a in agents) == sorted(states):
             return agents
         time.sleep(0.04)
-    raise AssertionError((states, agents))
+    # Preserve the reason for an early parent exit in a disposable fixture.
+    runs = g.db.execute(
+        "SELECT session, finished FROM runs WHERE session=? OR session IN "
+        "(SELECT child_session FROM agent_turns WHERE parent_session=?)",
+        (parent, parent),
+    ).fetchall()
+    endings = {session: g.events(session)[-2:] for session, finished in runs if finished}
+    raise AssertionError((states, agents, len(g.server.requests), endings))
 
 
 def first(result):
@@ -44,7 +51,10 @@ def first(result):
 def reviews():
     # Keep both reviews pending longer than the run deadline. Only human
     # waiting time is free. No polling completion may consume model calls.
-    with fixture(max_concurrent_requests=2, limits={"seconds": 4}) as g:
+    # A child gets at most 3/4 of the remaining parent time. Leave room
+    # for both launches and the rendezvous on a loaded debug runner.
+    seconds = 12
+    with fixture(max_concurrent_requests=2, limits={"seconds": seconds}) as g:
         overlap = threading.Barrier(2)
         for filename in ("left", "right"):
             (g.work / filename).write_text("old")
@@ -70,7 +80,7 @@ def reviews():
                 return text("continued")
             assert prompt in ("left", "right") and "spawn_agent" not in str(payload)
             if not results:
-                overlap.wait(3)
+                overlap.wait(6)
                 return call("patch", path=prompt, before="old", after="new")
             assert results == [{"result": "applied"}]
             return text("receipt " + prompt)
@@ -86,7 +96,7 @@ def reviews():
         assert reviews["left"]["call"] != reviews["right"]["call"]
         assert g.events(parent, "tool_started")[-1]["action"]["tool"] == "wait_agent"
         assert g.events(g.submit("other"))[-1]["reason"] == "complete"
-        time.sleep(4.1)
+        time.sleep(seconds + 0.1)
         assert len(g.server.requests) == 6
         g.review(reviews["left"], True)
         assert g.events(reviews["left"]["session"])[-1]["reason"] == "complete"
