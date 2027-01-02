@@ -12,7 +12,7 @@ setup = ["dep:http-body-util", "dep:hyper", "dep:hyper-util"]
 transport = ["dep:webpki-roots", "dep:http-body-util", "dep:hyper", "hyper/client", "dep:hyper-util", "dep:base64", "uuid/v4", "dep:tokio", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:futures-util", "dep:rcgen", "dep:rustix", "rustix/process", "dep:sha2", "dep:uuid"]
 remote-worker = ["remote-provider", "dep:tar", "symbiote-windows/tokio", "worker", "transport"]
 remote-provider = ["provider", "dep:png", "dep:flate2", "transport", "dep:webpki"]
-gateway = ["dep:ring", "dep:tower", "dep:sysinfo", "setup", "transport", "dep:symbiote-windows", "dep:png", "dep:flate2", "dep:h2", "dep:bytes", "dep:tokio-util", "dep:webpki", "dep:similar", "dep:serde_urlencoded", "dep:axum", "dep:webauthn-rs", "dep:rusqlite", "dep:reqwest"]
+gateway = ["dep:ring", "dep:tower", "dep:sysinfo", "setup", "transport", "dep:symbiote-windows", "dep:png", "dep:flate2", "dep:h2", "dep:bytes", "dep:tokio-util", "dep:webpki", "dep:similar", "dep:serde_urlencoded", "dep:axum", "dep:webauthn-rs", "dep:rusqlite", "dep:reqwest", "dep:dom_smoothie"]
 provider = ["dep:reqwest", "dep:tokio", "dep:sha2", "dep:symbiote-windows", "dep:rustix", "rustix/process"]
 worker = ["dep:symbiote-windows", "uuid/v4", "dep:uuid", "dep:rustix", "dep:sysinfo", "dep:sha2", "dep:tempfile", "dep:similar", "rustix/process"]
 
@@ -33,6 +33,7 @@ rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 uuid = { version = "1", features = ["serde"], optional = true }
 sysinfo = { version = "0.38.4", default-features = false, features = ["system", "network"], optional = true }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"], optional = true }
+dom_smoothie = { version = "0.20", optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "macros", "sync", "io-util"], optional = true }
 sha2 = { version = "0.10", optional = true }
 similar = { version = "2", optional = true }

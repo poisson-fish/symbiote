@@ -1,4 +1,6 @@
 //! Gateway-only disclosure. No DNS, provider access or browser launch during review.
+mod html;
+
 use super::*;
 use crate::protocol::{MAX_PREVIEW, SearchHit};
 use reqwest::{Url, header};
@@ -10,7 +12,65 @@ use std::{
 };
 
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ERROR_BYTES: usize = 64 * 1024;
 const SEARCH_COUNT: u8 = 8;
+const USER_AGENT: &str = "Symbiote/0.1 (+https://symbiote.nexus)";
+const PAGE_ACCEPT: &str = "text/markdown, text/html;q=0.9, text/plain;q=0.8";
+
+// Closed-vocabulary Brave Search API error codes. Raw error bodies never leave the gateway.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SearchError {
+    RateLimited,
+    QuotaLimited,
+    CreditExhausted,
+    UsageLimitExceeded,
+    ApiKeyNotGranted,
+    TokenInvalid,
+    TokenInactive,
+    Validation,
+}
+
+impl SearchError {
+    fn from_code(code: &str) -> Option<Self> {
+        match code {
+            "RATE_LIMITED" => Some(Self::RateLimited),
+            "QUOTA_LIMITED" => Some(Self::QuotaLimited),
+            "CREDIT_EXHAUSTED" => Some(Self::CreditExhausted),
+            "USAGE_LIMIT_EXCEEDED" => Some(Self::UsageLimitExceeded),
+            "API_KEY_NOT_GRANTED" => Some(Self::ApiKeyNotGranted),
+            "SUBSCRIPTION_TOKEN_INVALID" => Some(Self::TokenInvalid),
+            "SUBSCRIPTION_TOKEN_INACTIVE" | "DEACTIVATED" => Some(Self::TokenInactive),
+            "VALIDATION" => Some(Self::Validation),
+            _ => None,
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::RateLimited => "rate_limited",
+            Self::QuotaLimited => "quota_limited",
+            Self::CreditExhausted => "credit_exhausted",
+            Self::UsageLimitExceeded => "usage_limit_exceeded",
+            Self::ApiKeyNotGranted => "api_key_not_granted",
+            Self::TokenInvalid => "subscription_token_invalid",
+            Self::TokenInactive => "subscription_token_inactive",
+            Self::Validation => "validation",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::RateLimited => "rate limited (RATE_LIMITED)",
+            Self::QuotaLimited => "quota exhausted (QUOTA_LIMITED)",
+            Self::CreditExhausted => "credits exhausted (CREDIT_EXHAUSTED)",
+            Self::UsageLimitExceeded => "usage limit exceeded (USAGE_LIMIT_EXCEEDED)",
+            Self::ApiKeyNotGranted => "API key not granted (API_KEY_NOT_GRANTED)",
+            Self::TokenInvalid => "invalid search API key (SUBSCRIPTION_TOKEN_INVALID)",
+            Self::TokenInactive => "search API key inactive (SUBSCRIPTION_TOKEN_INACTIVE)",
+            Self::Validation => "request validation failed (VALIDATION)",
+        }
+    }
+}
 
 // Only fixed, credential-free categories cross into notices and gateway logs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,7 +82,7 @@ pub(super) enum Failure {
     Timeout,
     Transport,
     Redirect,
-    HttpStatus(u16),
+    HttpStatus(u16, Option<SearchError>),
     EncodedResponse,
     UnsupportedType,
     ResponseTooLarge,
@@ -42,7 +102,8 @@ impl Failure {
             Self::Timeout => "timeout".into(),
             Self::Transport => "transport".into(),
             Self::Redirect => "redirect".into(),
-            Self::HttpStatus(code) => format!("http_{code}"),
+            Self::HttpStatus(code, Some(err)) => format!("http_{code}_{}", err.code()),
+            Self::HttpStatus(code, None) => format!("http_{code}"),
             Self::EncodedResponse => "encoded_response".into(),
             Self::UnsupportedType => "unsupported_type".into(),
             Self::ResponseTooLarge => "response_too_large".into(),
@@ -64,9 +125,13 @@ impl std::fmt::Display for Failure {
             Self::Timeout => f.write_str("request timed out"),
             Self::Transport => f.write_str("HTTP transport error"),
             Self::Redirect => f.write_str("redirect refused"),
-            Self::HttpStatus(429) => f.write_str("HTTP 429 rate limited"),
-            Self::HttpStatus(code @ (401 | 403)) => write!(f, "HTTP {code} unauthorized"),
-            Self::HttpStatus(code) => write!(f, "HTTP {code}"),
+            Self::HttpStatus(code, Some(err)) => write!(f, "HTTP {code} {}", err.label()),
+            Self::HttpStatus(401, None) => f.write_str("HTTP 401 unauthorized"),
+            Self::HttpStatus(402, None) => f.write_str("HTTP 402 payment required"),
+            Self::HttpStatus(403, None) => f.write_str("HTTP 403 forbidden"),
+            Self::HttpStatus(404, None) => f.write_str("HTTP 404 not found"),
+            Self::HttpStatus(429, None) => f.write_str("HTTP 429 rate limited"),
+            Self::HttpStatus(code, None) => write!(f, "HTTP {code}"),
             Self::EncodedResponse => f.write_str("compressed response unsupported"),
             Self::UnsupportedType => f.write_str("unsupported content type"),
             Self::ResponseTooLarge => f.write_str("response exceeded 4 MiB limit"),
@@ -79,6 +144,11 @@ impl std::fmt::Display for Failure {
 }
 
 impl std::error::Error for Failure {}
+
+pub(super) struct Outcome {
+    pub result: ToolResult,
+    pub error: Option<Failure>,
+}
 
 #[derive(Default, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -283,7 +353,7 @@ impl Web {
         tool: &Tool,
         deadline: Instant,
         allowed: impl Fn() -> bool,
-    ) -> Result<ToolResult> {
+    ) -> Result<Outcome> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -297,11 +367,11 @@ impl Web {
                         let key = secret(s).map_err(|_| Failure::Credential)?;
                         let body = search_body(query)?;
                         let url = destination(&s.endpoint).map_err(|_| Failure::Destination)?;
-                        let data = fetch(url, Request::Search(&key, body), &live).await?;
-                        if data.contains(&key) {
+                        let fetched = fetch(url, Request::Search(&key, body), &live).await?;
+                        if fetched.body.contains(&key) {
                             return Err(Failure::CredentialEcho.into());
                         }
-                        let result = search_hits(&data)?;
+                        let result = search_hits(&fetched.body)?;
                         if serde_json::to_string(&result)?.contains(&key) {
                             return Err(Failure::CredentialEcho.into());
                         }
@@ -309,7 +379,8 @@ impl Web {
                     }
                     Tool::FetchPage { url } => {
                         let url = destination(url).map_err(|_| Failure::Destination)?;
-                        page(&fetch(url, Request::Page, &live).await?)
+                        let fetched = fetch(url, Request::Page, &live).await?;
+                        render_page(&fetched)
                     }
                     Tool::Browser {
                         url,
@@ -317,8 +388,8 @@ impl Web {
                         submit,
                     } => {
                         let url = destination(url).map_err(|_| Failure::Destination)?;
-                        let html = fetch(url.clone(), Request::Html, &live).await?;
-                        let text = super::browser::inspect(&html, tool, &live)
+                        let fetched = fetch(url.clone(), Request::Html, &live).await?;
+                        let text = super::browser::inspect(&fetched.body, tool, &live)
                             .map_err(|_| Failure::Browser)?;
                         if *submit {
                             let form = serde_urlencoded::to_string(
@@ -327,7 +398,8 @@ impl Web {
                                     .map(|f| (&f.name, &f.value))
                                     .collect::<Vec<_>>(),
                             )?;
-                            page(&fetch(url, Request::Submit(form), &live).await?)
+                            let reply = fetch(url, Request::Submit(form), &live).await?;
+                            render_page(&reply)
                         } else {
                             page(&text)
                         }
@@ -346,7 +418,21 @@ impl Web {
             }
         });
         runtime.shutdown_background();
-        result
+        match result {
+            Ok(result) => Ok(Outcome {
+                result,
+                error: None,
+            }),
+            Err(err) => match err.downcast_ref::<Failure>().copied().and_then(|failure| {
+                recoverable_error(tool, failure).map(|result| (result, failure))
+            }) {
+                Some((result, failure)) => Ok(Outcome {
+                    result,
+                    error: Some(failure),
+                }),
+                None => Err(err),
+            },
+        }
     }
 }
 
@@ -435,11 +521,52 @@ async fn resolve(domain: &str) -> Result<SocketAddr> {
     Ok(addr)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContentType {
+    Json,
+    Plain,
+    Markdown,
+    Html,
+}
+
+struct Fetched {
+    url: Url,
+    content_type: ContentType,
+    body: String,
+}
+
 enum Request<'a> {
     Page,
     Html,
     Submit(String),
     Search(&'a str, Vec<u8>),
+}
+
+// Return a bounded error observation for clean, definite HTTP responses on
+// read-only web tools so the model can recover instead of locking the session.
+fn recoverable_error(tool: &Tool, failure: Failure) -> Option<ToolResult> {
+    match (tool, failure) {
+        (Tool::WebSearch { .. }, Failure::HttpStatus(..)) => Some(ToolResult::UntrustedSearch {
+            hits: vec![SearchHit {
+                title: "web_search failed".into(),
+                url: String::new(),
+                excerpt: format!("web_search failed: {failure}"),
+            }],
+        }),
+        (
+            Tool::FetchPage { .. },
+            Failure::HttpStatus(..)
+            | Failure::UnsupportedType
+            | Failure::EncodedResponse
+            | Failure::ResponseTooLarge
+            | Failure::InvalidResponse
+            | Failure::Redirect,
+        ) => Some(ToolResult::UntrustedPage {
+            text: format!("fetch_page failed: {failure}"),
+            truncated: false,
+        }),
+        _ => None,
+    }
 }
 
 fn transport_failure(err: reqwest::Error) -> Failure {
@@ -452,18 +579,16 @@ fn transport_failure(err: reqwest::Error) -> Failure {
     }
 }
 
-fn check_response(
-    status: reqwest::StatusCode,
-    headers: &header::HeaderMap,
-    request: &Request<'_>,
-) -> std::result::Result<(), Failure> {
-    if !status.is_success() {
-        return Err(Failure::HttpStatus(status.as_u16()));
-    }
-    if headers.contains_key(header::CONTENT_ENCODING) {
-        return Err(Failure::EncodedResponse);
-    }
-    let mime = headers
+fn is_encoded(headers: &header::HeaderMap) -> bool {
+    headers.get(header::CONTENT_ENCODING).is_some_and(|value| {
+        !value
+            .to_str()
+            .is_ok_and(|s| s.trim().eq_ignore_ascii_case("identity"))
+    })
+}
+
+fn content_mime(headers: &header::HeaderMap) -> Option<String> {
+    headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .map(|s| {
@@ -473,16 +598,91 @@ fn check_response(
                 .trim()
                 .to_ascii_lowercase()
         })
-        .ok_or(Failure::UnsupportedType)?;
-    let supported = match request {
-        Request::Search(..) => mime == "application/json",
-        Request::Html => mime == "text/html",
-        _ => matches!(mime.as_str(), "text/plain" | "text/html"),
-    };
-    if !supported {
-        return Err(Failure::UnsupportedType);
+}
+
+fn check_response(
+    status: reqwest::StatusCode,
+    headers: &header::HeaderMap,
+    request: &Request<'_>,
+) -> std::result::Result<ContentType, Failure> {
+    if !status.is_success() {
+        return Err(Failure::HttpStatus(status.as_u16(), None));
     }
-    Ok(())
+    if is_encoded(headers) {
+        return Err(Failure::EncodedResponse);
+    }
+    let mime = content_mime(headers).ok_or(Failure::UnsupportedType)?;
+    match (request, mime.as_str()) {
+        (Request::Search(..), "application/json") => Ok(ContentType::Json),
+        (Request::Html, "text/html") => Ok(ContentType::Html),
+        (Request::Page | Request::Submit(..), "text/plain") => Ok(ContentType::Plain),
+        (Request::Page | Request::Submit(..), "text/markdown") => Ok(ContentType::Markdown),
+        (Request::Page | Request::Submit(..), "text/html" | "application/xhtml+xml") => {
+            Ok(ContentType::Html)
+        }
+        _ => Err(Failure::UnsupportedType),
+    }
+}
+
+fn parse_search_error(data: &[u8]) -> Option<SearchError> {
+    let root: Value = serde_json::from_slice(data).ok()?;
+    let code = root.get("error")?.get("code")?.as_str()?;
+    SearchError::from_code(code)
+}
+
+async fn read_search_error(
+    response: &mut reqwest::Response,
+    live: &impl Fn() -> bool,
+) -> std::result::Result<Option<SearchError>, Failure> {
+    let mut data = Vec::new();
+    while let Some(chunk) = match response.chunk().await {
+        Ok(chunk) => chunk,
+        Err(_) => return Ok(None),
+    } {
+        if !live() {
+            return Err(Failure::Stopped);
+        }
+        if data
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|len| len > MAX_ERROR_BYTES)
+        {
+            return Ok(None);
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(parse_search_error(&data))
+}
+
+fn build_request(
+    client: &reqwest::Client,
+    url: Url,
+    request: &Request<'_>,
+) -> std::result::Result<reqwest::Request, Failure> {
+    let builder = match request {
+        Request::Search(key, body) => {
+            let mut token = header::HeaderValue::from_str(key).map_err(|_| Failure::Credential)?;
+            token.set_sensitive(true);
+            client
+                .post(url)
+                .header("X-Subscription-Token", token)
+                .header(header::ACCEPT, "application/json")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(body.clone())
+        }
+        Request::Submit(body) => client
+            .post(url)
+            .header(header::ACCEPT, PAGE_ACCEPT)
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(body.clone()),
+        Request::Html => client.get(url).header(header::ACCEPT, "text/html"),
+        Request::Page => client.get(url).header(header::ACCEPT, PAGE_ACCEPT),
+    };
+    builder
+        .header(header::USER_AGENT, USER_AGENT)
+        .header(header::ACCEPT_ENCODING, "identity")
+        .build()
+        .map_err(|_| Failure::Transport)
 }
 
 fn append_chunk(
@@ -504,7 +704,7 @@ fn append_chunk(
     Ok(())
 }
 
-async fn fetch(mut url: Url, request: Request<'_>, live: &impl Fn() -> bool) -> Result<String> {
+async fn fetch(mut url: Url, request: Request<'_>, live: &impl Fn() -> bool) -> Result<Fetched> {
     for hop in 0..=3 {
         validate(&url).map_err(|_| Failure::Destination)?;
         if !live() {
@@ -523,31 +723,14 @@ async fn fetch(mut url: Url, request: Request<'_>, live: &impl Fn() -> bool) -> 
             .timeout(Duration::from_secs(8))
             .build()
             .map_err(|_| Failure::Transport)?;
-        let req = match &request {
-            Request::Search(key, body) => {
-                let mut token =
-                    header::HeaderValue::from_str(key).map_err(|_| Failure::Credential)?;
-                token.set_sensitive(true);
-                client
-                    .post(url.clone())
-                    .header("X-Subscription-Token", token)
-                    .header(header::ACCEPT, "application/json")
-                    .header(header::CONTENT_TYPE, "application/json")
-                    .body(body.clone())
-            }
-            Request::Submit(body) => client
-                .post(url.clone())
-                .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
-                .body(body.clone()),
-            _ => client.get(url.clone()),
-        };
+        let req = build_request(&client, url.clone(), &request)?;
         if !public(addr.ip()) {
             return Err(Failure::Destination.into());
         }
         if !live() {
             return Err(Failure::Stopped.into());
         }
-        let mut response = req.send().await.map_err(transport_failure)?;
+        let mut response = client.execute(req).await.map_err(transport_failure)?;
         if response.remote_addr() != Some(addr) {
             return Err(Failure::Destination.into());
         }
@@ -563,12 +746,31 @@ async fn fetch(mut url: Url, request: Request<'_>, live: &impl Fn() -> bool) -> 
             url = url.join(location).map_err(|_| Failure::Redirect)?;
             continue;
         }
-        check_response(response.status(), response.headers(), &request)?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let search_error = if matches!(request, Request::Search(..))
+                && !is_encoded(response.headers())
+                && matches!(
+                    content_mime(response.headers()).as_deref(),
+                    Some("application/json" | "application/problem+json")
+                ) {
+                read_search_error(&mut response, live).await?
+            } else {
+                None
+            };
+            return Err(Failure::HttpStatus(status, search_error).into());
+        }
+        let content_type = check_response(response.status(), response.headers(), &request)?;
         let mut data = Vec::new();
         while let Some(chunk) = response.chunk().await.map_err(transport_failure)? {
             append_chunk(&mut data, &chunk, live)?;
         }
-        return String::from_utf8(data).map_err(|_| Failure::InvalidResponse.into());
+        let body = String::from_utf8(data).map_err(|_| Failure::InvalidResponse)?;
+        return Ok(Fetched {
+            url,
+            content_type,
+            body,
+        });
     }
     Err(Failure::Redirect.into())
 }
@@ -619,6 +821,13 @@ fn search_hits(data: &str) -> Result<ToolResult> {
     }
     Ok(ToolResult::UntrustedSearch { hits })
 }
+fn render_page(fetched: &Fetched) -> Result<ToolResult> {
+    match fetched.content_type {
+        ContentType::Html => page(&html::extract(&fetched.body, Some(fetched.url.as_str()))),
+        ContentType::Plain | ContentType::Markdown | ContentType::Json => page(&fetched.body),
+    }
+}
+
 fn page(data: &str) -> Result<ToolResult> {
     let mut end = data.floor_char_boundary(data.len().min(MAX_PREVIEW - 80));
     while serde_json::to_vec(&data[..end])?.len() > MAX_PREVIEW - 80 {
@@ -799,27 +1008,61 @@ mod tests {
         );
         assert_eq!(
             check_response(reqwest::StatusCode::OK, &ok_headers, &search),
-            Ok(())
+            Ok(ContentType::Json)
+        );
+
+        let mut page_headers = header::HeaderMap::new();
+        page_headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        page_headers.insert(
+            header::CONTENT_ENCODING,
+            header::HeaderValue::from_static("identity"),
+        );
+        assert_eq!(
+            check_response(reqwest::StatusCode::OK, &page_headers, &Request::Page),
+            Ok(ContentType::Html)
+        );
+        page_headers.insert(
+            header::CONTENT_TYPE,
+            header::HeaderValue::from_static("text/markdown; charset=utf-8"),
+        );
+        assert_eq!(
+            check_response(reqwest::StatusCode::OK, &page_headers, &Request::Page),
+            Ok(ContentType::Markdown)
         );
 
         // Non-2xx status is reported even when Content-Type is absent.
         let empty = header::HeaderMap::new();
         assert_eq!(
             check_response(reqwest::StatusCode::TOO_MANY_REQUESTS, &empty, &search),
-            Err(Failure::HttpStatus(429))
+            Err(Failure::HttpStatus(429, None))
         );
-        assert_eq!(Failure::HttpStatus(429).code(), "http_429");
+        assert_eq!(Failure::HttpStatus(429, None).code(), "http_429");
         assert_eq!(
-            Failure::HttpStatus(429).to_string(),
+            Failure::HttpStatus(429, None).to_string(),
             "HTTP 429 rate limited"
         );
         assert_eq!(
             check_response(reqwest::StatusCode::UNAUTHORIZED, &empty, &search),
-            Err(Failure::HttpStatus(401))
+            Err(Failure::HttpStatus(401, None))
         );
         assert_eq!(
-            Failure::HttpStatus(401).to_string(),
+            Failure::HttpStatus(401, None).to_string(),
             "HTTP 401 unauthorized"
+        );
+        assert_eq!(
+            check_response(reqwest::StatusCode::FORBIDDEN, &empty, &Request::Page),
+            Err(Failure::HttpStatus(403, None))
+        );
+        assert_eq!(
+            Failure::HttpStatus(403, None).to_string(),
+            "HTTP 403 forbidden"
+        );
+        assert_eq!(
+            Failure::HttpStatus(404, None).to_string(),
+            "HTTP 404 not found"
         );
 
         let mut encoded = ok_headers.clone();
@@ -850,6 +1093,224 @@ mod tests {
             append_chunk(&mut Vec::new(), b"x", &|| false),
             Err(Failure::Stopped)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn outbound_requests_include_user_agent_and_identity_encoding() -> Result<()> {
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let url = Url::parse("https://en.wikipedia.org/wiki/Rust")?;
+        let page_req = build_request(&client, url.clone(), &Request::Page)?;
+        assert_eq!(
+            page_req.headers().get(header::USER_AGENT).unwrap(),
+            USER_AGENT
+        );
+        assert_eq!(page_req.headers().get(header::ACCEPT).unwrap(), PAGE_ACCEPT);
+        assert_eq!(
+            page_req.headers().get(header::ACCEPT_ENCODING).unwrap(),
+            "identity"
+        );
+
+        let search_req = build_request(
+            &client,
+            Url::parse(&brave())?,
+            &Request::Search("secret-key", search_body("rust")?),
+        )?;
+        assert_eq!(
+            search_req.headers().get(header::USER_AGENT).unwrap(),
+            USER_AGENT
+        );
+        assert_eq!(
+            search_req.headers().get(header::ACCEPT).unwrap(),
+            "application/json"
+        );
+        assert!(
+            search_req
+                .headers()
+                .get("X-Subscription-Token")
+                .unwrap()
+                .is_sensitive()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn brave_error_codes_map_only_closed_vocabulary() {
+        for (raw, expected, code_str, display) in [
+            (
+                r#"{"type":"ErrorResponse","error":{"code":"RATE_LIMITED","detail":"too fast"}}"#,
+                Some(SearchError::RateLimited),
+                "http_429_rate_limited",
+                "HTTP 429 rate limited (RATE_LIMITED)",
+            ),
+            (
+                r#"{"type":"ErrorResponse","error":{"code":"CREDIT_EXHAUSTED","detail":"no funds"}}"#,
+                Some(SearchError::CreditExhausted),
+                "http_402_credit_exhausted",
+                "HTTP 402 credits exhausted (CREDIT_EXHAUSTED)",
+            ),
+            (
+                r#"{"type":"ErrorResponse","error":{"code":"API_KEY_NOT_GRANTED","detail":"secret"}}"#,
+                Some(SearchError::ApiKeyNotGranted),
+                "http_403_api_key_not_granted",
+                "HTTP 403 API key not granted (API_KEY_NOT_GRANTED)",
+            ),
+            (
+                r#"{"type":"ErrorResponse","error":{"code":"SUBSCRIPTION_TOKEN_INVALID"}}"#,
+                Some(SearchError::TokenInvalid),
+                "http_422_subscription_token_invalid",
+                "HTTP 422 invalid search API key (SUBSCRIPTION_TOKEN_INVALID)",
+            ),
+        ] {
+            let parsed = parse_search_error(raw.as_bytes());
+            assert_eq!(parsed, expected);
+            let status = match expected.unwrap() {
+                SearchError::RateLimited => 429,
+                SearchError::CreditExhausted => 402,
+                SearchError::ApiKeyNotGranted => 403,
+                SearchError::TokenInvalid => 422,
+                _ => unreachable!(),
+            };
+            let failure = Failure::HttpStatus(status, parsed);
+            assert_eq!(failure.code(), code_str);
+            assert_eq!(failure.to_string(), display);
+        }
+
+        // Unknown codes and malformed payloads never leak into diagnostics.
+        assert_eq!(
+            parse_search_error(br#"{"error":{"code":"SECRET_LEAK","detail":"raw"}}"#),
+            None
+        );
+        assert_eq!(parse_search_error(b"not json"), None);
+    }
+
+    #[test]
+    fn clean_http_errors_recover_for_fetch_and_search_but_not_browser() -> Result<()> {
+        let fetch_tool = Tool::FetchPage {
+            url: "https://example.org/missing".into(),
+        };
+        let search_tool = Tool::WebSearch {
+            query: "rust".into(),
+        };
+        let browser_tool = Tool::Browser {
+            url: "https://example.org/form".into(),
+            fields: vec![],
+            submit: false,
+        };
+
+        let fetch_403 = recoverable_error(&fetch_tool, Failure::HttpStatus(403, None)).unwrap();
+        assert!(fetch_403.matches(&fetch_tool));
+        assert!(serde_json::to_vec(&fetch_403)?.len() <= MAX_PREVIEW);
+        assert_eq!(
+            fetch_403,
+            ToolResult::UntrustedPage {
+                text: "fetch_page failed: HTTP 403 forbidden".into(),
+                truncated: false,
+            }
+        );
+
+        let fetch_pdf = recoverable_error(&fetch_tool, Failure::UnsupportedType).unwrap();
+        assert_eq!(
+            fetch_pdf,
+            ToolResult::UntrustedPage {
+                text: "fetch_page failed: unsupported content type".into(),
+                truncated: false,
+            }
+        );
+
+        let search_429 = recoverable_error(
+            &search_tool,
+            Failure::HttpStatus(429, Some(SearchError::RateLimited)),
+        )
+        .unwrap();
+        assert!(search_429.matches(&search_tool));
+        assert!(serde_json::to_vec(&search_429)?.len() <= MAX_PREVIEW);
+        let ToolResult::UntrustedSearch { hits } = search_429 else {
+            panic!("expected untrusted search error");
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "web_search failed");
+        assert!(hits[0].url.is_empty());
+        assert!(hits[0].excerpt.contains("RATE_LIMITED"));
+
+        // Network uncertainty, security refusals and browser actions remain fatal.
+        for fatal in [
+            Failure::Timeout,
+            Failure::Connect,
+            Failure::Destination,
+            Failure::CredentialEcho,
+            Failure::Stopped,
+        ] {
+            assert!(recoverable_error(&fetch_tool, fatal).is_none());
+            assert!(recoverable_error(&search_tool, fatal).is_none());
+        }
+        assert!(recoverable_error(&search_tool, Failure::UnsupportedType).is_none());
+        assert!(recoverable_error(&browser_tool, Failure::HttpStatus(403, None)).is_none());
+
+        // Recoverable results resolve disclosure actions so the session stays writable.
+        let mut history = crate::agent::History::default();
+        let session = crate::protocol::SessionId::random();
+        let run = crate::protocol::RunId::random();
+        let mut seq = 0u64;
+        let mut push = |kind| {
+            seq += 1;
+            history.observe(&crate::protocol::Event {
+                session,
+                run,
+                sequence: seq,
+                kind,
+            });
+        };
+        push(crate::protocol::EventKind::User {
+            request: crate::protocol::RequestId::random(),
+            text: "Look up rust".into(),
+        });
+        for result in [
+            recoverable_error(&fetch_tool, Failure::HttpStatus(403, None)).unwrap(),
+            recoverable_error(
+                &search_tool,
+                Failure::HttpStatus(429, Some(SearchError::RateLimited)),
+            )
+            .unwrap(),
+        ] {
+            let call = crate::protocol::CallId::random();
+            push(crate::protocol::EventKind::Action {
+                call,
+                effect: crate::protocol::Effect::Disclose,
+            });
+            push(crate::protocol::EventKind::ToolFinished { call, result });
+        }
+        assert!(!history.unresolved());
+        Ok(())
+    }
+
+    #[test]
+    fn render_page_extracts_html_and_preserves_plain_text() -> Result<()> {
+        let html_fetched = Fetched {
+            url: Url::parse("https://example.org/post")?,
+            content_type: ContentType::Html,
+            body: "<html><head><title>Post</title><script>bad()</script></head>\
+                   <body><main><h1>Post</h1><p>Readable body paragraph.</p></main></body></html>"
+                .into(),
+        };
+        let ToolResult::UntrustedPage { text, truncated } = render_page(&html_fetched)? else {
+            panic!("expected page");
+        };
+        assert!(!truncated);
+        assert!(text.contains("# Post"));
+        assert!(text.contains("Readable body paragraph."));
+        assert!(!text.contains("<html>") && !text.contains("bad()"));
+
+        let plain_fetched = Fetched {
+            url: Url::parse("https://example.org/notes.txt")?,
+            content_type: ContentType::Plain,
+            body: "plain <text> preserved".into(),
+        };
+        let ToolResult::UntrustedPage { text, truncated } = render_page(&plain_fetched)? else {
+            panic!("expected page");
+        };
+        assert!(!truncated);
+        assert_eq!(text, "plain <text> preserved");
         Ok(())
     }
 }

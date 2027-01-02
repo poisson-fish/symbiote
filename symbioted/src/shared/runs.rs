@@ -65,23 +65,37 @@ fn approvals_respect_every_limit_and_never_automate_edits() {
 fn web_failure_notices_include_only_sanitized_categories() {
     let call = CallId::random();
     let usage = Usage::default();
-    let progress = ToolProgress::Web(call);
+    let fetch = ToolProgress::Web("fetch_page", call);
     assert_eq!(
-        progress.failure_notice(&usage, Some(egress::Failure::ResponseTooLarge)),
+        fetch.failure_notice(&usage, Some(egress::Failure::ResponseTooLarge)),
         format!(
-            "The outcome of web request {call} is unknown (response exceeded 4 MiB limit). Check the destination before retrying."
+            "The outcome of fetch_page request {call} is unknown (response exceeded 4 MiB limit). Check the destination before retrying."
+        )
+    );
+    let search = ToolProgress::Web("web_search", call);
+    assert_eq!(
+        search.failure_notice(
+            &usage,
+            Some(egress::Failure::HttpStatus(
+                429,
+                Some(egress::SearchError::RateLimited)
+            ))
+        ),
+        format!(
+            "The outcome of web_search request {call} is unknown (HTTP 429 rate limited (RATE_LIMITED)). Check the destination before retrying."
+        )
+    );
+    let browser = ToolProgress::Web("browser", call);
+    assert_eq!(
+        browser.failure_notice(&usage, Some(egress::Failure::HttpStatus(403, None))),
+        format!(
+            "The outcome of browser request {call} is unknown (HTTP 403 forbidden). Check the destination before retrying."
         )
     );
     assert_eq!(
-        progress.failure_notice(&usage, Some(egress::Failure::HttpStatus(429))),
+        browser.failure_notice(&usage, None),
         format!(
-            "The outcome of web request {call} is unknown (HTTP 429 rate limited). Check the destination before retrying."
-        )
-    );
-    assert_eq!(
-        progress.failure_notice(&usage, None),
-        format!(
-            "The outcome of web request {call} is unknown. Check the destination before retrying."
+            "The outcome of browser request {call} is unknown. Check the destination before retrying."
         )
     );
 }
@@ -107,7 +121,7 @@ enum ToolProgress {
     Preparing,
     Reading,
     Worker(CallId),
-    Web(CallId),
+    Web(&'static str, CallId),
     Returned,
 }
 
@@ -118,7 +132,7 @@ impl ToolProgress {
             Self::Preparing => "tool_prepare",
             Self::Reading => "workspace_read",
             Self::Worker(_) => "worker_action",
-            Self::Web(_) => "web_request",
+            Self::Web(tool, _) => tool,
             Self::Returned => "post_tool",
         }
     }
@@ -140,12 +154,12 @@ impl ToolProgress {
             Self::Worker(call) => format!(
                 "The outcome of worker action {call} is unknown. Check the worker and gateway outcomes before retrying."
             ),
-            Self::Web(call) => match web_failure {
+            Self::Web(tool, call) => match web_failure {
                 Some(failure) => format!(
-                    "The outcome of web request {call} is unknown ({failure}). Check the destination before retrying."
+                    "The outcome of {tool} request {call} is unknown ({failure}). Check the destination before retrying."
                 ),
                 None => format!(
-                    "The outcome of web request {call} is unknown. Check the destination before retrying."
+                    "The outcome of {tool} request {call} is unknown. Check the destination before retrying."
                 ),
             },
             Self::Returned => {
@@ -537,8 +551,12 @@ pub(super) fn submit(
                 .and_then(|e| e.downcast_ref::<egress::Failure>())
                 .copied();
             if let Some(failure) = web_failure {
+                let tool = match progress {
+                    ToolProgress::Web(tool, _) => tool,
+                    _ => "web",
+                };
                 eprintln!(
-                    "Shared run {} web request failed: {}",
+                    "Shared run {} {tool} request failed: {}",
                     run.run,
                     failure.code()
                 );
@@ -1063,14 +1081,24 @@ impl Live {
                 "UPDATE scopes SET outputs=1 WHERE session=?",
                 [self.scope.id.to_string()],
             )?;
-            *progress = ToolProgress::Web(call);
-            let result = self.web.execute(&tool, deadline, || {
+            *progress = ToolProgress::Web(tool.name(), call);
+            let outcome = self.web.execute(&tool, deadline, || {
                 now() < action.expires && self.check(Some(&tool)).is_ok()
             });
             self.check(Some(&tool))?;
             // A lost reply may follow a successful POST. Leave the approved
             // outcome unknown on error and stop without a retry.
-            return result;
+            return outcome.map(|egress::Outcome { result, error }| {
+                if let Some(failure) = error {
+                    eprintln!(
+                        "Shared run {} {} returned error: {}",
+                        self.run,
+                        tool.name(),
+                        failure.code()
+                    );
+                }
+                result
+            });
         }
         let rpc = |job, deadline| {
             let run = self.clone();
