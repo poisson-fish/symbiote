@@ -120,7 +120,7 @@ The agent offers a tool only when the connected worker, workspace policy, user g
 | `patch` | Replace one exact match in an existing file on macOS or Linux. |
 | `test` | Run Linux Python unit tests or [named Docker test runners](gateway.md#named-test-runners) configured on the worker. |
 | `shell`, `powershell`, `sandbox` | Select one [command mode](gateway.md#agent-commands). Each command starts a fresh process. Unix uses `/bin/sh`, Windows uses Windows PowerShell and the disposable container uses `/bin/sh` in `/work`. The [worker's reported shell](gateway.md#worker-details-in-the-system-prompt) may differ. |
-| `web_search`, `fetch_page` | [Gateway web tools](operations.md#gateway-web-tools) require a hosted workspace profile. Restricted shows the exact query or URL for each request. Search returns excerpts and URLs. Fetching a page requires a separate call. |
+| `web_search`, `fetch_page` | [Gateway web tools](operations.md#gateway-web-tools) require an enabled workspace profile. Restricted shows the exact query or URL for each request. Search returns excerpts and URLs. Fetching a page requires a separate call. |
 | `range` | Read up to 1,536 contiguous bytes of command or test output. Long previews show both ends and the omitted byte range. |
 
 Providers saved in the browser can stream a progress message before requesting one tool. The message stays visible above **Agent activity**. Expand the group to inspect its calls and results. Only a complete, validated structured request can run. A missing stream terminator stops the call. An unknown action outcome includes the call ID so you can check it before repeating the action.

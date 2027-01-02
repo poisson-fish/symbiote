@@ -77,29 +77,42 @@ test("changing folders keeps the exact model or requires a new choice", () => {
 
 test("web search is specific to the chat host, workspace, model and approval profile", () => {
   const hosted = { ...model, selector: "web-one", destination: "hosted", features: ["web_search"] }
+  const local = { ...model, selector: "web-local", destination: "local", features: ["web_search"] }
   const other = { ...hosted, selector: "web-two", features: ["read"] }
-  const folder = { ...worker, tools: ["search", "web_search"], models: [hosted, other] }
+  const folder = { ...worker, tools: ["search", "web_search"], models: [hosted, local, other] }
   const chat = { ...folder, worker: "@chat", workspace_id: "@chat", tools: [] }
   const machine = {
     ...data,
     workers: [folder],
     chat_only: chat,
-    provider_settings: { profiles: [], presets: [], web_tools: ["web_search"] },
+    provider_settings: { profiles: [], presets: [], local_web_tools: true, web_tools: ["web_search"] },
   }
   const status = (w = folder, m = hosted) => webSearchStatus(machine, w, m, "restricted")!
   assert.match(status(), /Enabled/)
+  assert.match(status(folder, local), /Enabled/)
   assert.match(status(chat), /Choose a workspace/)
   assert.match(status({ ...folder, tools: ["search"] }), /workspace’s tool settings/)
   assert.match(status(folder, other), /Public web/)
+  assert.match(status(folder, { ...local, features: ["read"] }), /Public web/)
   assert.match(status(folder, { ...other, selector: "fleet-host/web-two" }), /machine sharing/)
-  assert.match(status(folder, model), /hosted API/)
+  assert.match(status(folder, model), /machine sharing/)
+  assert.match(status(folder, { ...local, selector: "mock" }), /supports workspace tools/)
+  assert.match(status(folder, { ...hosted, subscription: "chatgpt" }), /supports workspace tools/)
+  const legacyAgent = {
+    ...machine,
+    provider_settings: { profiles: [], presets: [], file_tools: true, web_tools: ["web_search"] },
+  }
+  assert.match(
+    webSearchStatus(legacyAgent, folder, { ...local, features: ["read"] }, "restricted")!,
+    /Update symbioted/,
+  )
   assert.match(webSearchStatus(machine, folder, hosted, "read_only")!, /blocks web search/)
   const custom = { id: "private", name: "Private", revision: 1, rules: rulesFor("restricted") }
   custom.rules.search = "block"
   assert.match(webSearchStatus(machine, folder, hosted, custom)!, /blocks web search/)
-  assert.match(webSearchStatus(machine, folder, hosted, "turbo")!, /Enabled/)
+  assert.match(webSearchStatus(machine, folder, local, "turbo")!, /Enabled/)
   const unconfigured = { ...machine, provider_settings: { ...machine.provider_settings, web_tools: [] } }
-  assert.match(webSearchStatus(unconfigured, folder, hosted, "restricted")!, /chat host/)
+  assert.match(webSearchStatus(unconfigured, folder, local, "restricted")!, /chat host/)
 })
 
 test("a new session requires an online authorized pair and an exact gateway choice", () => {
@@ -465,38 +478,38 @@ test("profileSlug normalizes friendly model names without doubling the web- pref
   assert.equal(profileSlug("a".repeat(60)).length, 44)
 })
 
-test("capability presets round-trip across hosted and local models", () => {
-  const hostedOpts = { hosted: true, fileTools: true, webTools: true, fetchPage: true }
-  const localOpts = { hosted: false, fileTools: true, webTools: true, fetchPage: true }
+test("capability presets round-trip with and without web tool support", () => {
+  const webOpts = { fileTools: true, webTools: true, fetchPage: true }
+  const legacyLocalOpts = { fileTools: true, webTools: false, fetchPage: true }
 
-  const chat = presetCapabilities("chat", hostedOpts)
-  assert.equal(detectCapabilityPreset(chat, hostedOpts), "chat")
+  const chat = presetCapabilities("chat", webOpts)
+  assert.equal(detectCapabilityPreset(chat, webOpts), "chat")
   assert.equal(chat.read, false)
   assert.equal(chat.web_search, false)
 
-  const readWeb = presetCapabilities("read_web", hostedOpts)
+  const readWeb = presetCapabilities("read_web", webOpts)
   assert.equal(readWeb.read, true)
   assert.equal(readWeb.grep, true)
   assert.equal(readWeb.web_search, true)
   assert.equal(readWeb.fetch_page, true)
   assert.equal(readWeb.patch, false)
-  assert.equal(detectCapabilityPreset(readWeb, hostedOpts), "read_web")
+  assert.equal(detectCapabilityPreset(readWeb, webOpts), "read_web")
   assert.equal(capabilityPresetLabel("read_web", true), "Read & Web")
 
-  const readLocal = presetCapabilities("read_web", localOpts)
-  assert.equal(readLocal.read, true)
-  assert.equal(readLocal.web_search, false)
-  assert.equal(detectCapabilityPreset(readLocal, localOpts), "read_web")
+  const readOnly = presetCapabilities("read_web", legacyLocalOpts)
+  assert.equal(readOnly.read, true)
+  assert.equal(readOnly.web_search, false)
+  assert.equal(detectCapabilityPreset(readOnly, legacyLocalOpts), "read_web")
   assert.equal(capabilityPresetLabel("read_web", false), "Read only")
 
-  const coding = presetCapabilities("coding", hostedOpts)
+  const coding = presetCapabilities("coding", webOpts)
   assert.equal(coding.patch, true)
   assert.equal(coding.create, true)
   assert.equal(coding.host, true)
   assert.equal(coding.web_search, true)
-  assert.equal(detectCapabilityPreset(coding, hostedOpts), "coding")
+  assert.equal(detectCapabilityPreset(coding, webOpts), "coding")
 
-  assert.equal(detectCapabilityPreset({ ...coding, host: false }, hostedOpts), "custom")
+  assert.equal(detectCapabilityPreset({ ...coding, host: false }, webOpts), "custom")
 })
 
 test("effectiveTools computes model ∩ workspace ∩ approval and surfaces actionable blockers", () => {
@@ -533,6 +546,11 @@ test("effectiveTools computes model ∩ workspace ∩ approval and surfaces acti
     ],
   )
   assert.equal(full.blocked.length, 0)
+
+  const localModel: Model = { ...hosted, selector: "web-basalt", destination: "local" }
+  const localFull = effectiveTools(machine, folder, localModel, "restricted")
+  assert.deepEqual(localFull.active, full.active)
+  assert.equal(localFull.blocked.length, 0)
 
   const readOnly = effectiveTools(machine, folder, hosted, "read_only")
   assert.deepEqual(

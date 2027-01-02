@@ -96,6 +96,7 @@ export interface Discovery {
     account_tool_limit?: boolean
     file_tools?: boolean
     worker_context?: boolean
+    local_web_tools?: boolean
     web_tools?: string[]
     upgraded?: boolean
     publications?: Array<{ model: Model; version: string; workspaces: string[] }>
@@ -265,7 +266,6 @@ export interface CapabilityFlags {
   browser: boolean
 }
 export interface CapabilityOptions {
-  hosted: boolean
   fileTools: boolean
   webTools: boolean
   fetchPage?: boolean
@@ -286,7 +286,7 @@ export function presetCapabilities(
   preset: Exclude<CapabilityPreset, "custom">,
   options: CapabilityOptions,
 ): CapabilityFlags {
-  const webOn = options.hosted && options.webTools
+  const webOn = options.webTools
   const fetchOn = webOn && (options.fetchPage ?? true)
   if (preset === "chat") {
     return {
@@ -362,18 +362,18 @@ export function detectCapabilityPreset(
       "host",
       "browser",
       ...(options.fileTools ? (["grep", "create"] as const) : []),
-      ...(options.hosted && options.webTools ? (["web_search"] as const) : []),
+      ...(options.webTools ? (["web_search"] as const) : []),
     ]
     const fetchMatches =
-      !options.hosted || !options.webTools || flags.fetch_page === target.fetch_page || flags.fetch_page
+      !options.webTools || flags.fetch_page === target.fetch_page || flags.fetch_page
     if (fetchMatches && keys.every((k) => flags[k] === target[k])) return preset
   }
   return "custom"
 }
 
-export function capabilityPresetLabel(preset: CapabilityPreset, hosted = true) {
+export function capabilityPresetLabel(preset: CapabilityPreset, webTools = true) {
   if (preset === "chat") return "Chat only"
-  if (preset === "read_web") return hosted ? "Read & Web" : "Read only"
+  if (preset === "read_web") return webTools ? "Read & Web" : "Read only"
   if (preset === "coding") return "Full coding agent"
   return "Custom"
 }
@@ -451,11 +451,16 @@ export function webSearchStatus(
   if (!service && !offered && !permitted) return
   if (data.chat_only === worker) return "Choose a workspace to use web search."
   if (!worker.online || worker.enabled === false) return "Resume or reconnect this workspace."
-  if (model.destination !== "hosted" || model.subscription)
-    return "Choose a hosted API model that supports workspace tools."
+  if (model.subscription || model.selector === "mock")
+    return "Choose a model that supports workspace tools."
   if (service === false) return "Set up search on the chat host under Tools → Web services."
   if (!offered || model.outbound !== "workspace") {
     if (model.selector.includes("/")) return "Enable search on the machine sharing this model."
+    if (
+      model.destination !== "hosted" &&
+      (settings?.local_web_tools === false || (settings?.file_tools && !settings.local_web_tools))
+    )
+      return "Update symbioted on this machine to enable web search on local models."
     return "Enable Search the web in Models & Web → Public web, then start a new chat."
   }
   if (!permitted) return "Check Search the web in Tools (this workspace’s tool settings) and save permissions."
@@ -699,8 +704,8 @@ export function effectiveTools(
         rules.search === "block"
           ? "approval"
           : !wTools.has("web_search") &&
-              model.destination === "hosted" &&
               !model.subscription &&
+              model.selector !== "mock" &&
               mFeatures.has("web_search") &&
               webTools?.includes("web_search") !== false
             ? "workspace"
@@ -716,8 +721,8 @@ export function effectiveTools(
     const permitted = wTools.has(id)
     if (!service && !offered && !permitted) continue
     if (
-      model.destination === "hosted" &&
       !model.subscription &&
+      model.selector !== "mock" &&
       service !== false &&
       offered &&
       permitted &&
@@ -729,15 +734,19 @@ export function effectiveTools(
     } else {
       let reason = ""
       let target: BlockedTool["target"] = "models"
-      if (model.destination !== "hosted" || model.subscription) {
-        reason = "Requires a hosted API model."
+      if (model.subscription || model.selector === "mock") {
+        reason = "Requires a model that supports workspace tools."
       } else if (service === false) {
         reason =
           id === "fetch_page"
             ? "Enable public page retrieval under Tools → Web services."
             : "Browser isolation is not enabled on this machine."
       } else if (!offered) {
-        reason = `Enable ${toolLabel(id)} on this model in Models & Web.`
+        reason =
+          model.destination !== "hosted" &&
+          (settings?.local_web_tools === false || (settings?.file_tools && !settings.local_web_tools))
+            ? `Update symbioted on this machine to enable ${toolLabel(id)} on local models.`
+            : `Enable ${toolLabel(id)} on this model in Models & Web.`
       } else if (!permitted) {
         reason = `Enable ${toolLabel(id)} in this workspace’s tool settings.`
         target = "workspace"

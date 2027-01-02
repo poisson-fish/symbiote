@@ -56,10 +56,11 @@ export function ProviderEditor(p: { chat: Chat }) {
   const input =
     "mt-1.5 block h-10 w-full min-w-0 rounded-lg border border-edge bg-[#0f0f15] px-3 text-sm text-white"
   const webToolsList = () => settings()?.web_tools ?? []
+  const canWebFor = (hosted: boolean) =>
+    settings()?.web_tools !== undefined && (hosted || settings()?.local_web_tools === true)
   const capabilityOptsFor = (hosted: boolean): CapabilityOptions => ({
-    hosted,
     fileTools: !!settings()?.file_tools,
-    webTools: settings()?.web_tools !== undefined,
+    webTools: canWebFor(hosted),
     fetchPage: webToolsList().includes("fetch_page"),
   })
   return (
@@ -140,6 +141,7 @@ export function ProviderEditor(p: { chat: Chat }) {
             <For each={settings()?.profiles}>
               {(item) => {
                 const isHosted = item.spec.destination === "hosted"
+                const canWeb = canWebFor(isHosted)
                 const detected = detectCapabilityPreset(
                   flagsFromSpec(item.spec),
                   capabilityOptsFor(isHosted),
@@ -150,12 +152,12 @@ export function ProviderEditor(p: { chat: Chat }) {
                       <div class="flex flex-wrap items-center gap-1.5 font-medium">
                         <span class="truncate">{item.id.replace(/^web-/, "")}</span>
                         <span class="shrink-0 rounded bg-white/6 px-1.5 py-0.5 text-[11px] font-normal text-soft">
-                          {capabilityPresetLabel(detected, isHosted)}
+                          {capabilityPresetLabel(detected, canWeb)}
                         </span>
                         <Show
                           when={item.spec.web_search}
                           fallback={
-                            <Show when={isHosted && settings()?.web_tools !== undefined}>
+                            <Show when={canWeb}>
                               <span class="shrink-0 rounded bg-white/6 px-1.5 py-0.5 text-[11px] font-normal text-muted">
                                 Web search off
                               </span>
@@ -235,10 +237,11 @@ export function ProviderEditor(p: { chat: Chat }) {
           const selectedWorkers = current?.workers ?? bindings()
           const [nameInput, setNameInput] = createSignal("")
           const [hosted, setHosted] = createSignal(!spec || spec.destination === "hosted")
+          const canWeb = () => canWebFor(hosted())
           const initialFlags = () =>
             current
               ? flagsFromSpec(spec)
-              : presetCapabilities("read_web", capabilityOptsFor(true))
+              : presetCapabilities("read_web", capabilityOptsFor(!spec || spec.destination === "hosted"))
           const [flags, setFlags] = createSignal<CapabilityFlags>(initialFlags())
           const [shareFleetOn, setShareFleetOn] = createSignal(!!spec?.share_fleet)
           const [advancedOpen, setAdvancedOpen] = createSignal(false)
@@ -251,10 +254,10 @@ export function ProviderEditor(p: { chat: Chat }) {
           function applyDestination(nextHosted: boolean) {
             const prevPreset = activePreset()
             setHosted(nextHosted)
-            if (!nextHosted) {
+            if (!canWebFor(nextHosted)) {
               setFlags((prev) => ({ ...prev, web_search: false, fetch_page: false, browser: false }))
             } else if (prevPreset === "read_web" || prevPreset === "coding") {
-              setFlags(presetCapabilities(prevPreset, capabilityOptsFor(true)))
+              setFlags(presetCapabilities(prevPreset, capabilityOptsFor(nextHosted)))
             }
           }
 
@@ -283,9 +286,9 @@ export function ProviderEditor(p: { chat: Chat }) {
             },
             {
               id: "read_web",
-              title: () => (hosted() ? "Read & Web" : "Read only"),
+              title: () => (canWeb() ? "Read & Web" : "Read only"),
               summary: () =>
-                hosted()
+                canWeb()
                   ? "Read and search workspace files, plus web search and public pages."
                   : "Read and search workspace files. No edits or commands.",
             },
@@ -293,7 +296,7 @@ export function ProviderEditor(p: { chat: Chat }) {
               id: "coding",
               title: () => "Full coding agent",
               summary: () =>
-                hosted()
+                canWeb()
                   ? "Read, edit, create files, run tests & commands, plus web access. Workspace limits still apply."
                   : "Read, edit, create files, and run tests & commands. Workspace limits still apply.",
             },
@@ -354,7 +357,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                 if (token && !confirm("Save this key on this machine for " + endpoint + "?")) return
                 key.value = ""
                 const f = flags()
-                const isHosted = destination === "hosted"
+                const allowWeb = canWebFor(destination === "hosted")
                 void update({
                   id,
                   version: current?.version,
@@ -392,10 +395,10 @@ export function ProviderEditor(p: { chat: Chat }) {
                       : {}),
                     ...(settings()?.web_tools !== undefined
                       ? {
-                          web_search: isHosted && f.web_search,
-                          fetch_page: isHosted && f.fetch_page,
+                          web_search: allowWeb && f.web_search,
+                          fetch_page: allowWeb && f.fetch_page,
                           ...(webTools().includes("browser") || spec?.browser
-                            ? { browser: isHosted && f.browser }
+                            ? { browser: allowWeb && f.browser }
                             : {}),
                         }
                       : {}),
@@ -592,15 +595,15 @@ export function ProviderEditor(p: { chat: Chat }) {
                       }}
                     </For>
                   </div>
-                  <Show when={!hosted()}>
-                    <p class="text-xs leading-5 text-muted">
-                      Web search and page fetch require a Hosted (HTTPS) model profile. Local loopback
-                      endpoints cannot use gateway web tools on this agent version.
+                  <Show when={!hosted() && settings()?.web_tools !== undefined && !canWeb()}>
+                    <p class="text-xs leading-5 text-amber-200">
+                      Update <code>symbioted</code> on this machine to enable web search and page fetch on
+                      local endpoints.
                     </p>
                   </Show>
                 </fieldset>
 
-                <Show when={hosted()}>
+                <Show when={hosted() || canWeb()}>
                   <fieldset class="space-y-2 border-t border-edge pt-3">
                     <legend class="font-medium text-ink">Public web</legend>
                     <Show

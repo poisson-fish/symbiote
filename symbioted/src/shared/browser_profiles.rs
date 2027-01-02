@@ -132,13 +132,6 @@ impl Spec {
         if self.host {
             features.push("host");
         }
-        ensure!(
-            self.destination == "hosted"
-                || !(self.web_search == Some(true)
-                    || self.fetch_page == Some(true)
-                    || self.browser == Some(true)),
-            "Web tools require a hosted profile"
-        );
         for (enabled, feature) in [
             (self.worker_system, "worker_system"),
             (self.worker_gpus, "worker_gpus"),
@@ -404,7 +397,7 @@ pub(super) fn settings(dir: &Path, db: &Connection, c: &Client) -> Result<Value>
         "SELECT EXISTS(SELECT 1 FROM settings WHERE name='machine-providers' AND value='upgraded')",
         [], |r| r.get::<_,bool>(0))?;
     Ok(
-        json!({"presets":presets(),"profiles":items,"machine_wide":managed,"upgraded":upgraded,"run_limits":true,"context_replies":true,"account_tool_limit":true,"file_tools":true,"worker_context":true}),
+        json!({"presets":presets(),"profiles":items,"machine_wide":managed,"upgraded":upgraded,"run_limits":true,"context_replies":true,"account_tool_limit":true,"file_tools":true,"worker_context":true,"local_web_tools":true}),
     )
 }
 
@@ -763,7 +756,9 @@ mod tests {
         assert!(web.tools(&Gateway(false)).is_empty());
         spec.destination = "local".into();
         spec.endpoint = "http://127.0.0.1:8080/v1".into();
-        assert!(build(&spec).is_err());
+        let local_web = build(&spec)?;
+        assert_eq!(local_web.tools(&Gateway(true)), ["web_search"]);
+        assert!(local_web.tools(&Gateway(false)).is_empty());
         Ok(())
     }
 

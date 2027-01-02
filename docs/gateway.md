@@ -473,7 +473,7 @@ symbioted shared grant "$G" sam lab alpha member,discover,read,history,model-moc
 | `output` | Read tool artifacts and sessions containing reviewed-action outputs. |
 | `patch`, `test` | Request the specific action where the model profile and worker both support it. Tests also require the [Linux sandbox](../README.md#review-an-action). |
 | `approve` | Review and decide once on your own actions from a paired client or signed-in browser in the same segment. Requires the corresponding tool and output grants. |
-| `web_search`, `fetch_page`, `browser` | Approve each external disclosure separately. Requires an enabled hosted profile, gateway settings, `output` and `approve`. |
+| `web_search`, `fetch_page`, `browser` | Approve each external disclosure separately. Requires an enabled workspace profile, gateway settings, `output` and `approve`. |
 | `transfer` | Preview and approve one create-only transfer. Both endpoints need `read`, `approve`, `transfer` and opted-in workers. |
 | `desktop` | Request one local consent prompt for a capture or click. Requires `read` and an opted-in Mac worker. |
 | `terminal` | Start a [time-limited interactive shell](optional-features.md#interactive-linux-terminal) with `read`, worker opt-in and separate consent at both ends. |

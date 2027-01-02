@@ -543,7 +543,7 @@ impl PublicProfile {
                 names.push(name);
             }
         }
-        if self.destination == Destination::Hosted {
+        if self.subscription.is_none() {
             for (feature, name) in [
                 (Feature::WebSearch, "web_search"),
                 (Feature::FetchPage, "fetch_page"),
