@@ -1,6 +1,8 @@
 //! Gateway-only disclosure. No DNS, provider access or browser launch during review.
 mod html;
 mod pacing;
+mod reads;
+pub(super) use reads::Reads;
 
 use super::*;
 use crate::protocol::{MAX_PREVIEW, SearchHit};
@@ -100,12 +102,18 @@ pub(super) enum Failure {
 impl Failure {
     pub(super) fn receipt(self) -> &'static str {
         match self {
+            Self::HttpStatus(401, _) => "HTTP 401 unauthorized",
             Self::HttpStatus(403, _) => "HTTP 403 forbidden",
             Self::HttpStatus(429, _) => "HTTP 429 rate limited",
             Self::Challenge(403) => "HTTP 403 challenge",
             Self::Challenge(_) => "site challenge",
             Self::PageCooldown => "page cooldown",
             Self::PageBusy => "page busy",
+            Self::Dns => "web DNS failed",
+            Self::Connect => "web connection failed",
+            Self::Timeout => "web timeout",
+            Self::Transport => "web transport failed",
+            Self::Destination => "web destination refused",
             _ => "web error",
         }
     }
@@ -368,7 +376,13 @@ impl Web {
         };
         Ok(Review {
             revision: digest(serde_json::to_vec(&(tool, &detail))?),
-            policy: "public-https-v1".into(),
+            // A browser receipt predating this marker could be a submission.
+            policy: if matches!(tool, Tool::Browser { submit: false, .. }) {
+                "public-https-preview-v1"
+            } else {
+                "public-https-v1"
+            }
+            .into(),
             detail,
         })
     }
@@ -376,6 +390,7 @@ impl Web {
     pub fn execute(
         &self,
         tool: &Tool,
+        reads: &mut Reads,
         deadline: Instant,
         allowed: impl Fn() -> bool,
     ) -> Result<Outcome> {
@@ -405,7 +420,7 @@ impl Web {
                     Tool::FetchPage { url } => {
                         let url = destination(url).map_err(|_| Failure::Destination)?;
                         let fetched = self.fetch(url, Request::Page, &live).await?;
-                        render_page(&fetched)
+                        reads.start(tool, extracted(fetched))
                     }
                     Tool::Browser {
                         url,
@@ -424,7 +439,7 @@ impl Web {
                                     .collect::<Vec<_>>(),
                             )?;
                             let reply = self.fetch(url, Request::Submit(form), &live).await?;
-                            render_page(&reply)
+                            page(&extracted(reply))
                         } else {
                             page(&text)
                         }
@@ -443,6 +458,18 @@ impl Web {
             }
         });
         runtime.shutdown_background();
+        // The outer deadline also covers DNS and pacing. A lost grant or
+        // cancellation still stops the run, even when racing that timer.
+        let result = match result {
+            Err(err)
+                if err.downcast_ref() == Some(&Failure::Stopped)
+                    && Instant::now() >= deadline
+                    && allowed() =>
+            {
+                Err(Failure::Timeout.into())
+            }
+            other => other,
+        };
         match result {
             Ok(result) => Ok(Outcome {
                 result,
@@ -567,41 +594,29 @@ enum Request<'a> {
     Search(&'a str, Vec<u8>),
 }
 
-// Return a bounded error observation for clean, definite HTTP responses on
-// read-only web tools so the model can recover instead of locking the session.
+// A lookup can fail without a usable reply, even after the query reached
+// the site. Never assert non-delivery or retry it. No form POST is eligible.
 fn recoverable_error(tool: &Tool, failure: Failure) -> Option<ToolResult> {
-    match (tool, failure) {
-        (Tool::WebSearch { .. }, Failure::HttpStatus(..)) => Some(ToolResult::UntrustedSearch {
+    if failure == Failure::Stopped {
+        return None;
+    }
+    match tool {
+        Tool::WebSearch { .. } => Some(ToolResult::UntrustedSearch {
             hits: vec![SearchHit {
                 title: "web_search failed".into(),
                 url: String::new(),
-                excerpt: format!("web_search failed: {failure}"),
+                excerpt: format!("web_search failed: {failure}. Do not repeat this query."),
             }],
         }),
-        (
-            Tool::FetchPage { .. },
-            Failure::HttpStatus(403 | 429, _)
-            | Failure::Challenge(_)
-            | Failure::PageBusy
-            | Failure::PageCooldown,
-        ) => Some(ToolResult::UntrustedPage {
-            text: format!(
-                "fetch_page failed: {failure}. Do not retry now. Use a different public source."
-            ),
-            truncated: false,
-        }),
-        (
-            Tool::FetchPage { .. },
-            Failure::HttpStatus(..)
-            | Failure::UnsupportedType
-            | Failure::EncodedResponse
-            | Failure::ResponseTooLarge
-            | Failure::InvalidResponse
-            | Failure::Redirect,
-        ) => Some(ToolResult::UntrustedPage {
-            text: format!("fetch_page failed: {failure}"),
-            truncated: false,
-        }),
+        Tool::FetchPage { .. } | Tool::Browser { submit: false, .. } => {
+            Some(ToolResult::UntrustedPage {
+                text: format!(
+                    "{} failed: {failure}. Do not retry now. Use a different public source.",
+                    tool.name()
+                ),
+                truncated: false,
+            })
+        }
         _ => None,
     }
 }
@@ -968,10 +983,10 @@ fn search_hits(data: &str) -> Result<ToolResult> {
     }
     Ok(ToolResult::UntrustedSearch { hits })
 }
-fn render_page(fetched: &Fetched) -> Result<ToolResult> {
+fn extracted(fetched: Fetched) -> String {
     match fetched.content_type {
-        ContentType::Html => page(&html::extract(&fetched.body, Some(fetched.url.as_str()))),
-        ContentType::Plain | ContentType::Markdown | ContentType::Json => page(&fetched.body),
+        ContentType::Html => html::extract(&fetched.body, Some(fetched.url.as_str())),
+        ContentType::Plain | ContentType::Markdown | ContentType::Json => fetched.body,
     }
 }
 
@@ -1397,6 +1412,12 @@ mod tests {
                 60,
             ),
             (
+                401,
+                ("server", "private"),
+                Failure::HttpStatus(401, None),
+                60,
+            ),
+            (
                 403,
                 ("server", "private"),
                 Failure::HttpStatus(403, None),
@@ -1437,7 +1458,7 @@ mod tests {
             assert!(!serde_json::to_string(&result)?.contains("private"));
             tokio::time::advance(Duration::from_secs(seconds - 1)).await;
             let other = web.pacing.acquire(&url.join("/other")?).await;
-            if expected == Failure::HttpStatus(403, None) {
+            if matches!(expected, Failure::HttpStatus(401 | 403, None)) {
                 drop(other?);
             } else {
                 assert!(matches!(other, Err(Failure::PageCooldown)));
@@ -1508,7 +1529,29 @@ mod tests {
     }
 
     #[test]
-    fn clean_http_errors_recover_for_fetch_and_search_but_not_browser() -> Result<()> {
+    fn deadline_is_a_failed_lookup_but_revocation_stops_execution() -> Result<()> {
+        let web = Web {
+            pages: true,
+            ..Web::default()
+        };
+        let tool = Tool::FetchPage {
+            url: "https://example.org".into(),
+        };
+        let mut reads = Reads::default();
+        let deadline = Instant::now();
+        let timed_out = web.execute(&tool, &mut reads, deadline, || true)?;
+        assert_eq!(timed_out.error, Some(Failure::Timeout));
+        assert!(timed_out.result.matches(&tool));
+        let cancelled = web.execute(&tool, &mut reads, deadline, || false);
+        assert_eq!(
+            cancelled.err().unwrap().downcast::<Failure>()?,
+            Failure::Stopped
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn failed_lookups_return_bounded_observations_but_never_retry_submissions() -> Result<()> {
         let fetch_tool = Tool::FetchPage {
             url: "https://example.org/missing".into(),
         };
@@ -1536,7 +1579,7 @@ mod tests {
         assert_eq!(
             fetch_pdf,
             ToolResult::UntrustedPage {
-                text: "fetch_page failed: unsupported content type".into(),
+                text: "fetch_page failed: unsupported content type. Do not retry now. Use a different public source.".into(),
                 truncated: false,
             }
         );
@@ -1556,19 +1599,42 @@ mod tests {
         assert!(hits[0].url.is_empty());
         assert!(hits[0].excerpt.contains("RATE_LIMITED"));
 
-        // Network uncertainty, security refusals and browser actions remain fatal.
-        for fatal in [
+        let post = Tool::Browser {
+            url: "https://example.org/form".into(),
+            fields: vec![crate::protocol::FormField {
+                name: "name".into(),
+                value: "private".into(),
+            }],
+            submit: true,
+        };
+        for failure in [
+            Failure::Dns,
             Failure::Timeout,
             Failure::Connect,
+            Failure::Transport,
+            Failure::HttpStatus(401, None),
+            Failure::HttpStatus(403, None),
+            Failure::Challenge(403),
+            Failure::Redirect,
             Failure::Destination,
+            Failure::InvalidResponse,
+            Failure::ResponseTooLarge,
+            Failure::UnsupportedType,
+            Failure::Credential,
             Failure::CredentialEcho,
-            Failure::Stopped,
         ] {
-            assert!(recoverable_error(&fetch_tool, fatal).is_none());
-            assert!(recoverable_error(&search_tool, fatal).is_none());
+            for tool in [&fetch_tool, &search_tool, &browser_tool] {
+                let result = recoverable_error(tool, failure).unwrap();
+                assert!(result.matches(tool));
+                let raw = serde_json::to_string(&result)?;
+                assert!(raw.len() <= MAX_PREVIEW && raw.contains(&failure.to_string()));
+                assert!(!raw.contains("example.org") && !raw.contains("private"));
+            }
+            assert!(recoverable_error(&post, failure).is_none());
         }
-        assert!(recoverable_error(&search_tool, Failure::UnsupportedType).is_none());
-        assert!(recoverable_error(&browser_tool, Failure::HttpStatus(403, None)).is_none());
+        for tool in [&fetch_tool, &search_tool, &browser_tool, &post] {
+            assert!(recoverable_error(tool, Failure::Stopped).is_none());
+        }
 
         // Recoverable results resolve disclosure actions so the session stays writable.
         let mut history = crate::agent::History::default();
@@ -1589,6 +1655,7 @@ mod tests {
             text: "Look up rust".into(),
         });
         for result in [
+            recoverable_error(&fetch_tool, Failure::Timeout).unwrap(),
             recoverable_error(&fetch_tool, Failure::HttpStatus(403, None)).unwrap(),
             recoverable_error(
                 &search_tool,
@@ -1616,7 +1683,7 @@ mod tests {
                    <body><main><h1>Post</h1><p>Readable body paragraph.</p></main></body></html>"
                 .into(),
         };
-        let ToolResult::UntrustedPage { text, truncated } = render_page(&html_fetched)? else {
+        let ToolResult::UntrustedPage { text, truncated } = page(&extracted(html_fetched))? else {
             panic!("expected page");
         };
         assert!(!truncated);
@@ -1629,7 +1696,7 @@ mod tests {
             content_type: ContentType::Plain,
             body: "plain <text> preserved".into(),
         };
-        let ToolResult::UntrustedPage { text, truncated } = render_page(&plain_fetched)? else {
+        let ToolResult::UntrustedPage { text, truncated } = page(&extracted(plain_fetched))? else {
             panic!("expected page");
         };
         assert!(!truncated);

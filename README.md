@@ -8,30 +8,30 @@ Run a unified Symbiote agent on your own machines. Every agent can host chats, s
 
 ## Download
 
-[Private alpha 0.1.0-alpha.24](https://github.com/poisson-fish/symbiote/releases/tag/v0.1.0-alpha.24) · [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.24/SHA256SUMS) · [Signature](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.24/SHA256SUMS.minisig) · [Public key](https://symbiote.nexus/.well-known/symbiote.pub) · [All releases](https://github.com/poisson-fish/symbiote/releases)
+[Private alpha 0.1.0-alpha.25](https://github.com/poisson-fish/symbiote/releases/tag/v0.1.0-alpha.25) · [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.25/SHA256SUMS) · [Signature](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.25/SHA256SUMS.minisig) · [Public key](https://symbiote.nexus/.well-known/symbiote.pub) · [All releases](https://github.com/poisson-fish/symbiote/releases)
 
 Sign in to GitHub with repository access. Choose the machine that will run the software. On Unix, `uname -m` prints the CPU. Skip the “Source code” downloads unless you plan to build from source.
 
 **Verified download from a trusted checkout** · With Python 3.10+, [Minisign](https://jedisct1.github.io/minisign/) and GitHub CLI signed in, run the following from the repository root. It downloads the native full package and checks the release signature, version, platform and SHA-256 before saving it. For static workers or another machine, add `--target` with a target such as `aarch64-unknown-linux-musl`.
 
 ```sh
-python3 scripts/download-release.py v0.1.0-alpha.24
+python3 scripts/download-release.py v0.1.0-alpha.25
 ```
 
 **Browser download** · Pick one archive and [verify it](#verify-a-browser-download) before extraction.
 
 | Machine | Download | Includes |
 | --- | --- | --- |
-| macOS | [Apple silicon](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.24/symbiote-0.1.0-alpha.24-aarch64-apple-darwin.tar.gz) · [Intel](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.24/symbiote-0.1.0-alpha.24-x86_64-apple-darwin.tar.gz) | Unified agent and terminal |
-| Linux with glibc or WSL 2 | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.24/symbiote-0.1.0-alpha.24-x86_64-unknown-linux-gnu.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.24/symbiote-0.1.0-alpha.24-aarch64-unknown-linux-gnu.tar.gz) | Unified agent and terminal |
-| Windows x64 | [Windows ZIP](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.24/symbiote-0.1.0-alpha.24-x86_64-pc-windows-msvc.zip) · [MinGW alternative](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.24/symbiote-0.1.0-alpha.24-x86_64-pc-windows-gnu.zip) | Native unified agent and terminal |
-| Linux static | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.24/worker-0.1.0-alpha.24-x86_64-unknown-linux-musl.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.24/worker-0.1.0-alpha.24-aarch64-unknown-linux-musl.tar.gz) · [ARMv7 hard float](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.24/worker-0.1.0-alpha.24-armv7-unknown-linux-musleabihf.tar.gz) · [RISC-V 64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.24/worker-0.1.0-alpha.24-riscv64gc-unknown-linux-musl.tar.gz) | Static worker only |
+| macOS | [Apple silicon](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.25/symbiote-0.1.0-alpha.25-aarch64-apple-darwin.tar.gz) · [Intel](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.25/symbiote-0.1.0-alpha.25-x86_64-apple-darwin.tar.gz) | Unified agent and terminal |
+| Linux with glibc or WSL 2 | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.25/symbiote-0.1.0-alpha.25-x86_64-unknown-linux-gnu.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.25/symbiote-0.1.0-alpha.25-aarch64-unknown-linux-gnu.tar.gz) | Unified agent and terminal |
+| Windows x64 | [Windows ZIP](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.25/symbiote-0.1.0-alpha.25-x86_64-pc-windows-msvc.zip) · [MinGW alternative](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.25/symbiote-0.1.0-alpha.25-x86_64-pc-windows-gnu.zip) | Native unified agent and terminal |
+| Linux static | [x86-64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.25/worker-0.1.0-alpha.25-x86_64-unknown-linux-musl.tar.gz) · [ARM64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.25/worker-0.1.0-alpha.25-aarch64-unknown-linux-musl.tar.gz) · [ARMv7 hard float](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.25/worker-0.1.0-alpha.25-armv7-unknown-linux-musleabihf.tar.gz) · [RISC-V 64](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.25/worker-0.1.0-alpha.25-riscv64gc-unknown-linux-musl.tar.gz) | Static worker only |
 
 Both Windows ZIPs include the [native agent](docs/windows-and-wsl.md#host-a-native-gateway). Use the MSVC build by default. Host PowerShell works without WSL. The optional disposable sandbox requires Docker with Linux containers.
 
 ### Verify a browser download
 
-1. Save [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.24/SHA256SUMS) and [SHA256SUMS.minisig](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.24/SHA256SUMS.minisig) next to your archive. Save the [independently hosted public key](https://symbiote.nexus/.well-known/symbiote.pub) as `symbiote.pub`. Keep this key for upgrades.
+1. Save [SHA256SUMS](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.25/SHA256SUMS) and [SHA256SUMS.minisig](https://github.com/poisson-fish/symbiote/releases/download/v0.1.0-alpha.25/SHA256SUMS.minisig) next to your archive. Save the [independently hosted public key](https://symbiote.nexus/.well-known/symbiote.pub) as `symbiote.pub`. Keep this key for upgrades.
 2. In that folder, run `minisign -V -p symbiote.pub -m SHA256SUMS`. Stop on any error.
 3. Run `shasum -a 256 FILE` on macOS, `sha256sum FILE` on Linux or `Get-FileHash FILE -Algorithm SHA256` in PowerShell. Replace `FILE` with the archive name. Extract only when the digest matches the entry for the exact version and platform.
 

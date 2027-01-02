@@ -55,18 +55,25 @@ All three tools identify themselves as `Symbiote/0.1 (+https://symbiote.nexus)`.
 
 The gateway limits both transferred and decoded bodies to 4 MiB, each HTTP request to eight seconds and the entire operation to 20 seconds or the remaining approval and run time, whichever is shorter. Results are tagged as untrusted, bounded to the existing 2 KiB JSON preview and charged against tool bytes and subsequent model input. The browser and terminal display results as text.
 
+If a page result has `truncated: true`, calling `fetch_page` with the exact same URL in the same turn returns the next section locally. Each section counts toward tool and context limits. The gateway checks access again and keeps up to 16 partial pages totaling at most 4 MiB of extracted text in memory per turn. It drops completed pages and evicts the least recently used page first. Repeating a finished, failed or evicted URL or an identical search query during that turn sends no new request. A later turn requires a fresh approval for any new network request.
+
 ### Page retrieval failures
 
 The gateway allows one `fetch_page` request per hostname at a time across chats, with a one-second gap after each request. Concurrent requests to a busy host return a busy result. Cooldowns are held in memory and checked before DNS on each hop. No retry is scheduled.
 
 | Observation | Gateway behavior |
 | --- | --- |
+| HTTP 401 Unauthorized | The gateway sends no site credentials. Pause that URL for 60 seconds and look for a public copy. |
 | HTTP 403 Forbidden | The server refused access. The status alone does not explain why. Pause the same URL for 60 seconds and leave other paths available. |
 | Site verification required | An explicit [Cloudflare challenge header](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/) is present. Discard the challenge, even on HTTP 200, and pause the host for 60 seconds. |
 | HTTP 429 Rate limited | Pause the host for 60 seconds. |
-| `Retry-After` on 403, 429, 503 or a challenge | Use the supplied delay or HTTP date for the host, bounded to one second through 24 hours, in place of the default pause. |
+| `Retry-After` on 401, 403, 429, 503 or a challenge | Use the supplied delay or HTTP date for the host, bounded to one second through 24 hours, in place of the default pause. |
 
-Definite HTTP and page-format errors return bounded observations. The approval history records a gateway-supplied failure category independently of untrusted text. Older “Retrieved” records can include error responses. A missing receipt still leaves the outcome unknown. For a blocked page, look for another public source or provide the text directly. Search snippets alone do not establish that a page was read.
+Failed lookups return bounded observations for DNS, connection, timeout, HTTP and content errors. The gateway records the category independently of untrusted text. A failed request may still have reached the destination or used search quota. Cancellation or revoked access still stops the turn.
+
+After an interruption, **No web result recorded** means the gateway has no usable receipt for a lookup. The chat remains available and the gateway does not replay the request. This also applies to older approved `fetch_page` and `web_search` calls. An older browser request may have submitted a form. If the gateway cannot rule that out, the session stays read-only.
+
+For a blocked page, look for another public source or provide the text directly. A search snippet or a **Retrieved** label alone cannot verify a claim. Older **Retrieved** records can even include error responses.
 
 ### Browser dependencies
 

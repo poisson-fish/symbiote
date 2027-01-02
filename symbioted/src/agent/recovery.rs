@@ -15,6 +15,7 @@ pub(super) fn correction(tool: &Tool) -> Option<&'static str> {
         Tool::WebSearch { .. } => {
             "Use 1–384 UTF-8 bytes and at most 75 words, with no controls or surrounding whitespace."
         }
+        Tool::FetchPage { .. } => "Use a public HTTPS URL of 1–1536 ASCII bytes without spaces.",
         Tool::Range { .. } => "Use the returned handle and request 1–1536 bytes.",
         Tool::Patch { .. } => {
             "Use distinct before and after strings, nonempty before, at most 3072 bytes combined and no NUL."
@@ -31,7 +32,18 @@ pub(super) fn repeated_reads(observations: &[Observation]) -> bool {
     (1..=3.min(observations.len() / 2)).any(|width| {
         let (before, after) = observations[observations.len() - 2 * width..].split_at(width);
         before.iter().zip(after).all(|(a, b)| {
-            a.action.effect() == Effect::Read && a.action == b.action && a.result == b.result
+            // Continued page sections can contain identical prose. Only a
+            // repeated terminal observation indicates no further progress.
+            let read = a.action.effect() == Effect::Read
+                || matches!(a.action, Tool::FetchPage { .. } | Tool::WebSearch { .. })
+                    && !matches!(
+                        a.result,
+                        ToolResult::UntrustedPage {
+                            truncated: true,
+                            ..
+                        }
+                    );
+            read && a.action == b.action && a.result == b.result
         })
     })
 }
@@ -140,6 +152,25 @@ mod tests {
         assert_eq!(reason, Finish::Complete);
         assert_eq!(executions, 1);
         Ok(())
+    }
+
+    #[test]
+    fn identical_partial_page_sections_can_still_make_progress() {
+        let mut page = Observation {
+            action: Tool::FetchPage {
+                url: "https://site.example".into(),
+            },
+            result: ToolResult::UntrustedPage {
+                text: "same".into(),
+                truncated: true,
+            },
+        };
+        assert!(!repeated_reads(&[page.clone(), page.clone()]));
+        page.result = ToolResult::UntrustedPage {
+            text: "done".into(),
+            truncated: false,
+        };
+        assert!(repeated_reads(&[page.clone(), page]));
     }
 
     #[test]

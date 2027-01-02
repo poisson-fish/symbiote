@@ -393,8 +393,14 @@ pub fn next(
             params![call,session.to_string()], |r| {
                 let policy = r.get::<_,String>(7)?;
                 let finished = r.get::<_,Option<i64>>(9)?;
-                let outcome = r.get::<_,Option<String>>(12)?.unwrap_or(r.get(8)?);
+                let tool = r.get::<_,String>(2)?;
+                let outcome = if tool_policy::WEB.contains(&tool.as_str()) {
+                    r.get::<_,String>(8)?
+                } else {
+                    r.get::<_,Option<String>>(12)?.unwrap_or(r.get(8)?)
+                };
                 let outcome = match outcome.as_str() {
+                    "unknown" if finished.is_some() && matches!(tool.as_str(), "fetch_page" | "web_search") => "web result unavailable",
                     "sent" if finished.is_some() => "unknown",
                     "applied" | "executed" | "exit 0" | "nonzero exit" | "terminated"
                     | "unknown" | "not accepted" | "denied" | "pending" | "sent" => outcome.as_str(),
@@ -403,7 +409,7 @@ pub fn next(
                 let record = json!({
                     "kind":"approval", "call":call, "run":r.get::<_,String>(10)?,
                     "actor":r.get::<_,String>(0)?, "target":r.get::<_,String>(1)?,
-                    "tool":r.get::<_,String>(2)?, "decision":r.get::<_,String>(3)?,
+                    "tool":tool, "decision":r.get::<_,String>(3)?,
                     "requested":r.get::<_,i64>(4)?, "decided":r.get::<_,Option<i64>>(5)?,
                     "expires":r.get::<_,i64>(6)?, "automatic":policy.ends_with("-automatic"),
                     "task":policy.trim_end_matches("-automatic").ends_with("-command-task"),

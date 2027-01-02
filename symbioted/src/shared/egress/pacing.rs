@@ -90,11 +90,11 @@ impl Permit<'_> {
         let challenge = headers
             .get("cf-mitigated")
             .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(b"challenge"));
-        if challenge || matches!(status, 403 | 429 | 503) {
+        if challenge || matches!(status, 401 | 403 | 429 | 503) {
             self.backoff = retry_after(headers, SystemTime::now())
                 .or_else(|| (challenge || status == 429).then_some(DEFAULT_BACKOFF));
         }
-        if status == 403 && self.backoff.is_none() {
+        if matches!(status, 401 | 403) && self.backoff.is_none() {
             // A refusal can be path-specific. Leave other pages on this host available.
             let mut slots = self.pages.0.lock().unwrap();
             if slots.len() < MAX_SLOTS {

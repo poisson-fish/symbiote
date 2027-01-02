@@ -73,7 +73,9 @@ fn record_web_failure(
         db.execute(
             "UPDATE approvals SET outcome=?,finished_ms=?
              WHERE call=? AND run=? AND decision='approved' AND outcome='pending'
-             AND tool IN ('fetch_page','web_search')",
+             AND (tool IN ('fetch_page','web_search') OR
+                  (tool='browser' AND (policy GLOB '*-public-https-preview-v1'
+                                    OR policy GLOB '*-public-https-preview-v1-automatic')))",
             params![
                 failure.receipt(),
                 now() as i64,
@@ -106,15 +108,34 @@ fn web_failure_receipts_survive_tool_completion_and_replay() -> Result<()> {
         panic!("missing run");
     };
     let run = event.run;
-    for (error, expected) in [
+    let cases = [
         (
-            Some(egress::Failure::HttpStatus(403, None)),
-            "HTTP 403 forbidden",
+            Some(egress::Failure::HttpStatus(401, None)),
+            "HTTP 401 unauthorized",
         ),
-        (Some(egress::Failure::Challenge(403)), "HTTP 403 challenge"),
+        (Some(egress::Failure::Dns), "web DNS failed"),
+        (Some(egress::Failure::Timeout), "web timeout"),
+        (Some(egress::Failure::Connect), "web connection failed"),
+        (Some(egress::Failure::Transport), "web transport failed"),
+        (
+            Some(egress::Failure::Destination),
+            "web destination refused",
+        ),
         (Some(egress::Failure::PageCooldown), "page cooldown"),
-        (None, "retrieved"),
-    ] {
+    ];
+    // Fill the checkpoint with thirteen reads, two distinct refusals and
+    // one interrupted lookup. Earlier results must compact normally.
+    for (error, expected) in cases
+        .into_iter()
+        .chain(std::iter::repeat_n((None, "retrieved"), 13))
+        .chain([
+            (
+                Some(egress::Failure::HttpStatus(403, None)),
+                "HTTP 403 forbidden",
+            ),
+            (Some(egress::Failure::Challenge(403)), "HTTP 403 challenge"),
+        ])
+    {
         let call = CallId::random();
         store.append(
             run,
@@ -148,10 +169,21 @@ fn web_failure_receipts_survive_tool_completion_and_replay() -> Result<()> {
         assert_eq!(outcome, expected);
         assert_eq!(agent::history::web_outcome(&outcome), Some(expected));
     }
+    let call = CallId::random();
+    store.append(
+        run,
+        EventKind::Action {
+            call,
+            effect: Effect::Disclose,
+        },
+    )?;
+    db.execute("INSERT INTO approvals(call,run,actor,target,tool,args_sha256,revision,policy,proposed_ms,expires_ms,decision,outcome)
+        VALUES(?,?,'ari','desk','fetch_page','','','',0,0,'approved','unknown')",
+        params![call.to_string(),run.to_string()])?;
     store.append(
         run,
         EventKind::Finished {
-            reason: Finish::Complete,
+            reason: Finish::Failed,
             usage: Usage::default(),
         },
     )?;
@@ -162,6 +194,151 @@ fn web_failure_receipts_survive_tool_completion_and_replay() -> Result<()> {
     })?;
     store.recover_history(&mut history)?;
     assert!(!history.unresolved());
+
+    struct Probe;
+    impl Tools for Probe {
+        fn execute(&self, _: &ToolRequest) -> ToolResult {
+            panic!("must not retry a previous lookup")
+        }
+    }
+    impl agent::Provider for Probe {
+        fn tools(&self, _: &dyn Tools) -> Vec<&'static str> {
+            vec!["web_search", "fetch_page"]
+        }
+        fn stream(&self, request: &agent::ModelRequest) -> Result<agent::Stream> {
+            assert_eq!(request.tools, ["web_search", "fetch_page"]);
+            assert!(request.history.contains("[incomplete: failed]"));
+            assert_eq!(request.history.matches("disclosure retrieved").count(), 13);
+            for status in [
+                "HTTP 403 challenge",
+                "HTTP 403 forbidden",
+                "web result unavailable",
+            ] {
+                assert!(request.history.contains(status));
+            }
+            assert!(!request.history.contains("fetch_page failed"));
+            assert!(!request.instruction.contains("read-only"));
+            Ok(Box::new(
+                [
+                    Ok(agent::Chunk::Text("Missing evidence.".into())),
+                    Ok(agent::Chunk::Stop),
+                ]
+                .into_iter(),
+            ))
+        }
+    }
+    let reason = agent::Run {
+        provider: &Probe,
+        worker: &Probe,
+        tool_call_limit: 32,
+        cancel: &AtomicBool::new(false),
+        history: &history,
+        usage: &mut Usage::default(),
+    }
+    .execute(
+        "verify".into(),
+        |_| Ok(()),
+        |_, _, _, _| panic!("unexpected approval"),
+    )?;
+    assert_eq!(reason, Finish::Complete);
+    Ok(())
+}
+
+#[test]
+fn missing_web_results_are_scoped_and_do_not_disable_the_next_turn() -> Result<()> {
+    // Old versions finished a failed lookup with an approved "unknown" row.
+    // No event body, notice or untrusted output can confer this exemption.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().canonicalize()?;
+    let db = state::init(&path)?;
+    for (tool, policy, guarded) in [
+        ("fetch_page", "", false),
+        ("web_search", "", false),
+        ("browser", "worker-public-https-preview-v1", false),
+        ("browser", "worker-public-https-preview-v1-automatic", false),
+        ("browser", "worker-public-https-v1", true),
+        (
+            "browser",
+            "worker-public-https-preview-v1-public-https-v1",
+            true,
+        ),
+        ("browser", "", true),
+        ("", "", false), // stopped before the approval was created
+    ] {
+        let session = SessionId::random();
+        db.execute(
+            "INSERT INTO sessions VALUES(?,'workspace')",
+            [session.to_string()],
+        )?;
+        db.execute(
+            "INSERT INTO scopes(session,owner,segment,worker,root,profile,destination)
+            VALUES(?,'ari','lab','desk','root','chat','pin')",
+            [session.to_string()],
+        )?;
+        let mut store = Store::shared(open(&path)?, session);
+        let Submission::Started(event) = store.submit(RequestId::random(), "verify".into())? else {
+            panic!("missing run");
+        };
+        let run = event.run;
+        let call = CallId::random();
+        store.append(
+            run,
+            EventKind::Action {
+                call,
+                effect: Effect::Disclose,
+            },
+        )?;
+        if !tool.is_empty() {
+            db.execute("INSERT INTO approvals(call,run,actor,target,tool,args_sha256,revision,policy,proposed_ms,expires_ms,decision)
+                VALUES(?,?,'ari','desk',?,'','',?,0,0,'approved')",
+                params![call.to_string(), run.to_string(), tool, policy])?;
+        }
+        store.append(
+            run,
+            EventKind::Finished {
+                reason: Finish::Interrupted,
+                usage: Usage::default(),
+            },
+        )?;
+        let unresolved = || -> Result<bool> {
+            let mut history = agent::History::default();
+            store.replay(0, |event| {
+                history.observe(&event);
+                Ok(())
+            })?;
+            store.recover_history(&mut history)?;
+            Ok(history.unresolved())
+        };
+        assert_eq!(unresolved()?, guarded, "{tool} {policy}");
+        if tool.is_empty() {
+            continue;
+        }
+        let outcome: String = db.query_row(
+            "SELECT outcome FROM approvals WHERE call=?",
+            [call.to_string()],
+            |row| row.get(0),
+        )?;
+        assert_eq!(
+            outcome,
+            if guarded {
+                "unknown"
+            } else {
+                "web result unavailable"
+            }
+        );
+        if matches!(tool, "fetch_page" | "web_search") {
+            db.execute(
+                "UPDATE approvals SET outcome='unknown' WHERE call=?",
+                [call.to_string()],
+            )?;
+            assert!(!unresolved()?);
+            db.execute(
+                "UPDATE approvals SET target='another' WHERE call=?",
+                [call.to_string()],
+            )?;
+            assert!(unresolved()?);
+        }
+    }
     Ok(())
 }
 
@@ -169,14 +346,14 @@ fn web_failure_receipts_survive_tool_completion_and_replay() -> Result<()> {
 fn web_failure_notices_include_only_sanitized_categories() {
     let call = CallId::random();
     let usage = Usage::default();
-    let fetch = ToolProgress::Web("fetch_page", call);
+    let fetch = ToolProgress::Lookup("fetch_page", call);
     assert_eq!(
         fetch.failure_notice(&usage, Some(egress::Failure::ResponseTooLarge)),
         format!(
-            "The outcome of fetch_page request {call} is unknown (response exceeded 4 MiB limit). Check the destination before retrying."
+            "No usable result for fetch_page request {call} (response exceeded 4 MiB limit). The request may have reached the site."
         )
     );
-    let search = ToolProgress::Web("web_search", call);
+    let search = ToolProgress::Lookup("web_search", call);
     assert_eq!(
         search.failure_notice(
             &usage,
@@ -186,10 +363,10 @@ fn web_failure_notices_include_only_sanitized_categories() {
             ))
         ),
         format!(
-            "The outcome of web_search request {call} is unknown (HTTP 429 rate limited (RATE_LIMITED)). Check the destination before retrying."
+            "No usable result for web_search request {call} (HTTP 429 rate limited (RATE_LIMITED)). The request may have reached the site."
         )
     );
-    let browser = ToolProgress::Web("browser", call);
+    let browser = ToolProgress::Submission(call);
     assert_eq!(
         browser.failure_notice(&usage, Some(egress::Failure::HttpStatus(403, None))),
         format!(
@@ -225,7 +402,8 @@ enum ToolProgress {
     Preparing,
     Reading,
     Worker(CallId),
-    Web(&'static str, CallId),
+    Lookup(&'static str, CallId),
+    Submission(CallId),
     Returned,
 }
 
@@ -236,7 +414,8 @@ impl ToolProgress {
             Self::Preparing => "tool_prepare",
             Self::Reading => "workspace_read",
             Self::Worker(_) => "worker_action",
-            Self::Web(tool, _) => tool,
+            Self::Lookup(tool, _) => tool,
+            Self::Submission(_) => "browser",
             Self::Returned => "post_tool",
         }
     }
@@ -258,12 +437,16 @@ impl ToolProgress {
             Self::Worker(call) => format!(
                 "The outcome of worker action {call} is unknown. Check the worker and gateway outcomes before retrying."
             ),
-            Self::Web(tool, call) => match web_failure {
+            Self::Lookup(tool, call) => match web_failure {
+                Some(failure) => format!("No usable result for {tool} request {call} ({failure}). The request may have reached the site."),
+                None => format!("No usable result for {tool} request {call}. The request may have reached the site."),
+            },
+            Self::Submission(call) => match web_failure {
                 Some(failure) => format!(
-                    "The outcome of {tool} request {call} is unknown ({failure}). Check the destination before retrying."
+                    "The outcome of browser request {call} is unknown ({failure}). Check the destination before retrying."
                 ),
                 None => format!(
-                    "The outcome of {tool} request {call} is unknown. Check the destination before retrying."
+                    "The outcome of browser request {call} is unknown. Check the destination before retrying."
                 ),
             },
             Self::Returned => {
@@ -559,6 +742,7 @@ pub(super) fn submit(
         let start = Instant::now();
         let mut usage = Usage::default();
         let mut progress = ToolProgress::None;
+        let mut reads = egress::Reads::default();
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<Finish> {
                 let mut history = agent::History::default();
@@ -602,7 +786,8 @@ pub(super) fn submit(
                     },
                     |call, req, deadline| {
                         progress = ToolProgress::Preparing;
-                        let result = run.dispatch(call, req.action, deadline, &mut progress)?;
+                        let result =
+                            run.dispatch(call, req.action, deadline, &mut progress, &mut reads)?;
                         progress = ToolProgress::Returned;
                         Ok(result)
                     },
@@ -655,10 +840,7 @@ pub(super) fn submit(
                 .and_then(|e| e.downcast_ref::<egress::Failure>())
                 .copied();
             if let Some(failure) = web_failure {
-                let tool = match progress {
-                    ToolProgress::Web(tool, _) => tool,
-                    _ => "web",
-                };
+                let tool = progress.stage();
                 eprintln!(
                     "Shared run {} {tool} request failed: {}",
                     run.run,
@@ -1109,6 +1291,7 @@ impl Live {
         tool: Tool,
         run_deadline: &mut Instant,
         progress: &mut ToolProgress,
+        reads: &mut egress::Reads,
     ) -> Result<ToolResult> {
         let Some(peer) = &self.peer else {
             return Ok(ToolResult::Denied);
@@ -1176,6 +1359,11 @@ impl Live {
                 .unwrap_or(ToolResult::Denied));
         }
         if tool.effect() == Effect::Disclose {
+            // Live grants, settings and output access were rechecked above.
+            // Only an actual outbound request can consume a new approval.
+            if let Some(result) = reads.local(&tool)? {
+                return Ok(result);
+            }
             let review = self.web.review(&tool)?;
             if !self.wait(&mut action, call, &review, run_deadline, &mut deadline)? {
                 return Ok(ToolResult::Denied);
@@ -1185,13 +1373,17 @@ impl Live {
                 "UPDATE scopes SET outputs=1 WHERE session=?",
                 [self.scope.id.to_string()],
             )?;
-            *progress = ToolProgress::Web(tool.name(), call);
-            let outcome = self.web.execute(&tool, deadline, || {
+            *progress = if matches!(tool, Tool::Browser { submit: true, .. }) {
+                ToolProgress::Submission(call)
+            } else {
+                ToolProgress::Lookup(tool.name(), call)
+            };
+            let outcome = self.web.execute(&tool, reads, deadline, || {
                 now() < action.expires && self.check(Some(&tool)).is_ok()
             });
             self.check(Some(&tool))?;
-            // A lost reply may follow a successful POST. Leave the approved
-            // outcome unknown on error and stop without a retry.
+            // The gateway returns bounded observations for failed lookups.
+            // A lost form POST reply still propagates without a retry.
             let egress::Outcome { result, error } = outcome?;
             if let Some(failure) = error {
                 eprintln!(

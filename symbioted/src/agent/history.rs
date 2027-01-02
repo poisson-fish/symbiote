@@ -50,12 +50,19 @@ pub(crate) fn execution_uncertain(status: &str) -> bool {
 pub(crate) fn web_outcome(value: &str) -> Option<&'static str> {
     [
         "retrieved",
+        "HTTP 401 unauthorized",
         "HTTP 403 forbidden",
         "HTTP 429 rate limited",
         "HTTP 403 challenge",
         "site challenge",
         "page cooldown",
         "page busy",
+        "web DNS failed",
+        "web connection failed",
+        "web timeout",
+        "web transport failed",
+        "web destination refused",
+        "web result unavailable",
         "web error",
     ]
     .into_iter()
@@ -224,6 +231,7 @@ impl History {
             action.outcome = match (action.effect, lookup(action.run, action.call)?.as_deref()) {
                 (_, Some("denied" | "not accepted")) => Some("denied"),
                 (Effect::Write, Some("applied")) => Some("applied, verify separately"),
+                (Effect::Disclose, Some("no web approval")) => Some("no request sent"),
                 (Effect::Disclose, Some(value)) => web_outcome(value).or(action.outcome),
                 (Effect::Execute, Some("nonzero exit")) => Some("nonzero exit"),
                 (Effect::Execute, Some(value)) => execution_status(value),

@@ -120,7 +120,7 @@ The agent offers a tool only when the connected worker, workspace policy, user g
 | `patch` | Replace one exact match in an existing file on macOS or Linux. |
 | `test` | Run Linux Python unit tests or [named Docker test runners](gateway.md#named-test-runners) configured on the worker. |
 | `shell`, `powershell`, `sandbox` | Select one [command mode](gateway.md#agent-commands). Each command starts a fresh process. Unix uses `/bin/sh`, Windows uses Windows PowerShell and the disposable container uses `/bin/sh` in `/work`. The [worker's reported shell](gateway.md#worker-details-in-the-system-prompt) may differ. |
-| `web_search`, `fetch_page` | [Gateway web tools](operations.md#gateway-web-tools) require an enabled workspace profile. Restricted shows the exact query or URL for each request. Search returns excerpts and URLs. Fetching a page requires a separate call. |
+| `web_search`, `fetch_page` | [Gateway web tools](operations.md#gateway-web-tools) require an enabled workspace profile. Restricted shows the exact query or URL for each request. Search returns excerpts and URLs. Fetching a page requires a separate call. For a truncated page, the model can read the next section locally by using the same URL again in that turn. |
 | `range` | Read up to 1,536 contiguous bytes of command or test output. Long previews show both ends and the omitted byte range. |
 
 Providers saved in the browser can stream a progress message before requesting one tool. The message stays visible above **Agent activity**. Expand the group to inspect its calls and results. Only a complete, validated structured request can run. A missing stream terminator stops the call. An unknown action outcome includes the call ID so you can check it before repeating the action.
@@ -129,7 +129,7 @@ Providers saved in the browser can stream a progress message before requesting o
 
 The gateway allows one correction per turn for a complete, recognized file, range or web search request with invalid arguments. The first call counts toward the budget and never reaches the worker or search service. Malformed streams and unapproved changes stop without an automatic retry. If a sequence of up to three read calls repeats with identical results, the next call asks for a final answer without tools.
 
-Later turns mark unfinished replies and can carry short, permission-filtered action outcomes. These include whether a change was applied and whether a command exited successfully. If the gateway cannot confirm the outcome of an action, it restricts the session to reads. Check the call ID and verify the workspace or external destination before starting a new session for further changes.
+Later turns mark unfinished replies and can carry short, permission-filtered action outcomes. A failed or interrupted page fetch or search leaves the session usable. Check the source text before relying on a claim. The gateway cannot tell whether an interrupted request reached the site. If a file change, command or possible form submission has an unknown outcome, the gateway restricts the session to reads. Check the call ID and verify the workspace or external destination before starting a new session for further changes.
 
 If a provider writes a tool request such as `<atem:function_calls>` in workspace answer text, the gateway hides the request. Any preceding progress stays visible. No action runs, even if the same reply also includes a structured call.
 

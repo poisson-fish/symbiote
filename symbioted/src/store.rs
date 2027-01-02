@@ -290,8 +290,14 @@ impl Store {
                 params![outcome,now_ms() as i64,call.to_string(),run.to_string()])?;
         }
         if matches!(kind, EventKind::Finished { .. }) {
+            // A lost lookup reply says nothing about delivery or metering.
+            // Old browser approvals lack a preview marker and might be POSTs.
             tx.execute("UPDATE approvals SET decision=CASE WHEN decision='pending' THEN 'interrupted' ELSE decision END,
-                outcome=CASE WHEN decision='approved' THEN 'unknown' ELSE 'denied' END,
+                outcome=CASE WHEN decision!='approved' THEN 'denied'
+                    WHEN tool IN ('fetch_page','web_search') OR
+                         (tool='browser' AND (policy GLOB '*-public-https-preview-v1'
+                                         OR policy GLOB '*-public-https-preview-v1-automatic'))
+                    THEN 'web result unavailable' ELSE 'unknown' END,
                 decided_ms=coalesce(decided_ms,?1),finished_ms=?1 WHERE run=?2 AND outcome='pending'",
                 params![now_ms() as i64,run.to_string()])?;
             tx.execute("UPDATE runs SET finished=1 WHERE id=?1", [run.to_string()])?;
@@ -316,15 +322,22 @@ impl Store {
     ) -> Result<()> {
         // Only shared stores have worker receipts. Bind each receipt to
         // the immutable workspace identity of the original session.
+        // A shared disclosure cannot start until its approval is committed.
+        // A proposal interrupted before review has no such row. Distinguish
+        // that from an existing approval with the wrong run or target.
         let sql = if shared {
-            "SELECT CASE WHEN a.decision!='approved' THEN 'denied'
+            "SELECT CASE WHEN a.call IS NULL THEN 'no web approval'
+                         WHEN a.run!=r.id OR a.target!=s.worker THEN NULL
+                         WHEN a.decision!='approved' THEN 'denied'
+                         WHEN a.tool IN ('fetch_page','web_search') AND a.outcome='unknown'
+                              THEN 'web result unavailable'
                          WHEN a.tool IN ('fetch_page','web_search','browser') THEN a.outcome
                          ELSE c.status END
-             FROM approvals a JOIN runs r ON r.id=a.run
-             JOIN scopes s ON s.session=r.session AND s.worker=a.target
+             FROM runs r JOIN scopes s ON s.session=r.session
+             LEFT JOIN approvals a ON a.call=?1
              LEFT JOIN calls c ON c.call=a.call AND c.run=a.run
                               AND c.worker=s.worker AND c.root=s.root
-             WHERE a.call=?1 AND a.run=?2 AND r.session=?3 AND r.finished=1"
+             WHERE r.id=?2 AND r.session=?3 AND r.finished=1"
         } else {
             "SELECT CASE WHEN a.decision='approved' THEN a.outcome ELSE 'denied' END
              FROM approvals a JOIN runs r ON r.id=a.run

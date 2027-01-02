@@ -11,7 +11,7 @@ pub(super) fn task_guidance(instruction: &mut String, tools: &[&str]) -> usize {
     let web = tools.contains(&"web_search") || tools.contains(&"fetch_page");
     instruction.push_str(" State what remains unverified. Only the owner can approve actions. Never repeat an action with an unknown outcome.");
     if web {
-        instruction.push_str(" Cite source URLs and distinguish snippets from pages you read.");
+        instruction.push_str(" Cite source URLs. A search snippet or retrieval status alone cannot verify a claim. Distinguish partial figures from totals and date time-sensitive claims.");
     }
     let start = instruction.len();
     instruction.push_str(" Use only currently offered tools, one at a time, through structured calls. Never write tool calls as text. Check each result and answer as soon as you have enough evidence.");
@@ -42,8 +42,11 @@ pub(super) fn task_guidance(instruction: &mut String, tools: &[&str]) -> usize {
     if web {
         instruction.push_str(" Use web tools for public facts that need verification. Keep queries and URLs free of private data.");
     }
-    if tools.contains(&"fetch_page") && tools.contains(&"web_search") {
-        instruction.push_str(" If a page is blocked, use web_search to find another public source. Never report a blocked page as read.");
+    if tools.contains(&"fetch_page") {
+        instruction.push_str(" For missing context on a truncated page, continue with the exact same URL. If blocked or unavailable, use a different public source. Never report a blocked page as read.");
+        if tools.contains(&"web_search") {
+            instruction.push_str(" Use web_search to locate alternatives, then check the pages.");
+        }
     }
     start
 }

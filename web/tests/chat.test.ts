@@ -422,6 +422,10 @@ test("approval replay replaces pending in place, preserves turn order and export
     profile: "restricted",
   }
   const page: Approval = { ...pending, tool: "fetch_page", decision: "approved" }
+  assert.equal(outcome({ ...page, outcome: "HTTP 401 unauthorized" }), "HTTP 401 Unauthorized")
+  assert.equal(outcome({ ...page, outcome: "web timeout" }), "Web request timed out")
+  assert.equal(outcome({ ...page, outcome: "web DNS failed" }), "DNS lookup failed")
+  assert.equal(outcome({ ...page, outcome: "web result unavailable" }), "No web result recorded")
   assert.equal(outcome({ ...page, outcome: "HTTP 403 forbidden" }), "HTTP 403 Forbidden")
   assert.equal(outcome({ ...page, outcome: "HTTP 403 challenge" }), "HTTP 403 · Site verification required")
   assert.equal(outcome({ ...page, outcome: "page cooldown" }), "Page on cooldown")
