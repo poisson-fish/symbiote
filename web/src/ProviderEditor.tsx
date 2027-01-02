@@ -152,9 +152,18 @@ export function ProviderEditor(p: { chat: Chat }) {
                         <span class="shrink-0 rounded bg-white/6 px-1.5 py-0.5 text-[11px] font-normal text-soft">
                           {capabilityPresetLabel(detected, isHosted)}
                         </span>
-                        <Show when={item.spec.web_search}>
+                        <Show
+                          when={item.spec.web_search}
+                          fallback={
+                            <Show when={isHosted && settings()?.web_tools !== undefined}>
+                              <span class="shrink-0 rounded bg-white/6 px-1.5 py-0.5 text-[11px] font-normal text-muted">
+                                Web search off
+                              </span>
+                            </Show>
+                          }
+                        >
                           <span class="inline-flex shrink-0 items-center gap-1 rounded bg-mint/10 px-1.5 py-0.5 text-[11px] font-normal text-mint">
-                            <Globe size={11} /> Web
+                            <Globe size={11} /> Web search
                           </span>
                         </Show>
                         <Show when={item.spec.share_fleet && !item.credential_error && fleet() === "shared"}>
@@ -238,12 +247,6 @@ export function ProviderEditor(p: { chat: Chat }) {
           )
           const slug = createMemo(() => profileSlug(nameInput()))
           const webTools = () => settings()?.web_tools ?? []
-          // A fleet model can serve a different chat host. Only that host needs
-          // the search credential. Older agents omit web_tools altogether.
-          const showSearch = () =>
-            flags().web_search ||
-            webTools().includes("web_search") ||
-            (settings()?.web_tools !== undefined && (machineWide() || shareFleetOn()))
 
           function applyDestination(nextHosted: boolean) {
             const prevPreset = activePreset()
@@ -387,7 +390,7 @@ export function ProviderEditor(p: { chat: Chat }) {
                           worker_network: data.has("worker_network"),
                         }
                       : {}),
-                    ...(settings()?.web_tools
+                    ...(settings()?.web_tools !== undefined
                       ? {
                           web_search: isHosted && f.web_search,
                           fetch_page: isHosted && f.fetch_page,
@@ -589,25 +592,77 @@ export function ProviderEditor(p: { chat: Chat }) {
                       }}
                     </For>
                   </div>
-                  <Show when={!hosted() && settings()?.web_tools !== undefined}>
+                  <Show when={!hosted()}>
                     <p class="text-xs leading-5 text-muted">
-                      Web search and page fetch require a hosted API model on this agent version.
-                    </p>
-                  </Show>
-                  <Show
-                    when={
-                      hosted() &&
-                      flags().web_search &&
-                      settings()?.web_tools !== undefined &&
-                      !webTools().includes("web_search")
-                    }
-                  >
-                    <p class="text-xs leading-5 text-amber-200">
-                      Search key isn’t saved on this machine yet — add a Brave Search key in Web services
-                      (or share this model with a host that has one).
+                      Web search and page fetch require a Hosted (HTTPS) model profile. Local loopback
+                      endpoints cannot use gateway web tools on this agent version.
                     </p>
                   </Show>
                 </fieldset>
+
+                <Show when={hosted()}>
+                  <fieldset class="space-y-2 border-t border-edge pt-3">
+                    <legend class="font-medium text-ink">Public web</legend>
+                    <Show
+                      when={settings()?.web_tools !== undefined}
+                      fallback={
+                        <p class="text-xs leading-5 text-muted">
+                          This agent version does not advertise web tools yet. Update <code>symbioted</code> on
+                          this machine to enable web search on model profiles.
+                        </p>
+                      }
+                    >
+                      <label class="flex items-center gap-2">
+                        <input
+                          class="!m-0 !size-4 shrink-0"
+                          type="checkbox"
+                          name="web_search"
+                          checked={flags().web_search}
+                          onChange={(e) => setFlag("web_search", e.currentTarget.checked)}
+                        />
+                        <span>Search the web</span>
+                      </label>
+                      <label class="flex items-center gap-2">
+                        <input
+                          class="!m-0 !size-4 shrink-0"
+                          type="checkbox"
+                          name="fetch_page"
+                          checked={flags().fetch_page}
+                          onChange={(e) => setFlag("fetch_page", e.currentTarget.checked)}
+                        />
+                        <span>Fetch public pages</span>
+                      </label>
+                      <Show when={webTools().includes("browser") || spec?.browser}>
+                        <label class="flex items-center gap-2">
+                          <input
+                            class="!m-0 !size-4 shrink-0"
+                            type="checkbox"
+                            name="browser"
+                            checked={flags().browser}
+                            onChange={(e) => setFlag("browser", e.currentTarget.checked)}
+                          />
+                          <span>Use the isolated browser</span>
+                        </label>
+                      </Show>
+                      <Show when={flags().web_search && !webTools().includes("web_search")}>
+                        <p class="text-xs leading-5 text-amber-200">
+                          No Brave Search key is saved on this machine yet — add one under Tools → Web services
+                          (or share this model with a chat host that has one).
+                        </p>
+                      </Show>
+                      <Show when={flags().fetch_page && !webTools().includes("fetch_page")}>
+                        <p class="text-xs leading-5 text-amber-200">
+                          Public page retrieval isn’t enabled on this machine yet — enable it under Tools → Web
+                          services.
+                        </p>
+                      </Show>
+                      <p class="text-xs leading-5 text-muted">
+                        Also enable matching web toggles per workspace under the Tools tab, then start a new
+                        chat.
+                      </p>
+                    </Show>
+                  </fieldset>
+                </Show>
 
                 <label class="flex items-start gap-2.5 border-t border-edge pt-3">
                   <input
@@ -782,53 +837,6 @@ export function ProviderEditor(p: { chat: Chat }) {
                         </Show>
                       </Show>
                     </div>
-
-                    <Show when={hosted() && (webTools().length || showSearch() || spec?.fetch_page || spec?.browser)}>
-                      <fieldset class="space-y-2 border-t border-edge pt-3">
-                        <legend class="pr-2 text-xs font-semibold tracking-wide text-muted uppercase">
-                          Public web
-                        </legend>
-                        <Show when={showSearch()}>
-                          <label class="flex items-center gap-2">
-                            <input
-                              class="!m-0 !size-4"
-                              type="checkbox"
-                              name="web_search"
-                              checked={flags().web_search}
-                              onChange={(e) => setFlag("web_search", e.currentTarget.checked)}
-                            />
-                            Search the web
-                          </label>
-                        </Show>
-                        <Show when={webTools().includes("fetch_page") || spec?.fetch_page || settings()?.web_tools !== undefined}>
-                          <label class="flex items-center gap-2">
-                            <input
-                              class="!m-0 !size-4"
-                              type="checkbox"
-                              name="fetch_page"
-                              checked={flags().fetch_page}
-                              onChange={(e) => setFlag("fetch_page", e.currentTarget.checked)}
-                            />
-                            Fetch public pages
-                          </label>
-                        </Show>
-                        <Show when={webTools().includes("browser") || spec?.browser}>
-                          <label class="flex items-center gap-2">
-                            <input
-                              class="!m-0 !size-4"
-                              type="checkbox"
-                              name="browser"
-                              checked={flags().browser}
-                              onChange={(e) => setFlag("browser", e.currentTarget.checked)}
-                            />
-                            Use the isolated browser
-                          </label>
-                        </Show>
-                        <p class="text-xs leading-5 text-muted">
-                          Also enable matching web toggles in each workspace’s tool settings.
-                        </p>
-                      </fieldset>
-                    </Show>
 
                     <div class="space-y-3 border-t border-edge pt-3">
                       <div class="text-xs font-semibold tracking-wide text-muted uppercase">

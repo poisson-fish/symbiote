@@ -89,7 +89,9 @@ impl Policy {
         let old = Self::load(tx, binding)?;
         // A workspace switch never grants a member access. Only an explicit
         // web opt-in adds the owner's disclosure and review permissions.
-        for tool in self.web.difference(&old.web) {
+        // Ensure grants for every enabled web tool so saving also repairs any
+        // previously partial/revoked owner grants.
+        for tool in &self.web {
             for right in [tool.as_str(), "approve-web", "output"] {
                 tx.execute(
                     "INSERT OR IGNORE INTO grants SELECT name,'lab',?,? FROM accounts WHERE owner",
@@ -163,6 +165,23 @@ mod tests {
         );
         assert!(can_approve(&owner, "web_search"));
         assert!(TOOLS.iter().all(|t| !can_approve(&owner, t)));
+        assert!(!state::rights(&db, "sam", "lab", "project")?.contains("web_search"));
+
+        // Re-saving when web_search is already enabled repairs missing owner grants
+        // without ever granting non-owner members.
+        db.execute(
+            "DELETE FROM grants WHERE actor='alex' AND worker='project' AND permission IN ('approve-web','output')",
+            [],
+        )?;
+        let tx = db.transaction()?;
+        policy.save(&tx, "first", "project")?;
+        tx.commit()?;
+        let healed = state::rights(&db, "alex", "lab", "project")?;
+        assert!(
+            ["approve-web", "output", "web_search"]
+                .iter()
+                .all(|t| healed.contains(*t))
+        );
         assert!(!state::rights(&db, "sam", "lab", "project")?.contains("web_search"));
 
         policy.enabled = false;

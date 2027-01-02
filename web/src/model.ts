@@ -453,12 +453,12 @@ export function webSearchStatus(
   if (!worker.online || worker.enabled === false) return "Resume or reconnect this workspace."
   if (model.destination !== "hosted" || model.subscription)
     return "Choose a hosted API model that supports workspace tools."
-  if (service === false) return "Set up search on the chat host under Models & Web → Web services."
+  if (service === false) return "Set up search on the chat host under Tools → Web services."
   if (!offered || model.outbound !== "workspace") {
     if (model.selector.includes("/")) return "Enable search on the machine sharing this model."
     return "Enable Search the web in Models & Web → Public web, then start a new chat."
   }
-  if (!permitted) return "Check Search the web in this workspace’s tool settings and your account access."
+  if (!permitted) return "Check Search the web in Tools (this workspace’s tool settings) and save permissions."
   if (rulesFor(approval).search === "block")
     return "This approval profile blocks web search. Choose Restricted to review each query."
   const limits = settings?.profiles.find((p) => p.id === model.selector)?.spec.run_limits
@@ -734,7 +734,7 @@ export function effectiveTools(
       } else if (service === false) {
         reason =
           id === "fetch_page"
-            ? "Enable public page retrieval under Models & Web → Web services."
+            ? "Enable public page retrieval under Tools → Web services."
             : "Browser isolation is not enabled on this machine."
       } else if (!offered) {
         reason = `Enable ${toolLabel(id)} on this model in Models & Web.`
